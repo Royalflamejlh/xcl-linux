@@ -2303,6 +2303,11 @@ impl Pipelines {
                 (crate::gpu::agility::create_device(&adapter, D3D_FEATURE_LEVEL_12_0).map_err(|e| e.to_string())?, desc.VendorId)
             };
             crate::hle::d3d12x::real::driver_cache::note_vendor(vendor);
+            match crate::gpu::agility::background_compiles_off(&dev) {
+                Some(Ok(())) => eprintln!("  the driver's background compiles are off ({}=0)", crate::gpu::agility::ENV_BACKGROUND),
+                Some(Err(e)) => eprintln!("  {}=0 was not taken, the driver's background compiles stay on: {e}", crate::gpu::agility::ENV_BACKGROUND),
+                None => {}
+            }
             let most = pipeline_threads();
             let max_dxil = pipeline_cap_kb(std::env::var("XCL_PIPELINE_MAX_KB").ok().as_deref()).saturating_mul(1024);
             Ok(Pipelines {
