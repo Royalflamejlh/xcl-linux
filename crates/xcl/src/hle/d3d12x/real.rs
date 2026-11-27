@@ -3715,7 +3715,9 @@ unsafe fn dev_create_srv_inner(this: *mut c_void, res: *mut c_void, desc: *const
     super::vram::clear_tracked_srv(&slot);
     // Raytracing acceleration structure SRV (pResource == NULL, Location == console GPU VA):
     // translated shaders read BVH nodes from UMA (`bvh_intersect`), never from a PC DXR SRV,
-    // so write the RDNA2 BVH descriptor directly and skip forwarding the console VA to PC.
+    // so write the structure's address as the console's view holds it (`desc::as_srv_words`:
+    // the title's code reads the root there and makes the BVH T# itself) and skip forwarding the
+    // console VA to PC.
     if let Some(v) = desc.as_ref().filter(|v| v.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
         let va = v.Anonymous.RaytracingAccelerationStructure.Location;
         // in a GPU view: its tiles are asked for from the root's on (the size is not known; the
@@ -3737,13 +3739,13 @@ unsafe fn dev_create_srv_inner(this: *mut c_void, res: *mut c_void, desc: *const
             // and what rays read past it: the rest of the top level, its bottom levels, the
             // parent pointers (`bvh_want`; `XCL_BVH_WALK=0`: the 64 KiB above only)
             super::bvh_want::view_made(va);
-            let w = crate::gpu::desc::bvh_words(va, true);
+            let w = crate::gpu::desc::as_srv_words(va);
             return super::console_heap::write(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0]);
         }
         // (an all-zero descriptor is no empty structure: the shader reads its root at 0x30 of
         // window 0)
         if let Some(at) = empty.then(empty_bvh).flatten() {
-            let w = crate::gpu::desc::bvh_words(at, true);
+            let w = crate::gpu::desc::as_srv_words(at);
             return super::console_heap::write(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0]);
         }
         static N: AtomicU64 = AtomicU64::new(0);

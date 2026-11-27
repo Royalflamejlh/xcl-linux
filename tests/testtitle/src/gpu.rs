@@ -587,7 +587,7 @@ pub fn console_list_methods() -> Result<(), String> {
 }
 
 /// Raytracing D3D12.X surface: CheckFeatureSupport(D3D12_OPTIONS5), console heap SRV for a
-/// raytracing acceleration structure (writes an RDNA2 BVH descriptor instead of zeros), and
+/// raytracing acceleration structure (writes the structure's address instead of zeros), and
 /// the command list extensions `XboxBvhBuilder.dll` uses on default title lists (#148
 /// AllocateUploadMemory, #146 UAV barrier).
 pub fn raytracing_surface() -> Result<(), String> {
@@ -628,7 +628,8 @@ pub fn raytracing_surface() -> Result<(), String> {
         };
         dev.CreateShaderResourceView(None, Some(&srv), cpu);
         let words = std::slice::from_raw_parts(cpu.ptr as *const u32, 4);
-        let expected = [(tlas_va >> 8) as u32, (((tlas_va >> 40) as u32) & 0xFF) | (1 << 31), u32::MAX, 1 << 24];
+        // the structure's address as a raw buffer's: a title reads its root there (+0x30)
+        let expected = [tlas_va as u32, ((tlas_va >> 32) as u32) & 0xFFFF, u32::MAX, 0];
         ensure!(words == expected, "AS SRV slot {words:x?} != expected {expected:x?}");
         crate::XMemFree(tlas, graphics);
 

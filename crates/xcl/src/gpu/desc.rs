@@ -706,6 +706,23 @@ mod view_tests {
         assert!(b[3] >> 28 < 8, "BVH descriptor must not look like a T# image to CopyDescriptors");
         assert_eq!(bvh_words(0x12_3456_789A_00, false)[1], 0x12);
     }
+
+    /// A title's ray tracing programs read the root at ((word1 & 0xFF) << 32 | word0 & !0xFF) +
+    /// 0x30 and make their `image_bvh` T# base of (word1 & 0xFFFF : word0) >> 8: both must land
+    /// on the structure.
+    #[test]
+    fn an_acceleration_structure_view_holds_its_address_as_a_title_reads_it() {
+        let at = 0x10_7C79_2600u64;
+        let w = as_srv_words(at);
+        assert_eq!(w, [0x7C79_2600, 0x10, u32::MAX, 0]);
+        let root_read = ((u64::from(w[1]) & 0xFF) << 32 | u64::from(w[0] & 0xFFFF_FF00)) | 0x30;
+        assert_eq!(root_read, at + 0x30, "the header's root node");
+        let t_sharp_base = ((u64::from(w[1]) & 0xFFFF) << 32 | u64::from(w[0])) >> 8;
+        assert_eq!(t_sharp_base, at >> 8, "the T# base the title makes of it");
+        assert_eq!(bvh_words(t_sharp_base << 8, true)[0], t_sharp_base as u32);
+        assert_eq!(as_srv_words(0x1234_5678_9A00), [0x5678_9A00, 0x1234, u32::MAX, 0]);
+        assert!(w[3] >> 28 < 8, "not a T# image to CopyDescriptors");
+    }
 }
 
 /// Bytes per element of a GFX10 buffer / image format (0–77: 8, 16, 32, 64, 96, 128 bits).
@@ -766,4 +783,14 @@ pub fn dxgi_buffer_format(f: DXGI_FORMAT) -> Option<(u32, [u32; 4])> {
 /// as a T# image).
 pub fn bvh_words(address: u64, box_sort: bool) -> [u32; 4] {
     [(address >> 8) as u32, ((address >> 40) as u32 & 0xFF) | (u32::from(box_sort) << 31), u32::MAX, 1 << 24]
+}
+
+/// The descriptor of an acceleration structure's shader resource view (RAYTRACING_ACCELERATION_
+/// STRUCTURE): its address in words 0 and 1, as a raw buffer's (bits 47:32 in word 1). A title's
+/// ray tracing code reads the structure's header there (root node at +0x30, the address's low 8
+/// bits masked) and makes the `image_bvh` T# of it itself (address >> 8, `bvh_words`' layout).
+/// Word 2 is the size (all of it), word 3 is 0 (type bits 31:28 < 8: descriptor copies leave it
+/// verbatim).
+pub fn as_srv_words(address: u64) -> [u32; 4] {
+    [address as u32, (address >> 32) as u32 & 0xFFFF, u32::MAX, 0]
 }
