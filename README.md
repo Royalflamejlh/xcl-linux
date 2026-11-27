@@ -468,6 +468,14 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
     not prove that the driver immediately reclaimed the allocation or video memory.
   - `XCL_THREAD_DUMP_AT=s1,s2,…`: at each of those seconds after the start, the state of every
     thread of the title goes into `xcl.log`, for a title that stalls.
+  - `XCL_THREAD_SAMPLE=<from s>,<period ms>,<count>`: from `<from>` seconds of log time, every
+    `<period>` ms (`<count>` times), the CPU time each thread used since the last sample and, when
+    it ran, its instruction pointer and up to 7 callers, without a debugger, ETW or administrator
+    rights – where the CPU time goes when a title runs slowly. Each thread is stopped only to read
+    its registers and copy the top of its stack. Written to a binary file
+    (`XCL_THREAD_SAMPLE_FILE=<path>`, else `xcl-thread-sample.bin` in the temp folder); `xcl.log`
+    gets a line when it starts and one with its totals (stops, their mean and longest time) at
+    the end.
   - `XCL_TRACE_FAULTS=1` (any value): the first 32 access violations are logged as they are raised
     (read, write or execute, the address, some registers and the callers on the stack), before the
     title's own handlers see them – for a title whose crash filter ends the process without a trace.
