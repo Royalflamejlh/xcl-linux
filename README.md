@@ -475,7 +475,9 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
     its registers and copy the top of its stack. Written to a binary file
     (`XCL_THREAD_SAMPLE_FILE=<path>`, else `xcl-thread-sample.bin` in the temp folder); `xcl.log`
     gets a line when it starts and one with its totals (stops, their mean and longest time) at
-    the end.
+    the end. `python scripts/thread_sample.py <file> [--log xcl.log]` reads it: CPU per thread,
+    user code against system calls and waits, the top functions (xcl.exe by its PDB, DLLs by
+    their exports, the title's own images only as offsets).
   - `XCL_TRACE_FAULTS=1` (any value): the first 32 access violations are logged as they are raised
     (read, write or execute, the address, some registers and the callers on the stack), before the
     title's own handlers see them – for a title whose crash filter ends the process without a trace.
