@@ -404,6 +404,15 @@ def main(argv):
         tsc_hz = (e['tsc'] - f['tsc']) / ((e['qpc'] - f['qpc']) / f['qpf'])
     print('== thread sample: %d samples from %.1f to %.1f s (%.1f s, mean period %.2f ms, asked %d ms)%s' % (
         len(ss), ss[0][1], ss[-1][1], wall, 1000 * wall / max(1, len(ss) - 1), f['period_ms'], ' TRUNCATED (no end record)' if f['truncated'] or not e else ''))
+    if tsc_hz is None:
+        # no end record (a capture still being written, or a run that ended before it): the TSC
+        # rate from the first and last sample's TSC over their log uptime, approximate
+        pts = [(up, t) for _, up, t, _ in ss]
+        if len(pts) >= 2 and pts[-1][0] > pts[0][0] and pts[-1][1] > pts[0][1]:
+            tsc_hz = (pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0])
+            print('   no end record: TSC %.3f GHz estimated from the first and last sample (TSC over log uptime): CPU shares approximate' % (tsc_hz / 1e9))
+        else:
+            print('   no end record and fewer than two timed samples: CPU shares unavailable, cycles shown instead')
     if e and tsc_hz:
         us = lambda t: t * 1e6 / tsc_hz
         print('   %d threads seen; %d stops (mean %.1f us, longest %.0f us), %d unchanged (not stopped), %d failed, %d late; sampler %.0f us a sample = %.1f %% of a core' % (
@@ -438,21 +447,23 @@ def main(argv):
     rows.sort(key=lambda r: -cpu(r[2]))
     total_cpu = sum(cpu(r[2]) for r in rows)
     print('\n== threads by CPU (cycle time over the %.1f s; %% of one core, all threads of the group; samples: user / syscall / wait / failed, then heap/lock (in user) and stale (carried from a leaf that is not a wait); leaf module shares of all samples)' % wall)
-    print('   all threads: %.1f cores busy on average' % (total_cpu / max(1e-9, wall)))
+    share = lambda g: '%6.1f %%' % (100 * cpu(g) / max(1e-9, wall)) if tsc_hz else '%5.2f Gcy' % (g['cycles'] / 1e9)
+    print('   all threads: %s' % ('%.1f cores busy on average' % (total_cpu / max(1e-9, wall)) if tsc_hz else 'CPU share unavailable (%.2f G cycles)' % (sum(r[2]['cycles'] for r in rows) / 1e9)))
     for key, tids, g in rows[:max(nthreads * 3, 25)]:
         ms = max(1e-9, g['ms'])
         c = g['cls']
         mods = ', '.join('%s %.0f%%' % (m, 100 * v / ms) for m, v in g['mods'].most_common(5))
-        print('   %6.1f %%  %-40s %2d thr  user %3.0f%% sys %3.0f%% wait %3.0f%% fail %2.0f%%  heap/lock %3.0f%% stale %3.0f%%  | %s%s' % (
-            100 * cpu(g) / max(1e-9, wall), label(key), len(tids), 100 * c['user'] / ms, 100 * c['syscall'] / ms, 100 * c['wait'] / ms,
+        print('   %s  %-40s %2d thr  user %3.0f%% sys %3.0f%% wait %3.0f%% fail %2.0f%%  heap/lock %3.0f%% stale %3.0f%%  | %s%s' % (
+            share(g), label(key), len(tids), 100 * c['user'] / ms, 100 * c['syscall'] / ms, 100 * c['wait'] / ms,
             100 * c['failed'] / ms, 100 * g['flag']['heaplock'] / ms, 100 * g['flag']['stale'] / ms, mods, '  <- SUBMIT' if g['submit'] > 0.05 * ms else ''))
     busy = [r for r in rows if r[2]['submit'] > 0.05 * r[2]['ms']]
     busy += [r for r in rows[:nthreads] if r not in busy]
     for key, tids, g in busy:
         ms = max(1e-9, g['ms'])
         per_frame = (lambda v: '  %7.2f ms/frame' % (v / len(tids) / frames)) if frames else (lambda v: '')
-        print('\n== %s%s (%d thread(s) %s): CPU %.1f %% of a core each; times = samples x period, summed over its threads%s' % (
-            label(key), ' [SUBMIT]' if g['submit'] > 0.05 * ms else '', len(tids), ','.join(map(str, tids[:8])), 100 * cpu(g) / max(1e-9, wall) / len(tids),
+        print('\n== %s%s (%d thread(s) %s): CPU %s of a core each; times = samples x period, summed over its threads%s' % (
+            label(key), ' [SUBMIT]' if g['submit'] > 0.05 * ms else '', len(tids), ','.join(map(str, tids[:8])),
+            '%.1f %%' % (100 * cpu(g) / max(1e-9, wall) / len(tids)) if tsc_hz else 'unavailable',
             '; ms/frame = per thread' if frames else ''))
         print('   samples: user %.0f %%, syscall %.0f %%, wait %.0f %%, failed %.0f %%' % tuple(100 * g['cls'][k] / ms for k in ('user', 'syscall', 'wait', 'failed')))
         if g['flag']['heaplock'] or g['flag']['stale']:
@@ -558,11 +569,12 @@ def selftest():
             es.append((4, STOPPED, 1000, (nbase + rva['RtlAllocateHeap' if i == 0 else 'RtlEnterCriticalSection'] + 0x10, caller)))
         else:
             es.append((4, UNCHANGED, 1000, ()))
-        rec = b'S' + struct.pack('<IdQH', i, 10.0 + 0.005 * i, 1_000_000 + i, len(es))
+        rec = b'S' + struct.pack('<IdQH', i, 10.0 + 0.005 * i, 1_000_000 + int(tsc_hz * 0.005 * i), len(es))
         for tid, st, cy, fr in es:
             rec += struct.pack('<IBBQ', tid, st, len(fr), cy) + struct.pack('<%dQ' % len(fr), *fr)
         out.extend(rec)
     wall_s = 0.5
+    no_end = bytes(out)
     out.extend(b'E' + struct.pack('<II8Qqd', 100, 4, 202, 197, 0, int(tsc_hz * 0.01), 35000, 700000, 0, 1_000_000 + int(tsc_hz * wall_s), int(1e7 * wall_s), 10.5))
     d = tempfile.mkdtemp(prefix='thread-sample-')
     p = os.path.join(d, 'synthetic.xts')
@@ -597,6 +609,16 @@ def selftest():
         check(re.search(r'100\.0 %\s+\S+ ms\s+xcl!eh::dump_threads', text), 'inclusive: the caller in every sample of the submitter')
     else:
         print('selftest: no PDB (XCL_EXE not found): PDB checks skipped')
+    # the same samples without the end record (a capture still being written): CPU from the
+    # samples' TSC over their uptime
+    p2 = os.path.join(d, 'no-end.xts')
+    open(p2, 'wb').write(no_end)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc2 = main([p2, '--top', '10'])
+    text2 = buf.getvalue()
+    check(rc2 == 0 and 'TRUNCATED' in text2 and 'estimated from the first and last sample' in text2, 'no end record: said, TSC estimated')
+    check(re.search(r'^\s+9[0-9]\.[0-9] %\s+submitter', text2, re.M), 'no end record: the submitter still ~91 % of a core')
     print('SELFTEST %s' % ('PASSED' if ok else 'FAILED'))
     return 0 if ok else 1
 
