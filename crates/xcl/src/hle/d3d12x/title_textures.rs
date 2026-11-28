@@ -98,6 +98,9 @@ struct Entry {
     /// and each upload reads its pages where they are kept (`texture_upload::PageMap`)
     paged: bool,
     tex: Arc<xg::Texture>,
+    /// `XCL_PAIR_PAGES=1`: the bytes of `va` the texture owns when that is less than `tex.size()`
+    /// (`vram::pair_capped_bytes`); a texture the title places after it does not supersede it
+    cap: Option<usize>,
     /// the state the title's submitted work leaves the texture in (uploads leave it there):
     /// the creation state, then what its transitions give – one state for every subresource,
     /// or one per subresource (D3D12 order) while they differ
@@ -135,6 +138,14 @@ static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 
 // raw COM pointers of the title's objects; uploads hold a reference while they run
 unsafe impl Send for Entry {}
+
+impl Entry {
+    /// the bytes of memory from `va` the entry owns (`cap`, else the whole texture)
+    fn extent(&self) -> usize {
+        let size = self.tex.size() as usize;
+        self.cap.map_or(size, |c| c.min(size))
+    }
+}
 
 struct Table {
     /// Active PC textures (newest at each range) → its place in the title's memory
@@ -294,7 +305,7 @@ impl Table {
         for (ova, ores, _) in self.active_overlaps(va, end) {
             self.by_va.remove(&(ova, ores));
             if let Some(old) = self.by_res.remove(&ores) {
-                self.unlink_src(ores, old.src, old.tex.size() as usize);
+                self.unlink_src(ores, old.src, old.extent());
                 if old.pending {
                     pending_delta -= 1;
                 }
@@ -326,11 +337,11 @@ impl Table {
     /// exact same-range entries stay mapped because they already share every tile.
     fn insert(&mut self, res: usize, mut entry: Entry) -> (isize, Vec<usize>) {
         let va = entry.va;
-        let end = va.saturating_add(entry.tex.size() as usize);
+        let end = va.saturating_add(entry.extent());
         let mut pending_delta = 0isize;
         let mut to_unmap = Vec::new();
         if let Some(old) = self.by_res.remove(&res) {
-            self.unlink_src(res, old.src, old.tex.size() as usize);
+            self.unlink_src(res, old.src, old.extent());
             self.by_va.remove(&(old.va, res));
             if old.pending {
                 pending_delta -= 1;
@@ -345,7 +356,7 @@ impl Table {
             }
             self.by_va.remove(&(ova, ores));
             if let Some(mut old) = self.by_res.remove(&ores) {
-                self.unlink_src(ores, old.src, old.tex.size() as usize);
+                self.unlink_src(ores, old.src, old.extent());
                 if old.pending {
                     pending_delta -= 1;
                 }
@@ -380,7 +391,7 @@ impl Table {
             self.pending_res.insert(res);
         }
         self.by_va.insert((va, res), end);
-        let (src, size) = (entry.src, entry.tex.size() as usize);
+        let (src, size) = (entry.src, entry.extent());
         self.link_src(res, src, size);
         self.by_res.insert(res, entry);
         (pending_delta, to_unmap)
@@ -398,12 +409,12 @@ impl Table {
             return (true, 0, Vec::new(), st);
         }
         let Some(old) = self.by_res.remove(&res) else { return (false, 0, Vec::new(), None) };
-        self.unlink_src(res, old.src, old.tex.size() as usize);
+        self.unlink_src(res, old.src, old.extent());
         let st = (old.states.len() == 1).then(|| old.states[0]);
         self.by_va.remove(&(old.va, res));
         let mut pending_delta = if old.pending { -1 } else { 0 };
         let va = old.va;
-        let end = va.saturating_add(old.tex.size() as usize);
+        let end = va.saturating_add(old.extent());
         let mut cands: Vec<(u64, usize, usize, usize)> = self
             .shadowed_overlaps(va, end)
             .into_iter()
@@ -430,7 +441,7 @@ impl Table {
                     pending_delta += 1;
                 }
                 self.by_va.insert((sva, sres), send);
-                let (src, size) = (e.src, e.tex.size() as usize);
+                let (src, size) = (e.src, e.extent());
                 self.link_src(sres, src, size);
                 if e.pending {
                     self.pending_res.insert(sres);
@@ -573,6 +584,7 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
     }
     let in_gpu_view = crate::hle::kernelx::mirrors::source(va).is_some();
     let placed = super::vram::is_placed_texture(res as usize);
+    let cap = super::vram::pair_capped_bytes(res as usize).map(|b| b as usize).filter(|&b| b < tex.size() as usize);
     let e = Entry {
         device: device as usize,
         committed_bytes: committed_allocation_bytes(device, res, placed),
@@ -581,6 +593,7 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
         in_gpu_view,
         paged,
         tex: Arc::new(tex),
+        cap,
         states: vec![state],
         pending: true,
         gpu_written: false,
@@ -593,7 +606,7 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
         known: Default::default(),
         target: u32::from_le_bytes(desc[0x30..0x34].try_into().unwrap()) & 0x7 != 0,
     };
-    let (hot_src, hot_bytes) = (e.src, e.tex.size() as usize);
+    let (hot_src, hot_bytes) = (e.src, e.extent());
     let to_unmap = {
         let mut t = TEXTURES.lock().unwrap();
         let (delta, unmap_ptrs) = t.insert(res as usize, e);
@@ -660,6 +673,7 @@ pub(super) unsafe fn register_gpu_owned(
     let size = usize::try_from(tex.size()).map_err(|_| "texture size does not fit the title address space")?;
     va.checked_add(size).ok_or("texture address range overflows")?;
     let src = mirror_source(va);
+    let cap = super::vram::pair_capped_bytes(res as usize).map(|b| b as usize).filter(|&b| b < size);
     let e = Entry {
         device: device as usize,
         committed_bytes: 0,
@@ -667,6 +681,7 @@ pub(super) unsafe fn register_gpu_owned(
         src,
         in_gpu_view: crate::hle::kernelx::mirrors::source(va).is_some(),
         tex: Arc::new(tex),
+        cap,
         states: vec![state],
         pending: false,
         gpu_written: true,
@@ -816,7 +831,7 @@ fn recheck_gpu_view_sources() {
     let mut again: Vec<usize> = Vec::new();
     let Table { by_res, shadowed, .. } = t;
     let mut look = |res: usize, e: &mut Entry, active: bool| {
-        let (old, size) = (e.src, e.tex.size() as usize);
+        let (old, size) = (e.src, e.extent());
         if recheck_source(e) {
             changed = true;
             if active {
@@ -4832,7 +4847,7 @@ pub(super) mod tests {
             d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
             d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
             let tex = Arc::new(xg::Texture::new(&d).unwrap());
-            let mut e = Entry { device: 0, committed_bytes: 0, va: at, src: mirror_source(at), in_gpu_view: true, paged: false, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false };
+            let mut e = Entry { device: 0, committed_bytes: 0, va: at, src: mirror_source(at), in_gpu_view: true, paged: false, tex, cap: None, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false };
             assert_eq!(e.src, cpu + 0x2_0000);
             assert!(!recheck_source(&mut e), "nothing changed yet");
             assert_eq!(kernelx::MapTitlePhysicalPages(at as *mut c_void, 1, 0, 4, pages.as_mut_ptr()) as usize, at);
@@ -4957,7 +4972,7 @@ pub(super) mod tests {
             let res = 0x7E57_0000_5000usize;
             let known: texture_upload::Known = Default::default();
             texture_upload::all_sent(&known, gpu, PAGE);
-            let e = Entry { device: 0, va: gpu, src: gpu, in_gpu_view: true, paged: true, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true };
+            let e = Entry { device: 0, va: gpu, src: gpu, in_gpu_view: true, paged: true, tex, cap: None, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true };
             TEXTURES.lock().unwrap().insert(res, e);
             TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
             let state = || TEXTURES.lock().unwrap().by_res.get(&res).map(|e| (e.gpu_written, e.written_call)).unwrap();
@@ -5305,7 +5320,7 @@ pub(super) mod tests {
 
     const SRV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
     const ALL: u32 = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(in crate::hle::d3d12x) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn gpu_owned_metadata_accepts_exact_colour_layouts_only() {
@@ -5378,6 +5393,7 @@ pub(super) mod tests {
             src: 0x7E57_1000_0000,
             in_gpu_view: false,
             tex: Arc::clone(tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written: false,
@@ -5542,7 +5558,7 @@ pub(super) mod tests {
         assert_eq!(subresource_count(&tex), 6);
         // fake resource / list keys, never dereferenced: GPU-written, so no refresh uploads it
         let (res, other) = (0x7E57_0000_1000usize, 0x7E57_0000_2000usize);
-        TEXTURES.lock().unwrap().insert(res, Entry { device: 0, committed_bytes: 0, va: 0x7E57_0000_0000, src: 0x7E57_0000_0000, in_gpu_view: false, paged: false, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: true, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false });
+        TEXTURES.lock().unwrap().insert(res, Entry { device: 0, committed_bytes: 0, va: 0x7E57_0000_0000, src: 0x7E57_0000_0000, in_gpu_view: false, paged: false, tex, cap: None, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: true, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false });
         TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
         let states = || TEXTURES.lock().unwrap().by_res.get(&res).unwrap().states.clone();
         let e1 = capture_transitions(&[(res, ALL, SRV), (other, ALL, D3D12_RESOURCE_STATE_RENDER_TARGET), (res, 4, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -5794,6 +5810,7 @@ pub(super) mod tests {
             src: 0x1000,
             in_gpu_view: false,
             tex: Arc::clone(&tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written,
@@ -5856,6 +5873,7 @@ pub(super) mod tests {
             src: va,
             in_gpu_view: false,
             tex: Arc::clone(&tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written: false,
@@ -6078,6 +6096,7 @@ pub(super) mod tests {
             in_gpu_view: false,
             paged: false,
             tex: Arc::clone(tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending,
             gpu_written: false,
@@ -6121,6 +6140,51 @@ pub(super) mod tests {
         assert!(tbl.by_res.contains_key(&10) && tbl.by_res.contains_key(&11));
         assert_eq!(tbl.insert(12, entry(0x20_0000, &tex_64k, true, false)), (-1, vec![]));
         assert!(!tbl.by_res.contains_key(&10) && !tbl.by_res.contains_key(&11) && tbl.by_res.contains_key(&12));
+    }
+
+    /// `XCL_PAIR_PAGES=1`: a 1280x720 R9G9B9E5 view placed over a live R32_UINT one is 0x3c0000
+    /// bytes by XG, the title's next resource starts 0x384000 on; the view's range is capped to the
+    /// pages it owns, so that neighbour does not supersede (and unmap) it.
+    #[test]
+    fn capped_placed_view_is_not_superseded_by_its_neighbour() {
+        let f67 = Arc::new(xg::Texture::new(&console_desc(3, 1280, 720, 1, 1, 67, 0x2)).unwrap());
+        let f42 = Arc::new(xg::Texture::new(&console_desc(3, 1280, 720, 1, 1, 42, 0x102)).unwrap());
+        assert_eq!((f67.size(), f42.size()), (0x3c_0000, 0x38_4000));
+        let entry = |va: usize, tex: &Arc<xg::Texture>, cap: Option<usize>| Entry {
+            device: 0,
+            committed_bytes: 0,
+            va,
+            src: va,
+            in_gpu_view: false,
+            paged: false,
+            tex: Arc::clone(tex),
+            cap,
+            states: vec![D3D12_RESOURCE_STATE_COMMON],
+            pending: true,
+            gpu_written: false,
+            written_call: 0,
+            gpu_writers: Vec::new(),
+            cpu_backed: true,
+            placed: true,
+            unmapped: false,
+            generation: 0,
+            known: Default::default(),
+            target: false,
+        };
+        let va = 0x1_0700_0000;
+        // uncapped: the neighbour's range starts inside the view's, which is unmapped
+        let mut tbl = Table::new();
+        assert_eq!(tbl.insert(1, entry(va, &f67, None)), (1, vec![]));
+        assert_eq!(tbl.insert(2, entry(va + 0x38_4000, &f42, None)).1, vec![1]);
+        // capped to the live texture's size: nothing to unmap, both stay active
+        let mut tbl = Table::new();
+        assert_eq!(tbl.insert(1, entry(va, &f67, Some(0x38_4000))), (1, vec![]));
+        assert_eq!(tbl.insert(2, entry(va + 0x38_4000, &f42, None)), (1, vec![]));
+        assert!(tbl.by_res.contains_key(&1) && tbl.by_res.contains_key(&2) && tbl.shadowed.is_empty());
+        assert!(!tbl.by_res[&1].unmapped);
+        // the cap is the range the entry owns: it still covers its own pages, not the neighbour's
+        assert_eq!(tbl.overlapping(va + 0x38_3000, 0x1000), vec![(1, va)]);
+        assert_eq!(tbl.overlapping(va + 0x38_4000, 0x1000), vec![(2, va + 0x38_4000)]);
     }
 
     /// Real GPU (#248): placed title textures share `vram::Pages` so streaming unreleased
@@ -6487,6 +6551,7 @@ pub(super) mod tests {
             src: 0x20_0000,
             in_gpu_view: false,
             tex: Arc::clone(&tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written: !cpu_backed,
@@ -6536,6 +6601,7 @@ pub(super) mod tests {
             in_gpu_view: false,
             paged: false,
             tex: Arc::clone(&tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written: false,
@@ -6556,6 +6622,7 @@ pub(super) mod tests {
             in_gpu_view: false,
             paged: false,
             tex: Arc::clone(&tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written: true,
@@ -6668,6 +6735,7 @@ pub(super) mod tests {
                 in_gpu_view: false,
                 paged: false,
                 tex: Arc::clone(&tex),
+                cap: None,
                 states: vec![D3D12_RESOURCE_STATE_COMMON],
                 pending: false,
                 gpu_written: false,
@@ -6781,6 +6849,7 @@ pub(super) mod tests {
                 in_gpu_view: false,
                 paged: false,
                 tex: Arc::clone(&tex),
+                cap: None,
                 states: vec![D3D12_RESOURCE_STATE_COMMON],
                 pending: false,
                 gpu_written: false,
