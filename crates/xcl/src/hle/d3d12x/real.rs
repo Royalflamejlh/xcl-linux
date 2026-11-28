@@ -8014,20 +8014,15 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
     let gkey = (disk_key.0, disk_key.1, rs as usize);
     let cacheable = graphics_blob_cacheable(cacheable, &copy, final_gs.is_some());
     let library_name = driver_cache::graphics_name(disk_key.0, disk_key.1);
-    let library_pso = if !cacheable || ppv.is_null() {
-        None
-    } else if depth_bounds {
-        let stream = depth_bounds_stream(&copy);
-        let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: stream.0.as_ptr() as _ };
-        crate::shaders::pipeline_library::load_stream(&library_name, &desc)
-    } else {
-        crate::shaders::pipeline_library::load_graphics(&library_name, &copy)
-    };
-    let mut cached = (cacheable && library_pso.is_none()).then(|| graphics_blob(gkey)).flatten();
+    // (not from or into what another process made, for a pipeline with static samplers on NVIDIA;
+    // the blobs kept in this process still apply)
+    let across = cacheable && graphics_artifacts_across(this, !samplers.is_empty());
     // (no file without the adapter's identity: it could be another adapter's; the root
     // signature's memory windows are not in the description)
-    let disk = cacheable.then(|| driver_identity(this)).flatten().and_then(|id| driver_cache::graphics_path(
-        driver_cache::graphics_file_hash(disk_key, id, crate::gpu::recomp::pso::mem_windows()), disk_key.1));
+    let (library_pso, disk) = graphics_from_other_processes(across, !ppv.is_null(), depth_bounds, &library_name, &copy, || {
+        driver_identity(this).and_then(|id| driver_cache::graphics_path(driver_cache::graphics_file_hash(disk_key, id, crate::gpu::recomp::pso::mem_windows()), disk_key.1))
+    });
+    let mut cached = (cacheable && library_pso.is_none()).then(|| graphics_blob(gkey)).flatten();
     let from_disk = cacheable && library_pso.is_none() && cached.is_none();
     let mut loaded = None;
     if from_disk {
@@ -8077,9 +8072,9 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
         GRAPHICS_BLOBS.admit(gkey, cached.as_ref().unwrap().clone(), GRAPHICS_BLOBS_MAX);
         driver_cache::note(true, loaded.take());
     }
-    if cacheable && hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
         if let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&*ppv) {
-            if let Err(e) = crate::shaders::pipeline_library::store(driver_cache::graphics_name(gkey.0, gkey.1), pso) {
+            if let Err(e) = keep_for_other_processes(across, driver_cache::graphics_name(gkey.0, gkey.1), pso) {
                 note_translation_error(e);
                 return Some(E_INVALIDARG);
             }
@@ -9276,6 +9271,79 @@ fn two_pass_ps(ps: Option<&[u8]>, split_wave64: bool, rt32_mask: u8) -> Result<(
     }
 }
 
+/// The PCI vendor of `device`'s adapter (`DXGI_ADAPTER_DESC.VendorId`), cached per adapter LUID
+/// once known. None: not known now (a failed lookup is not cached: the next call asks again).
+pub(crate) fn adapter_vendor(device: *mut c_void) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::*;
+    let dev = unsafe { ID3D12Device::from_raw_borrowed(&device) }?;
+    let luid = unsafe { dev.GetAdapterLuid() };
+    let key = (luid.HighPart, luid.LowPart);
+    static VENDORS: OnceLock<Mutex<HashMap<(i32, u32), u32>>> = OnceLock::new();
+    let vendors = VENDORS.get_or_init(Default::default);
+    if let Some(&v) = vendors.lock().unwrap().get(&key) {
+        return Some(v);
+    }
+    let v = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+        let adapter: IDXGIAdapter = factory.EnumAdapterByLuid(luid).ok()?;
+        adapter.GetDesc().ok()?.VendorId
+    };
+    vendors.lock().unwrap().insert(key, v);
+    Some(v)
+}
+
+/// Whether a translated graphics pipeline (or the mesh pass of a two-pass one) on an adapter of
+/// `vendor` may be made from, and kept as, an XCL artifact another process made: a driver blob
+/// on disk, an entry of XCL's pipeline library. One without static samplers always may. One with
+/// static samplers may only on a known adapter that is not NVIDIA's: made from either on NVIDIA,
+/// its static samplers lose their linear filtering (#505: the tone map's LUTs sampled as point,
+/// contour bands); an adapter not known is taken as one that might be (fail closed).
+pub(crate) fn blob_across_processes(static_samplers: bool, vendor: Option<u32>) -> bool {
+    !static_samplers || vendor.is_some_and(|v| v != 0x10DE)
+}
+
+/// `blob_across_processes` for a pipeline on `device`: the adapter is asked only when the
+/// pipeline has static samplers. The one policy of the three translated graphics paths.
+pub(crate) unsafe fn graphics_artifacts_across(device: *mut c_void, static_samplers: bool) -> bool {
+    !static_samplers || blob_across_processes(true, adapter_vendor(device))
+}
+
+/// What another process made that translated graphics pipeline `copy` takes now: its entry
+/// `library_name` of XCL's pipeline library (loaded here; with `depth_bounds` through the stream
+/// that carries them) and the path of its driver blob on disk (`disk`, asked only then). Neither
+/// unless `across` (`graphics_artifacts_across`); no library load without `load` (an
+/// out-pointer to fill).
+pub(crate) unsafe fn graphics_from_other_processes(
+    across: bool,
+    load: bool,
+    depth_bounds: bool,
+    library_name: &str,
+    copy: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    disk: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> (Option<ID3D12PipelineState>, Option<std::path::PathBuf>) {
+    if !across {
+        return (None, None);
+    }
+    let library = if !load {
+        None
+    } else if depth_bounds {
+        let stream = depth_bounds_stream(copy);
+        let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: stream.0.as_ptr() as _ };
+        crate::shaders::pipeline_library::load_stream(library_name, &desc)
+    } else {
+        crate::shaders::pipeline_library::load_graphics(library_name, copy)
+    };
+    (library, disk())
+}
+
+/// `pso` into XCL's pipeline library as `name` for other processes, unless not `across`.
+pub(crate) fn keep_for_other_processes(across: bool, name: String, pso: &ID3D12PipelineState) -> std::result::Result<(), String> {
+    if !across {
+        return Ok(());
+    }
+    crate::shaders::pipeline_library::store(name, pso)
+}
+
 pub(crate) fn preparation_driver_identity(dev: &ID3D12Device) -> Option<u64> {
     driver_identity(dev.as_raw())
 }
@@ -9308,9 +9376,12 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         two_pass_identity::two_pass_stream_key(&stream.0, ps_samplers, driver, crate::gpu::recomp::pso::mem_windows())
     });
     let gkey = disk_key.map(|(hash, bytes)| (hash, bytes, mesh_rs as usize));
-    let gdisk = disk_key.and_then(|(hash, bytes)| driver_cache::graphics_path(hash, bytes));
+    // (not from or into what another process made, for a mesh pass with static samplers on
+    // NVIDIA or on an adapter not known: `graphics_artifacts_across`)
+    let mesh_across = graphics_artifacts_across(this, !ps_samplers.is_empty());
+    let gdisk = disk_key.filter(|_| mesh_across).and_then(|(hash, bytes)| driver_cache::graphics_path(hash, bytes));
     let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: stream.0.as_ptr() as *mut c_void };
-    let library_mesh = disk_key.and_then(|(hash, bytes)| {
+    let library_mesh = disk_key.filter(|_| mesh_across).and_then(|(hash, bytes)| {
         crate::shaders::pipeline_library::load_stream(&driver_cache::graphics_name(hash, bytes), &stream_desc)
     });
     let mesh_from_library = library_mesh.is_some();
@@ -9481,17 +9552,23 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         note_translation_error(format!("the driver rejected the compute pass of the console {kind} ({hc:#x})"));
         return E_INVALIDARG;
     }
-    let library = crate::shaders::pipeline_library::store(
-        match gkey {
-            Some((hash, bytes, _)) => driver_cache::graphics_name(hash, bytes),
-            None if crate::shaders::pipeline_library::building() => {
-                super::pso_async::release(compute as usize);
-                return E_INVALIDARG;
-            }
-            None => String::new(),
-        },
-        &mesh_pso,
-    ).and_then(|_| {
+    // (a pass with static samplers on NVIDIA is not kept for another process: `blob_across_processes`)
+    let mesh_stored = if !mesh_across {
+        Ok(())
+    } else {
+        crate::shaders::pipeline_library::store(
+            match gkey {
+                Some((hash, bytes, _)) => driver_cache::graphics_name(hash, bytes),
+                None if crate::shaders::pipeline_library::building() => {
+                    super::pso_async::release(compute as usize);
+                    return E_INVALIDARG;
+                }
+                None => String::new(),
+            },
+            &mesh_pso,
+        )
+    };
+    let library = mesh_stored.and_then(|_| {
         let compute_pso = ID3D12PipelineState::from_raw_borrowed(&compute)
             .ok_or_else(|| "The two-pass compute pipeline has no native object".to_string())?;
         crate::shaders::pipeline_library::store(
@@ -10844,7 +10921,8 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     let disk_key = two_pass_identity::graphics_stream_key(&stream.0, &samplers, crate::gpu::recomp::pso::mem_windows());
     let key = disk_key.map(|(hash, bytes)| (hash, bytes, rs as usize));
     let mut cached = key.and_then(graphics_blob);
-    let disk = disk_key.and_then(|k| driver_cache::graphics_path(k.0, k.1));
+    // (not from or into another process's blob: `graphics_artifacts_across`)
+    let disk = disk_key.filter(|_| graphics_artifacts_across(this, !samplers.is_empty())).and_then(|k| driver_cache::graphics_path(k.0, k.1));
     let from_disk = key.is_some() && cached.is_none();
     let mut loaded = None;
     if from_disk {
@@ -14026,6 +14104,97 @@ mod mesh_stream_tests {
     /// (`driver_identity` asks the device for its adapter: no adapter has LUID 0, so no identity)
     unsafe extern "system" fn fake_adapter_luid(_: *mut c_void, luid: *mut windows::Win32::Foundation::LUID) {
         *luid = Default::default();
+    }
+
+    #[test]
+    fn a_pipeline_with_static_samplers_takes_nothing_another_process_made_on_nvidia() {
+        assert!(!blob_across_processes(true, Some(0x10DE)), "no disk blob and no library entry");
+        assert!(blob_across_processes(false, Some(0x10DE)), "no static samplers: the disk blob and the library stay");
+    }
+
+    #[test]
+    fn other_vendors_keep_their_disk_blobs_and_library() {
+        for vendor in [Some(0x1002), Some(0x8086), Some(0x1414)] {
+            assert!(blob_across_processes(true, vendor), "{vendor:x?}");
+            assert!(blob_across_processes(false, vendor), "{vendor:x?}");
+        }
+        // (an adapter not known: not for a pipeline with static samplers, fail closed)
+        assert!(!blob_across_processes(true, None));
+        assert!(blob_across_processes(false, None));
+    }
+
+    /// The desc path's artifacts of other processes (`graphics_from_other_processes`, and the
+    /// store, `keep_for_other_processes`): with an entry of XCL's pipeline library and a blob file
+    /// there for a translated graphics pipeline, both are taken and a new entry kept only for one
+    /// the policy lets across; for one with static samplers on NVIDIA or on an adapter not known,
+    /// neither is taken nor kept (#505). Red when a gate in them goes.
+    #[test]
+    fn a_static_sampler_graphics_pipeline_takes_and_keeps_no_artifact_of_another_process() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let _serial = crate::shaders::pipeline_library::BUILD_TEST.lock().unwrap();
+        let mut dev: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_err() {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        }
+        let dev = dev.unwrap();
+        if let Err(why) = crate::gpu::recomp::dxc::location() {
+            return crate::gpu::recomp::runner::skip_test(&format!("no DXC: {why}"));
+        }
+        let src = "float4 vs(uint i : SV_VertexID) : SV_Position { return float4(i, 0, 0, 1); }\nfloat4 ps() : SV_Target { return 1; }";
+        let vs = crate::gpu::recomp::dxc::compile(src, "vs", "vs_6_6", &[]).unwrap();
+        let ps = crate::gpu::recomp::dxc::compile(src, "ps", "ps_6_6", &[]).unwrap();
+        let sampler: crate::gpu::recomp::pso::StaticSampler = ([0x92, 0x00c0_0000, 0x1450_0000, 0], false);
+        let rs = crate::gpu::recomp::pso::abi_root_signature_with(&dev, true, &[sampler]).unwrap();
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&rs) },
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr() as _, BytecodeLength: vs.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr() as _, BytecodeLength: ps.len() },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let pso: ID3D12PipelineState = unsafe { dev.CreateGraphicsPipelineState(&desc) }.unwrap();
+        use crate::shaders::pipeline_library as library;
+        library::abort(); // (a build an earlier failed test left active)
+        if !library::begin(&dev, None).unwrap() {
+            return crate::gpu::recomp::runner::skip_test("no pipeline library on this device");
+        }
+        // (what another process made: a library written with this pipeline's entry, which a new
+        // build is opened over, as the title's process opens the preparation's; and a blob file)
+        let dir = std::env::temp_dir();
+        let (made, kept_file) = (dir.join(format!("xcl-test-ssg-made-{}.lib", std::process::id())), dir.join(format!("xcl-test-ssg-kept-{}.lib", std::process::id())));
+        let name = "xcl-test-static-sampler-graphics.pso";
+        library::store(name.into(), &pso).unwrap();
+        library::finish(&made).unwrap();
+        assert!(library::begin(&dev, Some(&made)).unwrap());
+        let file = dir.join(format!("xcl-test-static-sampler-graphics-{}.pso", std::process::id()));
+        std::fs::write(&file, b"blob").unwrap();
+        let mut cases = Vec::new();
+        for (k, (static_samplers, vendor, across)) in
+            [(true, Some(0x10DE), false), (true, None, false), (true, Some(0x1002), true), (false, Some(0x10DE), true), (false, None, true)].into_iter().enumerate()
+        {
+            assert_eq!(blob_across_processes(static_samplers, vendor), across, "{static_samplers} {vendor:x?}");
+            let (library, disk) = unsafe { graphics_from_other_processes(across, true, false, name, &desc, || Some(file.clone())) };
+            assert_eq!((library.is_some(), disk.is_some()), (across, across), "taken: library entry, blob file ({static_samplers} {vendor:x?})");
+            let kept = format!("xcl-test-static-sampler-graphics-{k}.pso");
+            keep_for_other_processes(across, kept.clone(), &pso).unwrap();
+            cases.push((kept, static_samplers, vendor, across));
+        }
+        // (what this build kept, as the next process opens it)
+        library::finish(&kept_file).unwrap();
+        assert!(library::begin(&dev, Some(&kept_file)).unwrap());
+        for (kept, static_samplers, vendor, across) in cases {
+            assert_eq!(library::load_graphics(&kept, &desc).is_some(), across, "kept for other processes ({static_samplers} {vendor:x?})");
+        }
+        library::abort();
+        for f in [&file, &made, &kept_file] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 
     #[test]
