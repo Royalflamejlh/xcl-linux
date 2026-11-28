@@ -1233,6 +1233,15 @@ fn volume_texel_bytes(x: &[u8; 0x38]) -> Option<u64> {
     Some(bytes)
 }
 
+/// The alignment of the console layout of the GPU-owned texture `x` that `vram::place` may put it
+/// on the shared pages by when its address is not 64 KiB-aligned (`XCL_PAIR_PAGES=1`). None for a
+/// small CPU-filled render target (a glyph cache): it stays registered, which a placement on the
+/// pages would skip, and its CPU texels would never go up.
+fn gpu_owned_page_align(x: &[u8; 0x38]) -> Option<u64> {
+    let tex = crate::hle::xg::Texture::new(x).ok()?;
+    (!super::title_textures::cpu_filled_small_target(x, &tex)).then(|| tex.alignment())
+}
+
 /// device #44 CreatePlacedResourceX(address, desc, initial state, clear value, riid, resource):
 /// a resource in title memory. A buffer at a 64 KiB-aligned address in unified memory is that
 /// memory (placed in its UMA heap); a texture gets a PC texture kept in step with the memory
@@ -1281,7 +1290,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         let pc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
         let console_bytes = console_bytes(&x);
         if super::vram::gpu_owned(flags) {
-            if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
+            if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, gpu_owned_page_align(&x), riid, ppv) {
                 if hr >= 0 && !(*ppv).is_null() {
                     if super::title_textures::register_gpu_owned(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)).is_err() {
                         if let Some(bytes) = console_bytes {
@@ -1502,6 +1511,23 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GPU-owned texture is offered the pages by its console alignment, except a small CPU-filled
+    /// render target (two planes: a glyph cache), which has to stay registered; a 1280x720 one
+    /// with a single plane is not one, though it is small enough.
+    #[test]
+    fn a_glyph_cache_gets_no_console_alignment_but_a_720p_target_does() {
+        use super::super::title_textures::tests::console_desc;
+        let with_flags = |mut d: [u8; 0x38], flags: u32| {
+            d[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
+            d
+        };
+        let glyph = with_flags(console_desc(3, 256, 256, 1, 1, 61, 0x102), 0x1);
+        assert_eq!(crate::hle::xg::Texture::new(&glyph).unwrap().planes.len(), 2, "R8 render target: two planes");
+        assert_eq!(gpu_owned_page_align(&glyph), None);
+        let f42 = with_flags(console_desc(3, 1280, 720, 1, 1, 42, 0x102), 0x30_0004);
+        assert_eq!(gpu_owned_page_align(&f42), Some(0x100));
+    }
 
     #[test]
     fn new_command_lists_use_the_allocator_pools_active_backing() {
