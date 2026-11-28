@@ -3107,12 +3107,28 @@ void main(uint tid : SV_DispatchThreadID) {
 }
 "#;
 
-unsafe fn scale_indirect_pipeline(dev: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
-    static CACHE: Mutex<Option<HashMap<usize, (ID3D12RootSignature, ID3D12PipelineState)>>> = Mutex::new(None);
-    let key = dev.as_raw() as usize;
-    if let Some(pair) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
+type ScaleIndirectPair = (ID3D12RootSignature, ID3D12PipelineState);
+
+fn scale_indirect_pipeline(dev: &ID3D12Device) -> Result<ScaleIndirectPair, String> {
+    static CACHE: Mutex<Option<HashMap<usize, ScaleIndirectPair>>> = Mutex::new(None);
+    cached_scale_indirect_pipeline(&CACHE, dev.as_raw() as usize, || build_scale_indirect_pipeline(dev))
+}
+
+fn cached_scale_indirect_pipeline(
+    cache: &Mutex<Option<HashMap<usize, ScaleIndirectPair>>>,
+    key: usize,
+    build: impl FnOnce() -> Result<ScaleIndirectPair, String>,
+) -> Result<ScaleIndirectPair, String> {
+    if let Some(pair) = cache.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) {
         return Ok(pair);
     }
+    let pair = build()?;
+    // Recorded command lists may already refer to the first pair.
+    let mut cache = cache.lock().unwrap();
+    Ok(cache.get_or_insert_with(HashMap::new).entry(key).or_insert(pair).clone())
+}
+
+fn build_scale_indirect_pipeline(dev: &ID3D12Device) -> Result<ScaleIndirectPair, String> {
     let dxil = crate::gpu::recomp::dxc::compile_cached(SCALE_ARGS_HLSL, "main", "cs_6_6")?.0;
     let rs = crate::gpu::recomp::pso::abi_root_signature(dev, false)?;
     let mut cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -3120,10 +3136,9 @@ unsafe fn scale_indirect_pipeline(dev: &ID3D12Device) -> Result<(ID3D12RootSigna
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const c_void, BytecodeLength: dxil.len() },
         ..Default::default()
     };
-    let res_pso: Result<ID3D12PipelineState, _> = dev.CreateComputePipelineState(&cdesc);
-    std::mem::ManuallyDrop::drop(&mut cdesc.pRootSignature);
+    let res_pso: Result<ID3D12PipelineState, _> = unsafe { dev.CreateComputePipelineState(&cdesc) };
+    unsafe { std::mem::ManuallyDrop::drop(&mut cdesc.pRootSignature) };
     let pso = res_pso.map_err(|e| format!("scale pso create: {e}"))?;
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, (rs.clone(), pso.clone()));
     Ok((rs, pso))
 }
 
@@ -5429,6 +5444,46 @@ mod tests {
         continue_tx.send(()).unwrap();
         assert_eq!(worker.join().unwrap(), 0x7E57_D242);
         forget(list as *mut c_void);
+    }
+
+    #[test]
+    fn gpu_scale_indirect_pipeline_keeps_first_pair() {
+        let dev = match crate::gpu::recomp::runner::device() {
+            Ok(dev) => dev,
+            Err(e) => {
+                crate::gpu::recomp::runner::skip_test(&e);
+                return;
+            }
+        };
+        if crate::gpu::recomp::dxc::location().is_err() {
+            crate::gpu::recomp::runner::skip_test("no DXC");
+            return;
+        }
+        let cache = Mutex::new(None);
+        let key = dev.as_raw() as usize;
+        let raw = |pair: &ScaleIndirectPair| (pair.0.as_raw(), pair.1.as_raw());
+        let first = build_scale_indirect_pipeline(&dev).unwrap();
+        let second = build_scale_indirect_pipeline(&dev).unwrap();
+        assert_ne!(raw(&first), raw(&second), "the two builds must make distinct pairs");
+        let expected = raw(&first);
+        let is_first = |pair: &ScaleIndirectPair| raw(pair) == expected;
+        // Keep both pairs owned while checking the old replacement policy in a local map.
+        {
+            let mut last_wins = HashMap::from([(key, first.clone())]);
+            last_wins.insert(key, second.clone());
+            assert!(!is_first(&last_wins[&key]), "the check rejects a last-wins cache");
+        }
+        let late = cached_scale_indirect_pipeline(&cache, key, || {
+            // Both callers missed before either published. Insert the winner while the other
+            // call is still in its build callback, without relying on thread scheduling.
+            let winner = cached_scale_indirect_pipeline(&cache, key, || Ok(first))?;
+            assert_eq!(raw(&winner), expected);
+            Ok(second)
+        })
+        .unwrap();
+        assert!(is_first(&late), "the late caller returns the first pair");
+        let hit = cached_scale_indirect_pipeline(&cache, key, || unreachable!("already cached")).unwrap();
+        assert!(is_first(&hit), "the cache still owns the first pair");
     }
 
     /// Counts D3D12 takes are dispatched as they are; more than 65 535 in X with 1 in Y are
