@@ -829,4 +829,20 @@ mod tests {
         assert!(!r.superseded(10));
         assert_eq!(r.unmapped, 0);
     }
+
+    /// `XCL_PAIR_PAGES=1`: a 1280x720 R9G9B9E5 view (60 pages) placed at the address of a live
+    /// R32_UINT target (57 pages) lies around it and supersedes it; capped to the target's pages it
+    /// is on the same pages, and the two are one memory under two descriptions.
+    #[test]
+    fn a_capped_pair_is_on_the_same_pages() {
+        let mut r = Registry::default();
+        let x = 0x12_3a00_0000usize;
+        place(&mut r, 1, x, (x, x + 57 * K64), Kind::Target);
+        let (_, c) = place(&mut r, 2, x, (x, x + 60 * K64), Kind::Sampled);
+        assert_eq!(overlaps(&c), [(1, Overlap::Around)]);
+        assert!(supersedes(c[0].overlap, Kind::Target, Backing::Pages(1), false, true));
+        let (_, c) = place(&mut r, 3, x, (x, x + 57 * K64), Kind::Sampled);
+        assert_eq!(overlaps(&c), [(1, Overlap::Same), (2, Overlap::Inside)]);
+        assert!(!supersedes(c[0].overlap, Kind::Target, Backing::Pages(1), false, true));
+    }
 }
