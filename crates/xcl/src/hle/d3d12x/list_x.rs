@@ -6126,9 +6126,10 @@ pub(super) unsafe extern "system" fn ia_set_index_buffer_x(this: *mut c_void, vi
     set_index_buffer(this, Some(&v));
 }
 
-/// command list #81 DrawIndexedX(index address, index format, index count, flags): one
-/// instance of `count` indices read from that address; the bound index buffer stays
-pub(super) unsafe extern "system" fn draw_indexed_x(this: *mut c_void, va: u64, format: DXGI_FORMAT, count: u32, _flags: u32) {
+/// command list #81 DrawIndexedX(index address, index format, index count, index offset): one
+/// instance of `count` indices read from that address with `index_offset` forwarded as
+/// `BaseVertexLocation`; the bound index buffer stays untouched.
+pub(super) unsafe extern "system" fn draw_indexed_x(this: *mut c_void, va: u64, format: DXGI_FORMAT, count: u32, index_offset: u32) {
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
     let _c = super::bind::capture_work(this, || super::capture::WorkKind::DrawIndexedX { va, format: format.0, indices: count }, true);
     static N: AtomicU64 = AtomicU64::new(0);
@@ -6140,7 +6141,8 @@ pub(super) unsafe extern "system" fn draw_indexed_x(this: *mut c_void, va: u64, 
     if count == 0 {
         return;
     }
-    let Some(list) = super::bind::prepare_indexed_draw(this, count, 1, 0, 0) else {
+    let base_vertex = index_offset as i32;
+    let Some(list) = super::bind::prepare_indexed_draw(this, count, 1, 0, base_vertex) else {
         return;
     };
     let bound = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(this as usize)).and_then(|s| s.index_buffer));
@@ -6149,7 +6151,7 @@ pub(super) unsafe extern "system" fn draw_indexed_x(this: *mut c_void, va: u64, 
     let bytes = view_bytes(va, count.saturating_mul(stride));
     let view = D3D12_INDEX_BUFFER_VIEW { BufferLocation: gpu_va(this, va, bytes as usize, "DrawIndexedX indices", false), SizeInBytes: bytes, Format: format };
     set_index_buffer(this, Some(&view));
-    super::bind::emit_prepared_indexed_draw(&list, count, 1, 0, 0, 0);
+    super::bind::emit_prepared_indexed_draw(&list, count, 1, 0, base_vertex, 0);
     set_index_buffer(this, bound.as_ref());
 }
 
@@ -9229,11 +9231,11 @@ mod tests {
             // (a draw with a PC pipeline needs the title's root signature on the list)
             super::super::bind::set_graphics_root_signature(list_ptr, 0x7400_0200 as *mut c_void);
             let before = super::super::bind::counts_snapshot();
-            draw_indexed_x(list_ptr, ib(2), DXGI_FORMAT_R16_UINT, 6, 0);
+            draw_indexed_x(list_ptr, ib(2), DXGI_FORMAT_R16_UINT, 6, 42);
             let after = super::super::bind::counts_snapshot();
-            assert_eq!(super::super::bind::last_draw_args(), (true, 6, 1, 0, 0));
+            assert_eq!(super::super::bind::last_draw_args(), (true, 6, 1, 0, 42));
             assert!(after[2] > before[2], "DRAWS_PC must increment via bind::draw_indexed_instanced");
-            assert_eq!(*fake.draws.lock().unwrap(), vec![(6, 1, 0, 0, 0)]);
+            assert_eq!(*fake.draws.lock().unwrap(), vec![(6, 1, 0, 42, 0)]);
             let ibs = std::mem::take(&mut *fake.index_buffers.lock().unwrap());
             assert_eq!(ibs.len(), 2);
             assert_eq!(ibs[0].unwrap().BufferLocation, ib(2));
@@ -9243,14 +9245,16 @@ mod tests {
             assert_eq!(ibs[1].unwrap().SizeInBytes, orig_ib.SizeInBytes);
 
             // 2. Translated graphics PSO: enters bind::graphics_bound translated path (DRAWS or
-            // DRAWS_SKIPPED, NOT DRAWS_PC) instead of bypassing bind.rs directly to PC slot 13.
+            // DRAWS_SKIPPED, NOT DRAWS_PC) instead of bypassing bind.rs directly to PC slot 13,
+            // preserving the full 32-bit IndexOffset bit pattern as BaseVertexLocation.
             let translated_pso = 0x7400_0055usize;
             real::register_translated_graphics_for_test(translated_pso);
             super::super::bind::reset(list_ptr, 0x7400_0100, translated_pso);
             let before = super::super::bind::counts_snapshot();
-            draw_indexed_x(list_ptr, ib(3), DXGI_FORMAT_R32_UINT, 12, 0);
+            let high_offset = 0x8000_0007u32;
+            draw_indexed_x(list_ptr, ib(3), DXGI_FORMAT_R32_UINT, 12, high_offset);
             let after = super::super::bind::counts_snapshot();
-            assert_eq!(super::super::bind::last_draw_args(), (true, 12, 1, 0, 0));
+            assert_eq!(super::super::bind::last_draw_args(), (true, 12, 1, 0, high_offset as i32));
             assert_eq!(
                 (after[0] + after[1]) - (before[0] + before[1]),
                 1,
