@@ -959,6 +959,74 @@ mod tests {
         dev
     }
 
+    #[test]
+    fn block_compressed_mips_round_trip_through_d3d12() {
+        use crate::gpu::texture::{upload, Subresource};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB,
+            DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        };
+
+        const WIDTH: usize = 2048;
+        const HEIGHT: usize = 1024;
+        const LEVELS: usize = 12;
+        let make_subs = |with_alpha| (0..LEVELS)
+            .map(|level| {
+                let (width, height) = ((WIDTH >> level).max(1), (HEIGHT >> level).max(1));
+                let rgb = if level % 2 == 0 { 255 } else { 0 };
+                let alpha = if with_alpha { 91 } else { 255 };
+                let pixel = [rgb, rgb, rgb, alpha];
+                let rgba = vec![pixel; width * height];
+                use crate::gpu::block_compression::{encode_bc3_rgba8, encode_opaque_rgba8};
+                let (encode, block_bytes): (fn(usize, usize, &[u8]) -> Option<Vec<u8>>, usize) =
+                    if with_alpha { (encode_bc3_rgba8, 16) } else { (encode_opaque_rgba8, 8) };
+                let data = encode(width, height, rgba.as_flattened()).unwrap();
+                Subresource { rows: height.div_ceil(4), row_bytes: width.div_ceil(4) * block_bytes, depth: 1, data }
+            })
+            .collect::<Vec<_>>();
+        let opaque = make_subs(false);
+        let alpha = make_subs(true);
+        unsafe {
+            let Some(dev) = test_device() else { return };
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            for (native, format, subs) in [
+                (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_BC1_UNORM, &opaque),
+                (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM_SRGB, &opaque),
+                (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_BC3_UNORM, &alpha),
+                (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM_SRGB, &alpha),
+            ] {
+                let mut desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: WIDTH as u64,
+                    Height: HEIGHT as u32,
+                    DepthOrArraySize: 1,
+                    MipLevels: LEVELS as u16,
+                    Format: native,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                let full = dev.GetResourceAllocationInfo(0, &[desc]).SizeInBytes;
+                desc.Format = format;
+                let compressed = dev.GetResourceAllocationInfo(0, &[desc]).SizeInBytes;
+                assert!(compressed < full, "{format:?}: {compressed} vs {full} bytes");
+                eprintln!("{format:?}: {compressed} vs {full} D3D12 allocation bytes");
+                let mut resource: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource,
+                ).unwrap();
+                let resource = resource.unwrap();
+                upload(&dev, &queue, &resource, subs, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON).unwrap();
+                let got = read_back(&dev, &queue, &resource, LEVELS);
+                for (mip, (bytes, sub)) in got.iter().zip(subs).enumerate() {
+                    assert_eq!(bytes, &sub.data, "mip {mip}");
+                }
+                dev.GetDeviceRemovedReason().unwrap();
+            }
+        }
+    }
+
     /// Textures of every kind: (dimension, width, height, slices or depth, levels, format, layout).
     const KINDS: [(u32, u64, u32, u16, u16, u32, u32); 10] = [
         (3, 64, 64, 2, 3, 28, 0x105),
