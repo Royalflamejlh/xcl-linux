@@ -4880,10 +4880,17 @@ unsafe fn trace_fullscreen(this: *mut c_void, pso: usize, groups: [u32; 3]) {
     crate::xlog_info!("frame trace: … its indices name: {}", if res.is_empty() { "nothing".to_string() } else { res.join("; ") });
 }
 
-/// #148 AllocateUploadMemory(size, alignment) → CPU/GPU pointer in unified memory (used by
-/// `XboxBvhBuilder.dll` and other console middleware on default title command lists).
+/// #148 AllocateFromCommandAllocatorX(UINT sizeBytes, UINT alignmentBytes) → CPU/GPU pointer
+/// in unified memory (used by `XboxBvhBuilder.dll` and other console middleware on default
+/// title command lists). Takes 32-bit `u32` parameters per the console x64 ABI so upper 32
+/// register bits do not turn small allocations into multi-GB failures.
+pub(super) unsafe extern "system" fn allocate_from_command_allocator_x(this: *mut c_void, size: u32, align: u32) -> *mut u8 {
+    allocate_upload_memory(this, size as usize, align as usize)
+}
+
+/// Allocate temporary upload memory backed by the command list's unified-memory arena.
 /// Freed automatically when the list's command allocator is reset.
-pub(super) unsafe extern "system" fn allocate_upload_memory(this: *mut c_void, size: usize, align: usize) -> *mut u8 {
+pub(super) unsafe fn allocate_upload_memory(this: *mut c_void, size: usize, align: usize) -> *mut u8 {
     let Some(u) = crate::gpu::uma::get() else {
         return std::ptr::null_mut();
     };

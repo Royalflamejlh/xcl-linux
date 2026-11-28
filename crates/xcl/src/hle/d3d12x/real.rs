@@ -1676,7 +1676,7 @@ fn console_slots(kind: Kind) -> Vec<(usize, usize)> {
                 (132, l::flush_cache_range_x as usize),
                 // console compute/BVH builder extensions (`XboxBvhBuilder.dll`)
                 (146, l::uav_barrier_x as usize),
-                (148, b::allocate_upload_memory as usize),
+                (148, b::allocate_from_command_allocator_x as usize),
             ]
         }
         _ => vec![],
