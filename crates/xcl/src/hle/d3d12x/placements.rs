@@ -350,6 +350,13 @@ impl Registry {
     fn superseded(&self, res: usize) -> bool {
         self.live.get(&res).is_some_and(|p| !p.mapped && !p.released)
     }
+
+    /// Whether the title holds `res` and no newer placement supersedes it. A superseded target is
+    /// not current from the placement over it on, though its tiles leave the shared pages later
+    /// (`late_release::hold_unmap`).
+    fn current(&self, res: usize) -> bool {
+        self.live.get(&res).is_some_and(|p| p.mapped && !p.released)
+    }
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
@@ -536,6 +543,13 @@ pub(super) unsafe fn unmap_if_superseded(res: &ID3D12Resource) {
         super::vram::unmap_superseded_target(res);
         COUNTS[13].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Whether placement `res` is current (`Registry::current`): one a sampled texture placed in its
+/// memory is paired with (`vram::pair_bytes`). Takes the registry's lock, so it is not for a
+/// caller that holds `vram`'s pages (`unmap_if_superseded` takes that lock under this one).
+pub(super) fn current(res: usize) -> bool {
+    REGISTRY.lock().unwrap().as_ref().is_some_and(|r| r.current(res))
 }
 
 /// Whether any live target is currently superseded (`SUPERSEDED != 0`).
@@ -828,5 +842,40 @@ mod tests {
         assert_eq!(r.use_again(10), vec![11]);
         assert!(!r.superseded(10));
         assert_eq!(r.unmapped, 0);
+    }
+
+    /// `XCL_PAIR_PAGES=1`: a 1280x720 R9G9B9E5 view (60 pages) placed at the address of a live
+    /// R32_UINT target (57 pages) lies around it and supersedes it; capped to the target's pages it
+    /// is on the same pages, and the two are one memory under two descriptions.
+    #[test]
+    fn a_capped_pair_is_on_the_same_pages() {
+        let mut r = Registry::default();
+        let x = 0x12_3a00_0000usize;
+        place(&mut r, 1, x, (x, x + 57 * K64), Kind::Target);
+        let (_, c) = place(&mut r, 2, x, (x, x + 60 * K64), Kind::Sampled);
+        assert_eq!(overlaps(&c), [(1, Overlap::Around)]);
+        assert!(supersedes(c[0].overlap, Kind::Target, Backing::Pages(1), false, true));
+        let (_, c) = place(&mut r, 3, x, (x, x + 57 * K64), Kind::Sampled);
+        assert_eq!(overlaps(&c), [(1, Overlap::Same), (2, Overlap::Inside)]);
+        assert!(!supersedes(c[0].overlap, Kind::Target, Backing::Pages(1), false, true));
+    }
+
+    /// `XCL_PAIR_PAGES=1` pairs a sampled texture with a current target only: a superseded one is
+    /// not current from the placement over it on (before its tiles are unmapped), one the title
+    /// uses again is, and one it released is not.
+    #[test]
+    fn a_superseded_or_released_target_is_not_current() {
+        let mut r = Registry::default();
+        let x = 0x12_3a00_0000usize;
+        retiring(&mut r, 1, x, 57 * K64, Kind::Target);
+        assert!(r.current(1));
+        assert!(!r.current(9), "never placed");
+        assert_eq!(retiring(&mut r, 2, x + 8 * K64, 4 * K64, Kind::Sampled).0, [1]);
+        assert!(!r.current(1), "superseded");
+        assert!(r.current(2));
+        assert_eq!(r.use_again(1), [2]);
+        assert!(r.current(1), "used again");
+        assert!(r.release(1).is_empty());
+        assert!(!r.current(1), "released");
     }
 }
