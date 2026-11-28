@@ -245,10 +245,11 @@ const CACHED_PSO: usize = 0x278;
 /// Flags field in D3D12_GRAPHICS_PIPELINE_STATE_DESC
 const PSO_FLAGS: usize = 0x288;
 const FLAG_DYNAMIC_DEPTH_BIAS: u32 = D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS.0 as u32;
-/// RasterizerState.{DepthBias, DepthBiasClamp, SlopeScaledDepthBias} in D3D12_GRAPHICS_PIPELINE_STATE_DESC
+/// RasterizerState.{DepthBias, DepthBiasClamp, SlopeScaledDepthBias, DepthClipEnable} in D3D12_GRAPHICS_PIPELINE_STATE_DESC
 const RASTERIZER_DEPTH_BIAS: usize = 0x1D0;
 const RASTERIZER_DEPTH_BIAS_CLAMP: usize = 0x1D4;
 const RASTERIZER_SLOPE_SCALED_DEPTH_BIAS: usize = 0x1D8;
+const RASTERIZER_DEPTH_CLIP_ENABLE: usize = 0x1DC;
 /// Maximum cached depth-bias PSO variants across all base pipelines
 const MAX_DEPTH_BIAS_PSOS: usize = 1024;
 /// CreateDerivedPipelineStateX patch: { u32 part; payload } at this stride (the largest
@@ -261,10 +262,12 @@ pub(super) struct DepthBias {
     pub bias: u32,
     pub clamp: u32,
     pub slope: u32,
+    /// Optional `RasterizerState.DepthClipEnable` override (`None` = keep base PSO's value).
+    pub depth_clip: Option<bool>,
 }
 
 impl DepthBias {
-    pub(super) const ZERO: Self = Self { bias: 0, clamp: 0, slope: 0 };
+    pub(super) const ZERO: Self = Self { bias: 0, clamp: 0, slope: 0, depth_clip: None };
 
     fn canon(v: f32) -> u32 {
         if v == 0.0 {
@@ -275,11 +278,27 @@ impl DepthBias {
     }
 
     pub(super) fn new(bias: f32, clamp: f32, slope: f32) -> Self {
-        Self { bias: Self::canon(bias), clamp: Self::canon(clamp), slope: Self::canon(slope) }
+        Self { bias: Self::canon(bias), clamp: Self::canon(clamp), slope: Self::canon(slope), depth_clip: None }
+    }
+
+    pub(super) fn with_clip(bias: f32, clamp: f32, slope: f32, depth_clip: bool) -> Self {
+        Self { bias: Self::canon(bias), clamp: Self::canon(clamp), slope: Self::canon(slope), depth_clip: Some(depth_clip) }
+    }
+
+    pub(super) fn bias_only(self) -> Self {
+        Self { bias: self.bias, clamp: self.clamp, slope: self.slope, depth_clip: None }
     }
 
     pub(super) fn is_zero(self) -> bool {
         self == Self::ZERO
+    }
+
+    pub(super) fn is_zero_bias(self) -> bool {
+        self.bias == 0 && self.clamp == 0 && self.slope == 0
+    }
+
+    pub(super) fn clip_matches(self, base: Self) -> bool {
+        self.depth_clip.is_none_or(|c| base.depth_clip.is_none_or(|bc| bc == c))
     }
 
     pub(super) fn depth_bias(self) -> f32 {
@@ -298,7 +317,8 @@ impl DepthBias {
         let bias = i32::from_le_bytes(d[RASTERIZER_DEPTH_BIAS..RASTERIZER_DEPTH_BIAS + 4].try_into().unwrap()) as f32;
         let clamp = f32::from_le_bytes(d[RASTERIZER_DEPTH_BIAS_CLAMP..RASTERIZER_DEPTH_BIAS_CLAMP + 4].try_into().unwrap());
         let slope = f32::from_le_bytes(d[RASTERIZER_SLOPE_SCALED_DEPTH_BIAS..RASTERIZER_SLOPE_SCALED_DEPTH_BIAS + 4].try_into().unwrap());
-        Self::new(bias, clamp, slope)
+        let depth_clip = i32::from_le_bytes(d[RASTERIZER_DEPTH_CLIP_ENABLE..RASTERIZER_DEPTH_CLIP_ENABLE + 4].try_into().unwrap()) != 0;
+        Self::with_clip(bias, clamp, slope, depth_clip)
     }
 
     pub(super) fn patch_desc(self, d: &mut [u8; GFX_DESC]) {
@@ -306,6 +326,10 @@ impl DepthBias {
         d[RASTERIZER_DEPTH_BIAS..RASTERIZER_DEPTH_BIAS + 4].copy_from_slice(&bias_i32.to_le_bytes());
         d[RASTERIZER_DEPTH_BIAS_CLAMP..RASTERIZER_DEPTH_BIAS_CLAMP + 4].copy_from_slice(&self.clamp.to_le_bytes());
         d[RASTERIZER_SLOPE_SCALED_DEPTH_BIAS..RASTERIZER_SLOPE_SCALED_DEPTH_BIAS + 4].copy_from_slice(&self.slope.to_le_bytes());
+        if let Some(clip) = self.depth_clip {
+            let v: i32 = if clip { 1 } else { 0 };
+            d[RASTERIZER_DEPTH_CLIP_ENABLE..RASTERIZER_DEPTH_CLIP_ENABLE + 4].copy_from_slice(&v.to_le_bytes());
+        }
     }
 }
 
@@ -1654,6 +1678,7 @@ mod tests {
         assert_eq!(RASTERIZER_DEPTH_BIAS, rast + offset_of!(D3D12_RASTERIZER_DESC, DepthBias));
         assert_eq!(RASTERIZER_DEPTH_BIAS_CLAMP, rast + offset_of!(D3D12_RASTERIZER_DESC, DepthBiasClamp));
         assert_eq!(RASTERIZER_SLOPE_SCALED_DEPTH_BIAS, rast + offset_of!(D3D12_RASTERIZER_DESC, SlopeScaledDepthBias));
+        assert_eq!(RASTERIZER_DEPTH_CLIP_ENABLE, rast + offset_of!(D3D12_RASTERIZER_DESC, DepthClipEnable));
         assert_eq!(PSO_FLAGS, offset_of!(G, Flags));
         assert_eq!(FLAG_DYNAMIC_DEPTH_BIAS, 4);
 
@@ -1672,11 +1697,18 @@ mod tests {
         assert_eq!(i32::from_le_bytes(d[RASTERIZER_DEPTH_BIAS..RASTERIZER_DEPTH_BIAS + 4].try_into().unwrap()), -126);
         assert_eq!(f32::from_le_bytes(d[RASTERIZER_DEPTH_BIAS_CLAMP..RASTERIZER_DEPTH_BIAS_CLAMP + 4].try_into().unwrap()), 0.05);
         assert_eq!(f32::from_le_bytes(d[RASTERIZER_SLOPE_SCALED_DEPTH_BIAS..RASTERIZER_SLOPE_SCALED_DEPTH_BIAS + 4].try_into().unwrap()), 1.5);
-        // from_desc recovers the baked rasterizer fields
-        assert_eq!(DepthBias::from_desc(&d), DepthBias::new(-126.0, 0.05, 1.5));
-        // untouched bytes before and after the 12-byte depth-bias slice
+        // from_desc recovers the baked rasterizer fields (0x55555555 != 0 -> depth_clip = true)
+        assert_eq!(DepthBias::from_desc(&d), DepthBias::with_clip(-126.0, 0.05, 1.5, true));
+        // untouched bytes before and after the 12-byte depth-bias slice when depth_clip is None
         assert!(d[..RASTERIZER_DEPTH_BIAS].iter().all(|&x| x == 0x55));
         assert!(d[RASTERIZER_SLOPE_SCALED_DEPTH_BIAS + 4..].iter().all(|&x| x == 0x55));
+
+        // with_clip also patches DepthClipEnable without disturbing surrounding bytes
+        let bc = DepthBias::with_clip(-12.0, 0.02, 2.0, false);
+        bc.patch_desc(&mut d);
+        assert_eq!(i32::from_le_bytes(d[RASTERIZER_DEPTH_CLIP_ENABLE..RASTERIZER_DEPTH_CLIP_ENABLE + 4].try_into().unwrap()), 0);
+        assert_eq!(DepthBias::from_desc(&d), DepthBias::with_clip(-12.0, 0.02, 2.0, false));
+        assert!(d[RASTERIZER_DEPTH_CLIP_ENABLE + 4..].iter().all(|&x| x == 0x55));
 
         // enable / clear D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS touches only bit 2 of Flags
         let mut f = [0u8; GFX_DESC];

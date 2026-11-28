@@ -1849,9 +1849,10 @@ pub(super) unsafe fn on_create_with_backing(list: *mut c_void, alloc: usize, bac
     // initial PSO's static bias if non-zero (CreateCommandList resets RSSetDepthBias to 0).
     if ty != D3D12_COMMAND_LIST_TYPE_BUNDLE && pso != 0 {
         if let Some((true, static_bias)) = device_x::base_depth_bias_info(pso) {
-            if !static_bias.is_zero() && try_native_depth_bias(list, static_bias) {
+            let target = static_bias.bias_only();
+            if !target.is_zero_bias() && try_native_depth_bias(list, target) {
                 if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
-                    s.native_bias = static_bias;
+                    s.native_bias = target;
                 }
             }
         }
@@ -1941,11 +1942,17 @@ pub(super) unsafe fn on_set_pipeline_state(list: *mut c_void, pso: usize) {
         let info = if effective != 0 { device_x::base_depth_bias_info(effective) } else { None };
         if !is_bundle {
             if let Some((true, static_bias)) = info {
-                let target = s.depth_bias.unwrap_or(static_bias);
-                s.pso_dirty = false;
-                if target != s.native_bias {
-                    Some((target, s.depth_bias.is_some()))
+                if s.depth_bias.is_none_or(|b| b.clip_matches(static_bias)) {
+                    let target = s.depth_bias.unwrap_or(static_bias).bias_only();
+                    s.pso_dirty = false;
+                    if target != s.native_bias {
+                        Some((target, s.depth_bias.is_some()))
+                    } else {
+                        None
+                    }
                 } else {
+                    s.pso_dirty = true;
+                    DEPTH_BIAS_USED.store(true, Ordering::Release);
                     None
                 }
             } else {
@@ -1999,9 +2006,10 @@ pub(super) unsafe fn on_clear_state(list: *mut c_void, pso: usize) {
     };
     if !is_bundle && pso != 0 {
         if let Some((true, static_bias)) = device_x::base_depth_bias_info(pso) {
-            if !static_bias.is_zero() && try_native_depth_bias(list, static_bias) {
+            let target = static_bias.bias_only();
+            if !target.is_zero_bias() && try_native_depth_bias(list, target) {
                 if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
-                    s.native_bias = static_bias;
+                    s.native_bias = target;
                 }
             }
         }
@@ -4679,20 +4687,23 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
         let info = if bound_pso != 0 { device_x::base_depth_bias_info(bound_pso) } else { None };
         let mut applied_native = false;
         if let Some((true, static_bias)) = info {
-            let target = depth_bias.unwrap_or(static_bias);
-            if target.is_zero() {
-                applied_native = true;
-            } else if try_native_depth_bias(next_pc, target) {
-                if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(next_pc as usize))) {
-                    s.native_bias = target;
+            if depth_bias.is_none_or(|b| b.clip_matches(static_bias)) {
+                let target = depth_bias.unwrap_or(static_bias).bias_only();
+                if target.is_zero_bias() {
+                    applied_native = true;
+                } else if try_native_depth_bias(next_pc, target) {
+                    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(next_pc as usize))) {
+                        s.native_bias = target;
+                    }
+                    applied_native = true;
                 }
-                applied_native = true;
             }
         } else if bound_pso == 0 {
             if let Some(b) = depth_bias {
-                if device_x::dynamic_depth_bias_supported(dev_raw as *mut c_void) && try_native_depth_bias(next_pc, b) {
+                let target = b.bias_only();
+                if device_x::dynamic_depth_bias_supported(dev_raw as *mut c_void) && try_native_depth_bias(next_pc, target) {
                     if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(next_pc as usize))) {
-                        s.native_bias = b;
+                        s.native_bias = target;
                     }
                     applied_native = true;
                 }
@@ -5496,12 +5507,19 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
 }
 
-/// command list #94 RSSetDepthBiasX(depthBias, depthBiasClamp, slopeScaledDepthBias):
-/// dynamic depth bias override. Uses `ID3D12GraphicsCommandList9::RSSetDepthBias` natively
-/// when `D3D12_FEATURE_D3D12_OPTIONS16::DynamicDepthBiasSupported` and the bound PSO support
-/// it (preserving exact `f32` bias with zero PSO derivation), falling back to the patched-PSO
-/// cache (`device_x::depth_bias_pso`) otherwise.
-pub(super) unsafe extern "system" fn set_depth_bias_x(this: *mut c_void, depth_bias: f32, depth_bias_clamp: f32, slope_scaled_depth_bias: f32) {
+/// command list #94 (#96 in the newer layout)
+/// `RSSetDepthBiasX(DepthBias: INT, DepthBiasClamp: FLOAT, SlopeScaledDepthBias: FLOAT, DepthClipEnable: BOOL)`:
+/// dynamic depth bias and depth-clip override. Uses `ID3D12GraphicsCommandList9::RSSetDepthBias`
+/// natively when `D3D12_FEATURE_D3D12_OPTIONS16::DynamicDepthBiasSupported`, the bound PSO supports
+/// it, and `DepthClipEnable` matches the bound PSO's `RasterizerState.DepthClipEnable`; falls back
+/// to the patched-PSO cache (`device_x::depth_bias_pso`) otherwise.
+pub(super) unsafe extern "system" fn set_depth_bias_x(
+    this: *mut c_void,
+    depth_bias: i32,
+    depth_bias_clamp: f32,
+    slope_scaled_depth_bias: f32,
+    depth_clip_enable: i32,
+) {
     static NON_FINITE: AtomicU64 = AtomicU64::new(0);
     let clean = |v: f32| {
         if v.is_finite() {
@@ -5513,7 +5531,12 @@ pub(super) unsafe extern "system" fn set_depth_bias_x(this: *mut c_void, depth_b
             0.0
         }
     };
-    let bias = DepthBias::new(clean(depth_bias), clean(depth_bias_clamp), clean(slope_scaled_depth_bias));
+    let bias = DepthBias::with_clip(
+        depth_bias as f32,
+        clean(depth_bias_clamp),
+        clean(slope_scaled_depth_bias),
+        depth_clip_enable != 0,
+    );
     let key = this as usize;
 
     let (bound_pso, is_bundle) = {
@@ -5522,20 +5545,23 @@ pub(super) unsafe extern "system" fn set_depth_bias_x(this: *mut c_void, depth_b
         (s.bound_pso, s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE))
     };
 
+    let base_info = if bound_pso != 0 { device_x::base_depth_bias_info(bound_pso) } else { None };
     let can_native = if is_bundle {
         false
+    } else if let Some((dyn_ok, static_bias)) = base_info {
+        dyn_ok && bias.clip_matches(static_bias)
     } else if bound_pso != 0 {
-        matches!(device_x::base_depth_bias_info(bound_pso), Some((true, _)))
+        false
     } else {
         device_of(this).is_some_and(|dev| device_x::dynamic_depth_bias_supported(dev.as_raw()))
     };
 
     if can_native {
-        let target = if bias.is_zero() { DepthBias::ZERO } else { bias };
+        let target = bias.bias_only();
         let (need_restore_base, need_native_call) = {
             let mut g = LISTS.lock().unwrap();
             let s = g.get_or_insert_with(HashMap::new).entry(key).or_default();
-            s.depth_bias = if bias.is_zero() { None } else { Some(bias) };
+            s.depth_bias = Some(bias);
             s.pso_dirty = false;
             let restore = s.using_fallback_pso && s.bound_pso != 0;
             s.using_fallback_pso = false;
@@ -5555,7 +5581,7 @@ pub(super) unsafe extern "system" fn set_depth_bias_x(this: *mut c_void, depth_b
             return;
         }
         // ID3D12GraphicsCommandList9 unavailable: fall through to patched-PSO fallback.
-        if !bias.is_zero() {
+        if base_info.is_none_or(|(_, static_bias)| bias != static_bias) {
             if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&key)) {
                 s.pso_dirty = true;
             }
@@ -5564,14 +5590,15 @@ pub(super) unsafe extern "system" fn set_depth_bias_x(this: *mut c_void, depth_b
         return;
     }
 
+    let matches_base = base_info.is_some_and(|(_, static_bias)| bias == static_bias);
     let restore = {
         let mut g = LISTS.lock().unwrap();
         let s = g.get_or_insert_with(HashMap::new).entry(key).or_default();
-        if bias.is_zero() {
-            let was_active = s.depth_bias.take().is_some();
+        if matches_base {
             let was_fallback = std::mem::take(&mut s.using_fallback_pso);
+            s.depth_bias = Some(bias);
             s.pso_dirty = false;
-            if (was_active || was_fallback) && s.bound_pso != 0 {
+            if was_fallback && s.bound_pso != 0 {
                 Some(s.bound_pso)
             } else {
                 None
@@ -8839,31 +8866,31 @@ mod tests {
             on_create(raw, alloc.as_raw() as usize, pso_dyn_zero, D3D12_COMMAND_LIST_TYPE_DIRECT);
 
             if supported && has_list9 {
-                // Fractional f32 depth bias takes the native ID3D12GraphicsCommandList9 path
-                // without rounding to i32 or dirtying the patched-PSO fallback cache.
-                set_depth_bias_x(raw, -125.75, 0.05, 1.25);
+                // Integer depth bias with matching DepthClipEnable takes the native
+                // ID3D12GraphicsCommandList9 path without dirtying the patched-PSO fallback cache.
+                set_depth_bias_x(raw, -125, 0.05, 1.25, 1);
                 {
                     let g = LISTS.lock().unwrap();
                     let s = g.as_ref().unwrap().get(&key).unwrap();
-                    assert_eq!(s.depth_bias, Some(DepthBias::new(-125.75, 0.05, 1.25)));
-                    assert_eq!(s.native_bias, DepthBias::new(-125.75, 0.05, 1.25));
-                    assert_eq!(s.native_bias.depth_bias(), -125.75);
+                    assert_eq!(s.depth_bias, Some(DepthBias::with_clip(-125.0, 0.05, 1.25, true)));
+                    assert_eq!(s.native_bias, DepthBias::new(-125.0, 0.05, 1.25));
+                    assert_eq!(s.native_bias.depth_bias(), -125.0);
                     assert!(!s.pso_dirty);
                 }
                 assert_eq!(device_x::depth_bias_cache_len(), cache_before);
 
                 // Resetting depth bias to 0 updates native_bias to ZERO without touching fallback cache.
-                set_depth_bias_x(raw, 0.0, 0.0, 0.0);
+                set_depth_bias_x(raw, 0, 0.0, 0.0, 1);
                 {
                     let g = LISTS.lock().unwrap();
                     let s = g.as_ref().unwrap().get(&key).unwrap();
-                    assert!(s.depth_bias.is_none());
+                    assert_eq!(s.depth_bias, Some(DepthBias::with_clip(0.0, 0.0, 0.0, true)));
                     assert_eq!(s.native_bias, DepthBias::ZERO);
                     assert!(!s.pso_dirty);
                 }
 
-                // Binding a dynamic PSO with non-zero static bias syncs native_bias to its static bias.
-                on_set_pipeline_state(raw, pso_dyn_static);
+                // ClearState drops the dynamic override so a dynamic PSO with static bias seeds native_bias.
+                on_clear_state(raw, pso_dyn_static);
                 {
                     let g = LISTS.lock().unwrap();
                     let s = g.as_ref().unwrap().get(&key).unwrap();
@@ -8883,11 +8910,11 @@ mod tests {
 
             // Non-dynamic PSO must fall back to the patched-PSO cache (pso_dirty = true).
             on_set_pipeline_state(raw, pso_static_only);
-            set_depth_bias_x(raw, -50.0, 0.0, 0.0);
+            set_depth_bias_x(raw, -50, 0.0, 0.0, 1);
             {
                 let g = LISTS.lock().unwrap();
                 let s = g.as_ref().unwrap().get(&key).unwrap();
-                assert_eq!(s.depth_bias, Some(DepthBias::new(-50.0, 0.0, 0.0)));
+                assert_eq!(s.depth_bias, Some(DepthBias::with_clip(-50.0, 0.0, 0.0, true)));
                 assert!(s.pso_dirty);
             }
             on_release(key);
@@ -8895,7 +8922,7 @@ mod tests {
             // Bundle lists cannot call ID3D12GraphicsCommandList9::RSSetDepthBias and must fall back.
             let b_raw = 0x9100_00F0usize as *mut c_void;
             on_create(b_raw, 0x100, pso_dyn_zero, D3D12_COMMAND_LIST_TYPE_BUNDLE);
-            set_depth_bias_x(b_raw, -75.0, 0.0, 0.0);
+            set_depth_bias_x(b_raw, -75, 0.0, 0.0, 1);
             {
                 let g = LISTS.lock().unwrap();
                 let s = g.as_ref().unwrap().get(&(b_raw as usize)).unwrap();
@@ -8911,7 +8938,7 @@ mod tests {
     }
 
     #[test]
-    fn depth_bias_native_path_exact_f32_and_list9_fallback() {
+    fn depth_bias_native_path_int_abi_depth_clip_and_list9_fallback() {
         use std::cell::RefCell;
         use std::rc::Rc;
 
@@ -8938,9 +8965,9 @@ mod tests {
         let pso_dyn_zero = 0x9200_0010usize;
         let pso_dyn_static = 0x9200_0011usize;
         let pso_static_only = 0x9200_0012usize;
-        device_x::register_test_base(pso_dyn_zero, true, DepthBias::ZERO);
-        device_x::register_test_base(pso_dyn_static, true, DepthBias::new(-500.0, 0.25, 2.0));
-        device_x::register_test_base(pso_static_only, false, DepthBias::ZERO);
+        device_x::register_test_base(pso_dyn_zero, true, DepthBias::with_clip(0.0, 0.0, 0.0, true));
+        device_x::register_test_base(pso_dyn_static, true, DepthBias::with_clip(-500.0, 0.25, 2.0, true));
+        device_x::register_test_base(pso_static_only, false, DepthBias::with_clip(0.0, 0.0, 0.0, true));
 
         let cache_before = device_x::depth_bias_cache_len();
         unsafe {
@@ -8952,44 +8979,60 @@ mod tests {
             on_set_pipeline_state(l, pso_dyn_zero);
             assert_eq!(calls.borrow().last(), Some(&(key, 0.0, 0.0, 0.0)));
 
-            // 3. Fractional f32 override is forwarded verbatim (no i32 rounding, no fallback PSO cache).
-            set_depth_bias_x(l, -1000.5, 0.05, 1.5);
-            assert_eq!(calls.borrow().last(), Some(&(key, -1000.5, 0.05, 1.5)));
+            // 3. Console x64 ABI: INT DepthBias (EDX) + FLOAT clamp/slope + matching BOOL DepthClipEnable
+            //    forwards cleanly via native RSSetDepthBias with zero fallback PSO derivation.
+            let abi_fn: unsafe extern "system" fn(*mut c_void, i32, f32, f32, i32) = set_depth_bias_x;
+            abi_fn(l, -1000, 0.05, 1.5, 1);
+            assert_eq!(calls.borrow().last(), Some(&(key, -1000.0, 0.05, 1.5)));
             assert_eq!(device_x::depth_bias_cache_len(), cache_before);
             {
                 let g = LISTS.lock().unwrap();
                 let s = g.as_ref().unwrap().get(&key).unwrap();
                 assert!(!s.pso_dirty);
-                assert_eq!(s.native_bias, DepthBias::new(-1000.5, 0.05, 1.5));
+                assert_eq!(s.native_bias, DepthBias::new(-1000.0, 0.05, 1.5));
+                assert_eq!(s.depth_bias, Some(DepthBias::with_clip(-1000.0, 0.05, 1.5, true)));
             }
 
-            // 4. Switching between dynamic PSOs while override is active keeps the override without redundant calls.
+            // 4. Switching between dynamic PSOs with matching DepthClipEnable keeps the override without redundant calls.
             let n_before = calls.borrow().len();
             on_set_pipeline_state(l, pso_dyn_static);
             assert_eq!(calls.borrow().len(), n_before);
+            assert!(!LISTS.lock().unwrap().as_ref().unwrap().get(&key).unwrap().pso_dirty);
 
-            // 5. Resetting to (0, 0, 0) sets native bias to (0, 0, 0); ClearState with static-bias PSO re-seeds it.
-            set_depth_bias_x(l, 0.0, 0.0, 0.0);
-            assert_eq!(calls.borrow().last(), Some(&(key, 0.0, 0.0, 0.0)));
-            on_clear_state(l, pso_dyn_static);
-            assert_eq!(calls.borrow().last(), Some(&(key, -500.0, 0.25, 2.0)));
-
-            // 6. If ID3D12GraphicsCommandList9 is unavailable, set_depth_bias_x falls back cleanly to pso_dirty.
-            on_set_pipeline_state(l, pso_dyn_zero);
-            allow.set(false);
-            set_depth_bias_x(l, -42.5, 0.0, 0.0);
+            // 5. Overriding DepthClipEnable=FALSE against a PSO with DepthClipEnable=TRUE cannot use native
+            //    RSSetDepthBias and must route to the patched-PSO fallback.
+            let n_before = calls.borrow().len();
+            abi_fn(l, 0, 0.0, 0.0, 0);
+            assert_eq!(calls.borrow().len(), n_before);
             {
                 let g = LISTS.lock().unwrap();
                 let s = g.as_ref().unwrap().get(&key).unwrap();
                 assert!(s.pso_dirty);
-                assert_eq!(s.depth_bias, Some(DepthBias::new(-42.5, 0.0, 0.0)));
+                assert_eq!(s.depth_bias, Some(DepthBias::with_clip(0.0, 0.0, 0.0, false)));
             }
 
-            // 7. Non-dynamic PSO always uses the patched-PSO fallback and never invokes RSSetDepthBias.
+            // 6. Restoring DepthClipEnable=TRUE returns to native RSSetDepthBias; ClearState re-seeds static bias.
+            abi_fn(l, 0, 0.0, 0.0, 1);
+            assert_eq!(calls.borrow().last(), Some(&(key, 0.0, 0.0, 0.0)));
+            on_clear_state(l, pso_dyn_static);
+            assert_eq!(calls.borrow().last(), Some(&(key, -500.0, 0.25, 2.0)));
+
+            // 7. If ID3D12GraphicsCommandList9 is unavailable, set_depth_bias_x falls back cleanly to pso_dirty.
+            on_set_pipeline_state(l, pso_dyn_zero);
+            allow.set(false);
+            abi_fn(l, -42, 0.0, 0.0, 1);
+            {
+                let g = LISTS.lock().unwrap();
+                let s = g.as_ref().unwrap().get(&key).unwrap();
+                assert!(s.pso_dirty);
+                assert_eq!(s.depth_bias, Some(DepthBias::with_clip(-42.0, 0.0, 0.0, true)));
+            }
+
+            // 8. Non-dynamic PSO always uses the patched-PSO fallback and never invokes RSSetDepthBias.
             allow.set(true);
             let n_before = calls.borrow().len();
             on_set_pipeline_state(l, pso_static_only);
-            set_depth_bias_x(l, -10.0, 0.0, 0.0);
+            abi_fn(l, -10, 0.0, 0.0, 1);
             assert_eq!(calls.borrow().len(), n_before);
             {
                 let g = LISTS.lock().unwrap();
