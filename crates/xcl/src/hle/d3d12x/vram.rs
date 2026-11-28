@@ -701,6 +701,29 @@ pub(super) fn is_placed_texture(resource: usize) -> bool {
     PLACED_TEXTURES.lock().unwrap().as_ref().is_some_and(|textures| textures.contains(&resource))
 }
 
+/// The console bytes a placed sampled texture owns pages for when `XCL_PAIR_PAGES=1` capped them
+/// below its own size (`pair_bytes`, kept in its `Target`): `title_textures` keeps the same
+/// extent. None for a texture no pair capped, whatever size it was placed with; a texture the GPU
+/// writes is never capped (`pair_partners`).
+pub(super) fn pair_capped_bytes(resource: usize) -> Option<u64> {
+    if !pair_pages() {
+        return None;
+    }
+    let g = PAGES.lock().unwrap();
+    g.values().flatten().find_map(|pages| pages.targets.get(&resource)).filter(|t| t.capped).and_then(|t| t.console_bytes)
+}
+
+/// The tiles `[0, n)` a texture `pair_capped_bytes` capped has pages of its own for (`owned_pages`):
+/// its tiles after them are the extra pages it shares with the texture the title placed after it,
+/// and its uploads stop before them (`texture_upload::Item::own_tiles`). None for one no pair capped.
+pub(super) fn pair_capped_tiles(resource: usize) -> Option<u32> {
+    if !pair_pages() {
+        return None;
+    }
+    let g = PAGES.lock().unwrap();
+    let t = g.values().flatten().find_map(|pages| pages.targets.get(&resource)).filter(|t| t.capped)?;
+    owned_pages(t.va, t.console_bytes, t.total as usize).map(|(_, n)| n as u32)
+}
 
 #[cfg(test)]
 pub(super) fn forget(resource: usize) {
@@ -1152,6 +1175,10 @@ struct Target {
     /// sampled texture placed in its memory is capped to (`pair_bytes`). None: no texture is
     /// capped to this one's pages
     pair: Option<u64>,
+    /// `XCL_PAIR_PAGES=1`: `console_bytes` is not the size the texture was placed with but a
+    /// written one's in its memory (`pair_bytes`), which `title_textures` keeps as its extent
+    /// (`pair_capped_bytes`)
+    capped: bool,
 }
 
 /// The tiles of a texture whose levels get video memory when an upload first has texels for
@@ -2393,7 +2420,7 @@ fn pair_pages() -> bool {
 
 /// `pair_pages` for a test (under `VRAM_TEST_LOCK`)
 #[cfg(test)]
-static PAIR_PAGES_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static PAIR_PAGES_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The textures of `targets` a sampled one placed at `va` with `total` tiles can be paired with
 /// (`pair_bytes`), each with its size on the console: the mapped ones at the same address and
@@ -2430,7 +2457,7 @@ fn pair_bytes(partners: &[(usize, u64)], current: impl Fn(usize) -> bool, consol
 /// `pair`: `XCL_PAIR_PAGES=1` – a sampled texture is capped to a written one in its memory
 /// (`pair_bytes`); for a texture the GPU writes, also that `console_bytes` is its known size.
 #[allow(clippy::too_many_arguments)]
-unsafe fn place_on_pages(
+pub(super) unsafe fn place_on_pages(
     dev: &ID3D12Device,
     this: *mut c_void,
     va: usize,
@@ -2528,6 +2555,7 @@ unsafe fn place_on_pages(
     // (the size kept in the `Target` is the capped one: lazy levels, `unmap_levels` and the
     // range handed to `placements` go by the same pages as `bind`)
     let writer = gpu_owned(desc.Flags.0 as u32);
+    let given_bytes = console_bytes;
     let console_bytes = if pair {
         let partners = match PAGES.lock().unwrap().get(&dev_key) {
             Some(Some(pages)) => pair_partners(&pages.targets, va, total, writer),
@@ -2547,6 +2575,7 @@ unsafe fn place_on_pages(
     } else {
         console_bytes
     };
+    let capped = console_bytes != given_bytes;
     let pair = if pair && writer { console_bytes } else { None };
     let texels = (!require_aligned && super::memory_report::enabled()).then(|| TexelMeta::from_desc(desc, levels.is_none()));
     let bound = {
@@ -2557,12 +2586,12 @@ unsafe fn place_on_pages(
                 LEVEL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 LEVEL_STATS[1].fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
                 record_texel_insert(&texels);
-                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels, recycle: recycle_key, pair });
+                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels, recycle: recycle_key, pair, capped });
                 true
             } else if let Some((used, used_extra)) = pages.bind(dev, res, va, console_bytes, total) {
                 pages.keep_pools(dev, pages_role(desc.Flags.0 as u32), &used, &used_extra);
                 record_texel_insert(&texels);
-                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels, recycle: recycle_key, pair });
+                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels, recycle: recycle_key, pair, capped });
                 true
             } else {
                 false
@@ -3134,7 +3163,7 @@ pub fn page_bytes() -> (usize, usize) {
 }
 
 /// Heaps of every kind of resource in one (resource heap tier 2) – else no arenas.
-fn tier2(dev: &ID3D12Device) -> bool {
+pub(super) fn tier2(dev: &ID3D12Device) -> bool {
     let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     unsafe { dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut o as *mut _ as *mut c_void, std::mem::size_of_val(&o) as u32).is_ok() && o.ResourceHeapTier.0 >= 2 }
 }
@@ -4356,6 +4385,7 @@ mod tests {
             texels: None,
             recycle: None,
             pair: None,
+            capped: false,
         };
 
         assert_eq!(target_page_keys(&target), (vec![0x1000], vec![(0x2000, 1)]));
@@ -5041,7 +5071,7 @@ mod tests {
 
     /// A placed texture as `place_on_pages` keeps it; `pair`: its known size if the GPU writes it.
     fn pair_target(va: usize, total: u32, console_bytes: Option<u64>, mapped: bool, pair: Option<u64>) -> Target {
-        Target { va, console_bytes, total, mapped, used: Vec::new(), used_extra: Vec::new(), levels: None, texels: None, recycle: None, pair }
+        Target { va, console_bytes, total, mapped, used: Vec::new(), used_extra: Vec::new(), levels: None, texels: None, recycle: None, pair, capped: false }
     }
 
     /// `pair_bytes` of a sampled texture, every partner in `targets` a current placement.
@@ -5125,6 +5155,66 @@ mod tests {
         assert_eq!(owned_pages(va, targets[&2].console_bytes, 60), Some((va, 57)));
         // a third one with no written partner is not capped: the capped one does not pass its cap on
         assert_eq!(paired(&targets, va, 60, Some(0x3c_0000)), Some(0x3c_0000));
+    }
+
+    /// `register` takes the extent a view owns from `pair_capped_bytes` (the `Target` the pair cap
+    /// shrank), so its range in `title_textures` stops where the written texture's pages do.
+    /// Without the cap passed through, the view's range (0x3c0000) covers the neighbour's first
+    /// bytes.
+    #[test]
+    fn gpu_register_takes_the_cap_from_the_pair() {
+        let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = super::super::title_textures::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            if !tier2(&dev) {
+                return crate::gpu::recomp::runner::skip_test("no tier-2 reserved resources");
+            }
+            super::super::real::adopt(dev.as_raw(), super::super::real::Kind::Device);
+            let sample = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+            let tex = |format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1280, Height: 720, DepthOrArraySize: 1, MipLevels: 1, Format: format, SampleDesc: sample, Flags: flags, ..Default::default() };
+            let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+            let va = 0x12_3b00_0000usize;
+            let place_one = |va: usize, d: &D3D12_RESOURCE_DESC, bytes: u64, owned: bool| {
+                let mut p = std::ptr::null_mut();
+                let state = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+                let hr = place_on_pages(&dev, dev.as_raw(), va, d, state, std::ptr::null(), Some(bytes), owned, false, true, riid, &mut p);
+                (hr.is_some_and(|hr| hr >= 0) && !p.is_null()).then(|| ID3D12Resource::from_raw(p))
+            };
+            let written = place_one(va, &tex(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), 0x38_4000, true);
+            let view = place_one(va, &tex(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D12_RESOURCE_FLAG_NONE), 0x3c_0000, false);
+            // (a sampled texture with no written one in its memory, placed with less than XG's size)
+            let alone = place_one(va + 0x100_0000, &tex(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D12_RESOURCE_FLAG_NONE), 0x38_4000, false);
+            let (Some(written), Some(view), Some(alone)) = (written, view, alone) else {
+                return crate::gpu::recomp::runner::skip_test("reserved textures not available");
+            };
+            // (the switch for this test only, off again when an assert below fails)
+            struct PairPages;
+            impl Drop for PairPages {
+                fn drop(&mut self) {
+                    PAIR_PAGES_FOR_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            PAIR_PAGES_FOR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+            let on = PairPages;
+            assert_eq!(pair_capped_bytes(view.as_raw() as usize), Some(0x38_4000));
+            assert_eq!(pair_capped_bytes(written.as_raw() as usize), None, "a written texture is not capped");
+            assert_eq!(pair_capped_bytes(alone.as_raw() as usize), None, "the size a texture was placed with is not a cap");
+            let console = super::super::title_textures::tests::console_desc(3, 1280, 720, 1, 1, 67, 0x2);
+            let registered = super::super::title_textures::register(dev.as_raw(), view.as_raw(), va, &console, D3D12_RESOURCE_STATE_COPY_DEST);
+            drop(on);
+            let at = |off: usize| super::super::title_textures::overlapping(va + off, 0x1000).into_iter().filter(|&(r, _)| r == view.as_raw() as usize).count();
+            let (inside, past) = (at(0x38_3000), at(0x38_4000));
+            super::super::title_textures::forget(view.as_raw() as usize);
+            registered.unwrap();
+            assert_eq!(inside, 1, "the view's range covers its own pages");
+            assert_eq!(past, 0, "and stops where the written texture's pages do");
+        }
     }
 
     /// On the GPU, through `place_on_pages`: a written texture made after a smaller sampled one at
