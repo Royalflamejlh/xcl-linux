@@ -961,6 +961,7 @@ mod tests {
 
     #[test]
     fn block_compressed_mips_round_trip_through_d3d12() {
+        use crate::gpu::block_compression::{encode_bc3_rgba8, encode_opaque_rgba8};
         use crate::gpu::texture::{upload, Subresource};
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB,
@@ -971,17 +972,21 @@ mod tests {
         const WIDTH: usize = 2048;
         const HEIGHT: usize = 1024;
         const LEVELS: usize = 12;
+        // This fixture checks allocation and upload across the full mip chain.
+        // Small encoder fixtures cover endpoint refinement without slowing the debug suite.
         let make_subs = |with_alpha| (0..LEVELS)
             .map(|level| {
                 let (width, height) = ((WIDTH >> level).max(1), (HEIGHT >> level).max(1));
-                let rgb = if level % 2 == 0 { 255 } else { 0 };
-                let alpha = if with_alpha { 91 } else { 255 };
-                let pixel = [rgb, rgb, rgb, alpha];
-                let rgba = vec![pixel; width * height];
-                use crate::gpu::block_compression::{encode_bc3_rgba8, encode_opaque_rgba8};
-                let (encode, block_bytes): (fn(usize, usize, &[u8]) -> Option<Vec<u8>>, usize) =
-                    if with_alpha { (encode_bc3_rgba8, 16) } else { (encode_opaque_rgba8, 8) };
-                let data = encode(width, height, rgba.as_flattened()).unwrap();
+                let rgba: Vec<[u8; 4]> = (0..width * height).map(|i| {
+                    let shade = ((i % width) % 4 + 4 * ((i / width + level) % 4)) as u8;
+                    [77 + 9 * shade, 37 + 7 * shade, 200 - 12 * shade, if with_alpha { 17 * shade } else { 255 }]
+                }).collect();
+                let (data, block_bytes) = if with_alpha {
+                    (encode_bc3_rgba8(width, height, rgba.as_flattened()), 16)
+                } else {
+                    (encode_opaque_rgba8(width, height, rgba.as_flattened()), 8)
+                };
+                let data = data.unwrap();
                 Subresource { rows: height.div_ceil(4), row_bytes: width.div_ceil(4) * block_bytes, depth: 1, data }
             })
             .collect::<Vec<_>>();
