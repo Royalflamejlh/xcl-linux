@@ -5,7 +5,7 @@
 //! `recomp/emit.rs` `mimg` and `bvh_intersect`; compute rules: no implicit
 //! derivatives, so implicit-LOD samples take LOD 0 / the bias).
 
-use super::lower::{err, LResult, Lw, VAR_VGPR};
+use super::lower::{err, LResult, Lw, VAR_VGPR, VAR_WIN};
 use super::module::{BinOp, Pred, Value};
 use super::ops::{AtomicOp, CompType, Sampler, TexKind, Texture};
 use super::ops_core::op;
@@ -948,7 +948,22 @@ impl Lw {
             let act = self.act();
             let out = [self.tmp_var(), self.tmp_var(), self.tmp_var(), self.tmp_var()];
             self.guarded(act, &mut |lw| {
-                lw.bvh_intersect(ty, a, extent, origin, dir, inv, sort, out)?;
+                if lw.windowed() {
+                    // The raw memory accessor returns zeros for a missing
+                    // window. Those zeros are not a box with four child IDs.
+                    let window = lw.rd(VAR_WIN);
+                    let valid = lw.cmpc(Pred::ULt, window, lw.mems.len() as u32);
+                    let tri = lw.cmpc(Pred::ULt, ty, 4);
+                    for (&t, bits) in out.iter().zip([0x7f80_0000, 0x3f80_0000, 0, 0]) {
+                        let triangle = lw.c(bits);
+                        let box_miss = lw.c(u32::MAX);
+                        let miss = lw.sel(tri, triangle, box_miss);
+                        lw.wr(t, miss);
+                    }
+                    lw.guarded(valid, &mut |lw| lw.bvh_intersect(ty, a, extent, origin, dir, inv, sort, out))?;
+                } else {
+                    lw.bvh_intersect(ty, a, extent, origin, dir, inv, sort, out)?;
+                }
                 for (c, &t) in out.iter().enumerate() {
                     let v = lw.rd(t);
                     lw.wr(VAR_VGPR + (vdata + c as u64) as u32, v);
@@ -1647,15 +1662,24 @@ impl Lw {
             let tmps = tmps.clone();
             self.guarded(c, &mut |lw| {
                 let tex: Texture = lw.s.heap_texture(tw0, kind, false, ct, 4, true);
-                // Emit all TextureLoad calls before GetDimensions in this basic block:
-                // AMD's DXIL compiler (amdxc64.dll) hits a null-pointer dereference
-                // (0xc0000005) when dx.op.getDimensions precedes dx.op.textureLoad on a
-                // dynamically indexed heap Texture2DMS/Texture2DMSArray in the same block.
-                let loads: Vec<[Value; 4]> = samples.iter().map(|&sv| lw.s.texture_load_sample(tex, sv, &coords)).collect();
+                // The sample count comes first, in its own block: an out-of-range `ld2dms`
+                // index is undefined and faults on RDNA4, so lanes at or past the count load
+                // sample 0 (the result is still zeroed below). The loads then start a new
+                // block so no TextureLoad follows GetDimensions in one basic block (#1900:
+                // AMD's DXIL compiler, amdxc64.dll, dereferences null when dx.op.getDimensions
+                // precedes dx.op.textureLoad on a dynamically indexed heap Texture2DMS(Array)
+                // in the same block).
                 let dims = lw.s.get_dimensions(tex.handle, None);
                 let count = lw.s.m.extract(dims, 3);
-                for (si, (&sv, r)) in samples.iter().zip(loads).enumerate() {
-                    let inside = lw.cmp(Pred::ULt, sv, count);
+                let loads_block = lw.block(Some(1));
+                lw.s.m.preserve_block_boundary(loads_block);
+                lw.br(loads_block);
+                lw.s.m.set_block(loads_block);
+                let inside: Vec<Value> = samples.iter().map(|&sv| lw.cmp(Pred::ULt, sv, count)).collect();
+                let first = lw.c(0);
+                let clamped: Vec<Value> = samples.iter().zip(&inside).map(|(&sv, &ok)| lw.sel(ok, sv, first)).collect();
+                let loads: Vec<[Value; 4]> = clamped.iter().map(|&sv| lw.s.texture_load_sample(tex, sv, &coords)).collect();
+                for (si, (&inside, r)) in inside.iter().zip(loads).enumerate() {
                     for k in 0..4 {
                         let b = lw.bits(r[k]);
                         let zz = lw.c(0);
