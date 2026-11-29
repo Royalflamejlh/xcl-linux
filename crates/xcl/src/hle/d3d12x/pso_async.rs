@@ -10516,6 +10516,18 @@ mod used_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(resolve_wait_budgets(gfx, None, budget, None), 0x6565, "built by a worker");
+        // A recorded draw's retained pipeline (`resolve_retained_for_emission`) waits by the
+        // same budgets as a bind: a graphics pipeline only for the thread's share.
+        let (gfx2, cs2) = (0x7E57_C023usize, 0x7E57_C024usize);
+        submit(gfx2, false, slow(0x6767));
+        submit(cs2, true, slow(0x6868));
+        let (p, c) = (entry(gfx2).unwrap(), entry(cs2).unwrap());
+        let t = Instant::now();
+        assert_eq!(resolve_pending_budgets(&p, gfx2, None, budget, None), gfx2, "a retained draw is not waited for past the budget");
+        assert!(t.elapsed() < Duration::from_millis(400), "waited {:?}", t.elapsed());
+        assert_eq!(resolve_pending_budgets(&c, cs2, None, budget, None), 0x6868, "a retained dispatch is waited for");
+        released(gfx2);
+        released(cs2);
         let all = Some(Duration::from_secs(5));
         assert_eq!(budget_for(true, all, budget, None), all, "XCL_PSO_WAIT_MS still holds for compute");
         assert_eq!(budget_for(false, all, None, None), all);
@@ -10858,16 +10870,24 @@ fn resolve_wait_bound_for(pso: usize, budget: Option<std::time::Duration>) -> (u
 /// `resolve_wait` with the budget of every pipeline (`XCL_PSO_WAIT_MS`), the one of graphics
 /// pipelines (`XCL_GFX_PSO_WAIT_MS`) and the one of compute pipelines (`XCL_CS_PSO_WAIT_MS`).
 fn resolve_wait_budgets(pso: usize, all: Option<std::time::Duration>, gfx: Option<std::time::Duration>, cs: Option<std::time::Duration>) -> usize {
-    let Some(compute) = entry(pso).map(|p| p.compute) else { return resolve_wait_for(pso, None) };
-    match gfx.filter(|_| !compute) {
+    let Some(p) = entry(pso) else { return resolve_wait_for(pso, None) };
+    p.note_use();
+    resolve_pending_budgets(&p, pso, all, gfx, cs)
+}
+
+/// `resolve_wait_budgets` for a `Pending` already in hand: what a draw's exact retained
+/// pipeline (`resolve_retained_for_emission`) waits by as well, so `XCL_GFX_PSO_WAIT_MS` and
+/// `XCL_CS_PSO_WAIT_MS` bound the waits of recorded draws and dispatches, not only of binds.
+fn resolve_pending_budgets(p: &Arc<Pending>, pso: usize, all: Option<std::time::Duration>, gfx: Option<std::time::Duration>, cs: Option<std::time::Duration>) -> usize {
+    match gfx.filter(|_| !p.compute) {
         // the graphics budget is a thread's for a second, not one for each pipeline
         Some(budget) => {
             let start = std::time::Instant::now();
-            let r = resolve_wait_for(pso, Some(gfx_wait_left(budget, start)));
+            let r = resolve_wait_pending(p, pso, Some(gfx_wait_left(budget, start)));
             gfx_wait_spent(start.elapsed());
             r
         }
-        None => resolve_wait_for(pso, budget_for(compute, all, gfx, cs)),
+        None => resolve_wait_pending(p, pso, budget_for(p.compute, all, gfx, cs)),
     }
 }
 
@@ -12362,7 +12382,7 @@ fn resolve_retained_for_emission(pso: usize, p: &Arc<Pending>) -> PipelineChoice
         return PipelineChoice::Unavailable;
     }
     p.note_use();
-    let bound = resolve_wait_pending(p, pso, wait_budget());
+    let bound = resolve_pending_budgets(p, pso, wait_budget(), gfx_wait_budget(), cs_wait_budget());
     let bound_unbuilt = p.bound_unbuilt(pso, bound);
     let (raw, generation, _) = pin_resolved(pso, p, bound, bound_unbuilt);
     match generation {
