@@ -10537,7 +10537,10 @@ mod used_tests {
         let t = Instant::now();
         assert_eq!(resolve_and_pin_pending_budgets(gfx3, &p, ResolveMode::Wait, (None, budget, None)).0, gfx3, "a pinned bind is not waited for past the budget");
         assert!(t.elapsed() < Duration::from_millis(400), "waited {:?}", t.elapsed());
-        assert_eq!(resolve_and_pin_pending_budgets(cs3, &c, ResolveMode::ForBind, (None, budget, None)).0, 0x6A6A, "a pinned dispatch is waited for");
+        // (a compute pipeline by its own budget: past it, the stand-in, which is not pinned)
+        let t = Instant::now();
+        assert_eq!(resolve_and_pin_pending_budgets(cs3, &c, ResolveMode::ForBind, (None, None, budget)).0, cs3, "a pinned dispatch is not waited for past the compute budget");
+        assert!(t.elapsed() < Duration::from_millis(400), "waited {:?}", t.elapsed());
         released(gfx3);
         released(cs3);
         let all = Some(Duration::from_secs(5));
