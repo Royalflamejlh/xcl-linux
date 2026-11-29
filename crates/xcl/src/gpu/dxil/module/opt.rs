@@ -616,7 +616,7 @@ impl Module {
 
     /// Replace phis whose incoming values are only themselves and one other value. Repeat
     /// because resolving one phi may make another trivial, including across loop backedges.
-    fn simplify_phis(&self, order: &[u32], repl: &mut [Option<Value>]) {
+    fn simplify_phis(&self, order: &[u32], inst_at: &[usize], repl: &mut [Option<Value>]) {
         loop {
             let mut changed = false;
             for &b in order {
@@ -640,7 +640,12 @@ impl Module {
                         }
                         same = Some(v);
                     }
-                    if let (true, Some(v)) = (trivial, same) {
+                    // A backedge definition may follow the phi in serialization order.
+                    let available = same.is_some_and(|v| match v {
+                        Value::Inst(j) => inst_at[j as usize] < inst_at[i],
+                        _ => true,
+                    });
+                    if let (true, true, Some(v)) = (trivial, available, same) {
                         repl[i] = Some(v);
                         changed = true;
                     }
@@ -759,7 +764,7 @@ impl Module {
 
         // trivial phis (all incoming values the phi itself or one value), to a fixed point
         if !skip("phi") {
-            self.simplify_phis(&order, &mut repl);
+            self.simplify_phis(&order, &inst_at, &mut repl);
         }
 
         // CSE along the dominator tree (preorder walk with a scoped table)
@@ -832,7 +837,7 @@ impl Module {
         }
         // second trivial-phi fixed point if CSE/simplification collapsed incoming values
         if cse_replaced && !skip("phi") {
-            self.simplify_phis(&order, &mut repl);
+            self.simplify_phis(&order, &inst_at, &mut repl);
         }
         // CSE and algebraic simplification can make a terminator constant. Fold it before
         // DCE, then rebuild reachability and predecessor edges: a predecessor block can stay
@@ -862,6 +867,10 @@ impl Module {
         }
         if cfg_folded {
             order = self.block_layout().0.into_iter().map(|b| b as u32).collect();
+            inst_at.fill(usize::MAX);
+            for (at, &i) in order.iter().flat_map(|&b| &self.blocks[b as usize]).enumerate() {
+                inst_at[i as usize] = at;
+            }
             let mut reach = vec![false; self.blocks.len()];
             // CFG blocks normally have very few predecessors, so compact vectors avoid one
             // hash-table allocation per block on the giant programs this pass targets.
@@ -888,7 +897,7 @@ impl Module {
                 }
             }
             if !skip("phi") {
-                self.simplify_phis(&order, &mut repl);
+                self.simplify_phis(&order, &inst_at, &mut repl);
             }
         }
         // phis may name values defined later (back edges): resolve once more
