@@ -10526,6 +10526,12 @@ mod used_tests {
         assert_eq!(resolve_pending_budgets(&p, gfx2, None, budget, None), gfx2, "a retained draw is not waited for past the budget");
         assert!(t.elapsed() < Duration::from_millis(400), "waited {:?}", t.elapsed());
         assert_eq!(resolve_pending_budgets(&c, cs2, None, budget, None), 0x6868, "a retained dispatch is waited for");
+        // (released once built: a build released before it ends is orphaned, and its worker
+        // releases the result, which these fakes are not)
+        let start = Instant::now();
+        while is_pending(gfx2) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         released(gfx2);
         released(cs2);
         // So does a graphics bind or indirect draw that pins its pipeline
@@ -10537,6 +10543,10 @@ mod used_tests {
         let t = Instant::now();
         assert_eq!(resolve_and_pin_pending_budgets(gfx3, &p, ResolveMode::Wait, (None, budget, None)).0, gfx3, "a pinned bind is not waited for past the budget");
         assert!(t.elapsed() < Duration::from_millis(400), "waited {:?}", t.elapsed());
+        let start = Instant::now();
+        while is_pending(gfx3) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         released(gfx3);
         let (pinned_all, pinned_gfx, pinned_cs) = pinned_wait_budgets();
         assert_eq!((pinned_all, pinned_gfx), (wait_budget(), gfx_wait_budget()));
