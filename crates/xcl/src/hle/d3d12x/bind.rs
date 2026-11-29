@@ -1532,13 +1532,16 @@ pub(super) unsafe extern "system" fn set_graphics_root_descriptor(this: *mut c_v
 /// (translated shaders see them) or not – counted and logged
 fn note_address(va: u64) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static IN: AtomicU64 = AtomicU64::new(0);
-    static OUT: AtomicU64 = AtomicU64::new(0);
+    static COUNTS: Mutex<(u64, u64)> = Mutex::new((0, 0));
     if !*ON.get_or_init(|| std::env::var_os("XCL_TRACE_ADDRESSES").is_some()) {
         return;
     }
     let inside = crate::gpu::uma::get().is_some_and(|u| u.contains(va as usize));
-    let (i, o) = if inside { (IN.fetch_add(1, Ordering::Relaxed) + 1, OUT.load(Ordering::Relaxed)) } else { (IN.load(Ordering::Relaxed), OUT.fetch_add(1, Ordering::Relaxed) + 1) };
+    let (i, o) = {
+        let mut counts = COUNTS.lock().unwrap();
+        if inside { counts.0 += 1; } else { counts.1 += 1; }
+        *counts
+    };
     if (i + o).is_power_of_two() {
         crate::xlog_info!("D3D12.X: root descriptor addresses: {i} in unified memory, {o} outside (latest {va:#x})");
     }
