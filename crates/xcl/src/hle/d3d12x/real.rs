@@ -6568,6 +6568,9 @@ pub(crate) mod driver_cache {
             let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
             file.read_to_end(&mut bytes).ok()?;
         }
+        if file.metadata().ok().and_then(|m| last_used(&m)).and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= TOUCH_AFTER) {
+            touch(p);
+        }
         (!bytes.is_empty()).then(|| LoadedBlob { bytes: Arc::new(bytes), file: invalidatable.then_some(file) })
     }
 
@@ -6641,6 +6644,110 @@ pub(crate) mod driver_cache {
         took >= min || keep_fixtures()
     }
 
+    /// The blob files are kept under this many bytes (`XCL_PSO_DISK_CACHE_MAX_MB`; 0: no cap).
+    /// Nothing else ever removed them: every driver, adapter and title change left its files.
+    const MAX_BYTES: u64 = 2048 << 20;
+    /// A file read again is marked used (its last access time: the sweep orders by `last_used`)
+    /// at most this often. Not its last write time: `warm_replay` checks that one.
+    const TOUCH_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+    fn max_bytes() -> Option<u64> {
+        static MAX: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        *MAX.get_or_init(|| max_bytes_of(std::env::var("XCL_PSO_DISK_CACHE_MAX_MB").ok().as_deref()))
+    }
+
+    /// The cap from the environment in MiB (unset or not a number: `MAX_BYTES`; 0: none).
+    fn max_bytes_of(v: Option<&str>) -> Option<u64> {
+        match v.and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(0) => None,
+            Some(mib) => Some(mib.saturating_mul(1 << 20)),
+            None => Some(MAX_BYTES),
+        }
+    }
+
+    /// Of `files` (path, bytes, last used): none while they fit in `max`, else the least
+    /// recently used first until those left take three quarters of `max` (so that the next run
+    /// does not sweep again at once).
+    fn to_remove(mut files: Vec<(PathBuf, u64, std::time::SystemTime)>, max: u64) -> Vec<(PathBuf, u64)> {
+        let mut left: u64 = files.iter().map(|f| f.1).sum();
+        if left <= max {
+            return Vec::new();
+        }
+        files.sort_by_key(|f| f.2);
+        let goal = max / 4 * 3;
+        files
+            .into_iter()
+            .take_while(|f| {
+                let go = left > goal;
+                left = left.saturating_sub(f.1);
+                go
+            })
+            .map(|(p, bytes, _)| (p, bytes))
+            .collect()
+    }
+
+    /// When a file was last written or read (Windows may not keep the access time by itself:
+    /// `touch` sets it).
+    fn last_used(m: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+        let written = m.modified().ok()?;
+        Some(m.accessed().map_or(written, |read| read.max(written)))
+    }
+
+    /// Removes the least recently used blob files of `dir` past `max` bytes (`to_remove`): the
+    /// files and bytes removed. Staging files and anything that is not a blob are left alone.
+    fn sweep(dir: &Path, max: u64) -> (usize, u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return (0, 0) };
+        let files = entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".pso"))
+            .filter_map(|e| {
+                let m = e.metadata().ok().filter(|m| m.is_file())?;
+                Some((e.path(), m.len(), last_used(&m)?))
+            })
+            .collect();
+        to_remove(files, max)
+            .into_iter()
+            .filter(|(p, _)| std::fs::remove_file(p).is_ok())
+            .fold((0, 0), |(n, total), (_, bytes)| (n + 1, total + bytes))
+    }
+
+    /// The first blob a run keeps sweeps its directory (`sweep`) on a thread of its own, once:
+    /// a run adds files past the cap until the next run's sweep.
+    fn sweep_once(dir: &Path) {
+        static SWEPT: AtomicBool = AtomicBool::new(false);
+        let Some(max) = max_bytes() else { return };
+        if SWEPT.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let dir = dir.to_owned();
+        let _ = std::thread::Builder::new().name("xcl-blob-sweep".into()).spawn(move || {
+            let (n, bytes) = sweep(&dir, max);
+            if n != 0 {
+                crate::xlog_info!(
+                    "D3D12.X: driver-blob disk cache over {} MiB: removed the {n} least recently used files ({} MiB)",
+                    max >> 20,
+                    bytes >> 20
+                );
+            }
+        });
+    }
+
+    /// `p` was read now (`TOUCH_AFTER`).
+    fn touch(p: &Path) {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+        };
+        let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(p)
+        {
+            let _ = file.set_times(std::fs::FileTimes::new().set_accessed(std::time::SystemTime::now()));
+        }
+    }
+
     /// Exclusive publication turn for one pathname within this process. Different in-memory
     /// identities can share a disk key (notably compute root-signature pointers), so reserve the
     /// pathname before capturing bytes as well as reserving the in-memory key. A build shorter
@@ -6652,6 +6759,9 @@ pub(crate) mod driver_cache {
         pub(super) fn new(p: &Path, took: std::time::Duration, min: std::time::Duration) -> Option<Self> {
             if !worth_keeping(took, min) {
                 return None;
+            }
+            if let Some(dir) = p.parent() {
+                sweep_once(dir);
             }
             let mut active = ACTIVE_KEEPS.lock().unwrap();
             active.get_or_insert_with(std::collections::HashSet::new).insert(p.to_owned()).then(|| Self(p.to_owned(), took))
@@ -6699,6 +6809,46 @@ pub(crate) mod driver_cache {
         struct Directory(PathBuf);
         impl Drop for Directory {
             fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+
+        #[test]
+        fn the_disk_cap_comes_from_the_environment() {
+            assert_eq!(max_bytes_of(None), Some(MAX_BYTES));
+            assert_eq!(max_bytes_of(Some("soon")), Some(MAX_BYTES));
+            assert_eq!(max_bytes_of(Some(" 64 ")), Some(64 << 20));
+            assert_eq!(max_bytes_of(Some("0")), None, "0: no cap");
+        }
+
+        #[test]
+        fn the_least_recently_used_files_go_down_to_three_quarters_of_the_cap() {
+            let at = |s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
+            let files = |sizes: &[(&str, u64, u64)]| sizes.iter().map(|&(n, b, t)| (PathBuf::from(n), b, at(t))).collect::<Vec<_>>();
+            let fit = files(&[("a", 40, 1), ("b", 60, 2)]);
+            assert!(to_remove(fit, 100).is_empty(), "nothing goes while they fit");
+            // 160 bytes over a cap of 100: the oldest go until at most 75 are left
+            let over = files(&[("new", 50, 9), ("old", 30, 1), ("mid", 40, 5), ("older", 40, 0)]);
+            let gone: Vec<_> = to_remove(over, 100).into_iter().map(|(p, b)| (p.to_string_lossy().into_owned(), b)).collect();
+            assert_eq!(gone, [("older".to_string(), 40), ("old".to_string(), 30), ("mid".to_string(), 40)]);
+        }
+
+        #[test]
+        fn a_sweep_removes_old_blobs_and_leaves_other_files() {
+            let dir = std::env::temp_dir().join(format!("xcl-driver-cache-sweep-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let _directory = Directory(dir.clone());
+            let now = std::time::SystemTime::now();
+            for (name, age) in [("old.pso", 300), ("older.chain.pso", 400), ("new.pso", 0), ("x.tmp1-2", 500), ("notes.txt", 500)] {
+                let p = dir.join(name);
+                std::fs::write(&p, [0u8; 100]).unwrap();
+                let then = now - std::time::Duration::from_secs(age);
+                std::fs::File::options().write(true).open(&p).unwrap()
+                    .set_times(std::fs::FileTimes::new().set_accessed(then).set_modified(then)).unwrap();
+            }
+            assert_eq!(sweep(&dir, 150), (2, 200));
+            let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            left.sort();
+            assert_eq!(left, ["new.pso", "notes.txt", "x.tmp1-2"]);
         }
 
         #[test]
