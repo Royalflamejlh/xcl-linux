@@ -38,6 +38,9 @@ const IID_GRAPHICS_COMMAND_LIST: GUID = GUID::from_u128(0x5b160d0f_ac1b_4185_8ba
 const IID_PIPELINE_STATE: GUID = GUID::from_u128(0x765a30f3_f624_4c6f_a828_ace948622445);
 /// D3D12_INDIRECT_ARGUMENT_TYPE of the console's DispatchX
 const XBOX_ARG_DISPATCH_X: u32 = 105;
+/// D3D12_INDIRECT_ARGUMENT_TYPE of the console's DispatchMesh (a UE5 title's mesh dispatch
+/// signature: this one argument, stride 16)
+const XBOX_ARG_DISPATCH_MESH_X: u32 = 107;
 
 fn guid_bytes(g: &GUID) -> (u32, u16, u16, [u8; 8]) {
     (g.data1, g.data2, g.data3, g.data4)
@@ -78,6 +81,7 @@ pub(super) unsafe extern "system" fn create_command_queue_x(this: *mut c_void, d
     let d = if desc.is_null() { [0; 4] } else { pc_queue_desc(desc.read_unaligned()) };
     let hr = real::dev_create_command_queue(this, d.as_ptr() as usize, riid, ppv);
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        super::present::track_queue(*ppv as usize);
         super::list_x::on_queue_create(*ppv as usize, this as usize, D3D12_COMMAND_LIST_TYPE(d[0] as i32));
     }
     hr
@@ -88,6 +92,14 @@ pub(super) unsafe extern "system" fn create_command_allocator_x(this: *mut c_voi
     real::dev_create_command_allocator(this, pc_list_type(ty) as usize, riid, ppv)
 }
 
+fn active_list_allocator(alloc: usize) -> usize {
+    active_list_allocator_with(alloc, super::alloc_pool::current)
+}
+
+fn active_list_allocator_with(alloc: usize, current: impl FnOnce(usize) -> usize) -> usize {
+    current(alloc)
+}
+
 unsafe fn create_list(this: *mut c_void, node: u32, ty: u32, alloc: usize, pso: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     let dma = !riid.is_null() && guid_bytes(&*riid) == guid_bytes(&IID_XBOX_DMA_COMMAND_LIST);
     let riid = if dma { &IID_GRAPHICS_COMMAND_LIST as *const GUID } else { riid };
@@ -95,12 +107,15 @@ unsafe fn create_list(this: *mut c_void, node: u32, ty: u32, alloc: usize, pso: 
     let hr = if super::console_list::enabled() {
         real::dev_create_command_list_x(this, node, ty, alloc, pso, riid, ppv)
     } else {
-        let resolved_pso = super::pso_async::resolve_for_bind(pso);
-        let hr = real::dev_create_command_list(this, node, ty, alloc, resolved_pso, riid, ppv);
+        let prepared = super::bind::PreparedNativePipeline::new(pso);
+        let resolved_pso = prepared.raw();
+        let pc_alloc = active_list_allocator(alloc);
+        let hr = real::dev_create_command_list(this, node, ty, pc_alloc, resolved_pso, riid, ppv);
         if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
-            super::list_x::on_create(*ppv, alloc, pso, D3D12_COMMAND_LIST_TYPE(ty as i32));
+            super::list_x::on_create_with_backing(*ppv, alloc, pc_alloc, pso, D3D12_COMMAND_LIST_TYPE(ty as i32));
+            prepared.commit(*ppv, alloc);
             super::dred::reset(*ppv);
-            if pso != 0 {
+            if pso != 0 && resolved_pso != 0 {
                 super::dred::mark_pipeline(*ppv, pso, resolved_pso);
             }
         }
@@ -115,8 +130,8 @@ unsafe fn create_list(this: *mut c_void, node: u32, ty: u32, alloc: usize, pso: 
     // the title's inline D3D12.X code writes into the list object: it gets one of the
     // console's shape (`title_list`)
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() && !super::console_list::enabled() {
-        super::bind::reset(*ppv, alloc, pso);
         *ppv = super::title_list::wrap(*ppv);
+        super::capture::list_begin(*ppv as usize, pso);
     }
     hr
 }
@@ -310,11 +325,13 @@ fn clear_dynamic_depth_bias(d: &mut [u8; GFX_DESC]) {
 struct GfxDesc([u8; GFX_DESC]);
 
 /// A title graphics pipeline's description, kept for CreateDerivedPipelineStateX and the
-/// patched-PSO fallback of RSSetDepthBiasX. The input layout is copied; the shaders stay the
-/// title's and are checked by hash when a pipeline is derived from it.
+/// patched-PSO fallback of RSSetDepthBiasX. Input layout is copied and stage shader bytecodes are
+/// interned into a shared pool (`Arc<[u8]>`) so tens of thousands of PSOs sharing a few thousand
+/// unique shaders hold only one copy per unique shader and stay valid after the title frees its
+/// original bytecode buffers.
 struct Base {
     desc: GfxDesc,
-    shaders: [u64; 5],
+    shader_blobs: [Option<Arc<[u8]>>; 5],
     /// Whether this PSO was created with `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`.
     dynamic_depth_bias: bool,
     /// Original static `RasterizerState.{DepthBias, DepthBiasClamp, SlopeScaledDepthBias}`.
@@ -323,11 +340,36 @@ struct Base {
     _names: Vec<CString>,
 }
 
-// the desc points into `_elems` / `_names` and the title's shaders; nothing is mutated
+// the desc points into `_elems` / `_names` and `shader_blobs` owns shared bytecode; nothing is mutated
 unsafe impl Send for Base {}
 unsafe impl Sync for Base {}
 
+impl Base {
+    /// Clone the pipeline description with stage shader pointers bound to `self.shader_blobs`
+    /// (valid for the lifetime of `&self`).
+    fn desc_with_owned_shaders(&self) -> GfxDesc {
+        let mut d = self.desc;
+        for (k, &o) in STAGES.iter().enumerate() {
+            match &self.shader_blobs[k] {
+                Some(blob) => {
+                    d.0[o..o + 8].copy_from_slice(&(blob.as_ptr() as u64).to_le_bytes());
+                    d.0[o + 8..o + 16].copy_from_slice(&(blob.len() as u64).to_le_bytes());
+                }
+                None => d.0[o..o + 16].fill(0),
+            }
+        }
+        d
+    }
+}
+
+struct ShaderPool {
+    map: HashMap<(u64, usize), std::sync::Weak<[u8]>>,
+    next_sweep: usize,
+}
+
 static BASES: Mutex<Option<HashMap<usize, Arc<Base>>>> = Mutex::new(None);
+/// Deduplicated shader bytecode pool shared across tracked `Base` graphics PSOs.
+static BASE_SHADERS: Mutex<Option<ShaderPool>> = Mutex::new(None);
 /// Cached derived PSOs for `RSSetDepthBiasX`: (base PSO, override) → owned derived PSO.
 /// Released when the base PSO is released in `forget_base`.
 static DEPTH_BIAS_PSOS: Mutex<Option<HashMap<(usize, DepthBias), usize>>> = Mutex::new(None);
@@ -340,19 +382,47 @@ fn rd64(d: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(d[o..o + 8].try_into().unwrap())
 }
 
-/// hash of each stage's bytecode (0: none); None when one is not readable
-unsafe fn stage_hashes(d: &[u8; GFX_DESC]) -> Option<[u64; 5]> {
-    let mut h = [0; 5];
+/// Intern `bytes` into `BASE_SHADERS` by `(fnv64, len)`, avoiding duplicate copies across PSOs.
+fn intern_shader_blob(bytes: &[u8]) -> Arc<[u8]> {
+    let key = (crate::gpu::shader::fnv64(bytes), bytes.len());
+    let candidate = {
+        let g = BASE_SHADERS.lock().unwrap();
+        g.as_ref().and_then(|p| p.map.get(&key)).and_then(std::sync::Weak::upgrade)
+    };
+    if let Some(existing) = candidate {
+        if &*existing == bytes {
+            return existing;
+        }
+    }
+    let arc: Arc<[u8]> = Arc::from(bytes);
+    let mut g = BASE_SHADERS.lock().unwrap();
+    let pool = g.get_or_insert_with(|| ShaderPool { map: HashMap::new(), next_sweep: 8192 });
+    if let Some(existing) = pool.map.get(&key).and_then(std::sync::Weak::upgrade) {
+        if &*existing == bytes {
+            return existing;
+        }
+    }
+    if pool.map.len() >= pool.next_sweep {
+        pool.map.retain(|_, w| w.strong_count() > 0);
+        pool.next_sweep = (pool.map.len().saturating_mul(2)).max(8192);
+    }
+    pool.map.insert(key, Arc::downgrade(&arc));
+    arc
+}
+
+/// Intern each non-empty stage's shader bytecode; None when one is not readable.
+unsafe fn stage_blobs(d: &[u8; GFX_DESC]) -> Option<[Option<Arc<[u8]>>; 5]> {
+    let mut blobs: [Option<Arc<[u8]>>; 5] = Default::default();
     for (k, &o) in STAGES.iter().enumerate() {
         let (p, n) = (rd64(d, o) as usize, rd64(d, o + 8) as usize);
         if p != 0 && n != 0 {
             if !crate::gpu::shader::readable(p, n) {
                 return None;
             }
-            h[k] = crate::gpu::shader::fnv64(std::slice::from_raw_parts(p as *const u8, n));
+            blobs[k] = Some(intern_shader_blob(std::slice::from_raw_parts(p as *const u8, n)));
         }
     }
-    Some(h)
+    Some(blobs)
 }
 
 /// Remember a title graphics pipeline's description (not with stream output).
@@ -364,7 +434,10 @@ unsafe fn note_base(pso: *mut c_void, desc: *const c_void, dynamic_depth_bias: b
     if rd32(&d.0, SO_ENTRIES) != 0 {
         return;
     }
-    let Some(shaders) = stage_hashes(&d.0) else { return };
+    let Some(shader_blobs) = stage_blobs(&d.0) else { return };
+    for &o in &STAGES {
+        d.0[o..o + 16].fill(0);
+    }
     let static_bias = DepthBias::from_desc(&d.0);
     let (p, n) = (rd64(&d.0, INPUT_LAYOUT) as usize, rd32(&d.0, INPUT_LAYOUT + 8) as usize);
     let (mut elems, mut names) = (Vec::new(), Vec::new());
@@ -385,7 +458,7 @@ unsafe fn note_base(pso: *mut c_void, desc: *const c_void, dynamic_depth_bias: b
     let at = if elems.is_empty() { 0 } else { elems.as_ptr() as u64 };
     d.0[INPUT_LAYOUT..INPUT_LAYOUT + 8].copy_from_slice(&at.to_le_bytes());
     d.0[CACHED_PSO..CACHED_PSO + 16].fill(0);
-    let base = Arc::new(Base { desc: d, shaders, dynamic_depth_bias, static_bias, _elems: elems, _names: names });
+    let base = Arc::new(Base { desc: d, shader_blobs, dynamic_depth_bias, static_bias, _elems: elems, _names: names });
     BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso as usize, base);
 }
 
@@ -406,7 +479,7 @@ pub(super) fn depth_bias_cache_len() -> usize {
 pub(super) fn register_test_base(pso: usize, dynamic_depth_bias: bool, static_bias: DepthBias) {
     let base = Arc::new(Base {
         desc: GfxDesc([0u8; GFX_DESC]),
-        shaders: [0; 5],
+        shader_blobs: Default::default(),
         dynamic_depth_bias,
         static_bias,
         _elems: Vec::new(),
@@ -456,13 +529,7 @@ pub(super) unsafe fn depth_bias_pso(dev: *mut c_void, base: usize, bias: DepthBi
         return Some(cached);
     }
     let b = BASES.lock().unwrap().as_ref().and_then(|m| m.get(&base).cloned())?;
-    if stage_hashes(&b.desc.0) != Some(b.shaders) {
-        if once(&N, 4) {
-            crate::xlog_warn!("D3D12.X: RSSetDepthBiasX – shaders of base pipeline {base:#x} are gone");
-        }
-        return None;
-    }
-    let mut d = b.desc;
+    let mut d = b.desc_with_owned_shaders();
     clear_dynamic_depth_bias(&mut d.0);
     bias.patch_desc(&mut d.0);
     let mut out: *mut c_void = std::ptr::null_mut();
@@ -536,17 +603,11 @@ pub(super) unsafe extern "system" fn create_derived_pso_x(this: *mut c_void, bas
         }
         return E_FAIL;
     };
-    if stage_hashes(&b.desc.0) != Some(b.shaders) {
-        if once(&N, 4) {
-            crate::xlog_warn!("D3D12.X: CreateDerivedPipelineStateX – the shaders of base pipeline {base:?} are gone");
-        }
-        return E_FAIL;
-    }
     let n = count as usize;
     if n > 64 || (n > 0 && (patches.is_null() || !crate::gpu::shader::readable(patches as usize, n * PATCH))) {
         return E_INVALIDARG;
     }
-    let mut d = b.desc;
+    let mut d = b.desc_with_owned_shaders();
     for i in 0..n {
         let patch = &*(patches.add(i * PATCH) as *const [u8; PATCH]);
         match apply_patch(&mut d.0, patch) {
@@ -1065,19 +1126,78 @@ pub(super) unsafe extern "system" fn get_custom_heap_properties_x(a: *mut c_void
     ret
 }
 
+const MAX_ALIAS_LOGS: u64 = 16;
+const MAX_ALIAS_TRACKED: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlacedDescSummary {
+    dim: u32,
+    width: u64,
+    height: u32,
+    format: u32,
+    flags: u32,
+}
+
+impl PlacedDescSummary {
+    fn from_desc(x: &[u8; 0x38]) -> Self {
+        let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
+        Self {
+            dim: u(0),
+            width: u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()),
+            height: u(0x18),
+            format: u(0x20),
+            flags: u(0x30),
+        }
+    }
+}
+
+impl std::fmt::Display for PlacedDescSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "dimension {} {}x{} format {} flags {:#x}", self.dim, self.width, self.height, self.format, self.flags)
+    }
+}
+
+fn record_alias_in(
+    seen: &mut Option<std::collections::HashMap<usize, PlacedDescSummary>>,
+    logged: &AtomicU64,
+    va: usize,
+    cur: PlacedDescSummary,
+    max_tracked: usize,
+) -> Option<PlacedDescSummary> {
+    if logged.load(Ordering::Relaxed) >= MAX_ALIAS_LOGS {
+        *seen = None;
+        return None;
+    }
+    let m = seen.get_or_insert_with(std::collections::HashMap::new);
+    if let Some(slot) = m.get_mut(&va) {
+        let prev = std::mem::replace(slot, cur);
+        let prev_count = logged.fetch_add(1, Ordering::Relaxed);
+        if prev_count + 1 >= MAX_ALIAS_LOGS {
+            *seen = None;
+        }
+        return (prev_count < MAX_ALIAS_LOGS).then_some(prev);
+    }
+    if m.len() < max_tracked {
+        m.insert(va, cur);
+    }
+    None
+}
+
 /// Resources the title placed at an address an earlier one was placed at: on the console they
 /// share that memory (aliasing – transient render targets reuse it). Logged (first 16).
 fn note_alias(va: usize, x: &[u8; 0x38]) {
-    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<usize, PlacedDescSummary>>> = std::sync::Mutex::new(None);
     static N: AtomicU64 = AtomicU64::new(0);
-    let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
-    let what = format!("dimension {} {}x{} format {} flags {:#x}", u(0), u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()), u(0x18), u(0x20), u(0x30));
-    let mut g = SEEN.lock().unwrap();
-    let m = g.get_or_insert_with(std::collections::HashMap::new);
-    if let Some(prev) = m.insert(va, what.clone()) {
-        if N.fetch_add(1, Ordering::Relaxed) < 16 {
-            crate::xlog_info!("D3D12.X: CreatePlacedResourceX at {va:#x} ({what}) – aliases an earlier resource there ({prev})");
-        }
+    if N.load(Ordering::Relaxed) >= MAX_ALIAS_LOGS {
+        return;
+    }
+    let cur = PlacedDescSummary::from_desc(x);
+    let prev = {
+        let mut g = SEEN.lock().unwrap();
+        record_alias_in(&mut g, &N, va, cur, MAX_ALIAS_TRACKED)
+    };
+    if let Some(prev) = prev {
+        crate::xlog_info!("D3D12.X: CreatePlacedResourceX at {va:#x} ({cur}) – aliases an earlier resource there ({prev})");
     }
 }
 
@@ -1090,12 +1210,16 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     if desc.is_null() || ppv.is_null() || !crate::gpu::shader::readable(desc as usize, 0x38) {
         return E_INVALIDARG;
     }
+    let mut cost = crate::hle::api_cost::time(crate::hle::api_cost::Call::PlacedTexture);
     // the PC's reserved resource and tile mappings for it can take long where the console's
     // placement takes no time (`pso_async::title_held`)
     let _in_pc = super::pso_async::pc_call();
     let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
     let d = pc_resource_desc_for_device(this, &x);
     let buffer = u32::from_le_bytes(d[0..4].try_into().unwrap()) == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
+    if buffer {
+        cost.call = crate::hle::api_cost::Call::PlacedBuffer;
+    }
     note_alias(va as usize, &x);
     // console-only state bits (Unicorn Overlord's 4K display target: 0x100000) are not the
     // PC's: the PC refused the resource (E_INVALIDARG) and the title threw
@@ -1127,10 +1251,14 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         if super::vram::gpu_owned(flags) {
             if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
                 if hr >= 0 && !(*ppv).is_null() {
-                    if let Some(bytes) = console_bytes {
-                        super::title_textures::retire_overlapping(va as usize, bytes as usize);
+                    if super::title_textures::register_gpu_owned(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)).is_err() {
+                        if let Some(bytes) = console_bytes {
+                            super::title_textures::retire_overlapping(va as usize, bytes as usize);
+                        }
                     }
                     real::note_title_address(*ppv as usize, va as usize);
+                    super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
+                    super::lut3d::created("CreatePlacedResourceX (GPU-owned: on the title's pages / an arena)", *ppv, Some(&x), Some(va as usize), false, state);
                 }
                 return hr;
             }
@@ -1138,7 +1266,9 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
             placed_hr = super::vram::place_pages(this, va as usize, &pc, state, clear, console_bytes, riid, ppv);
         }
     }
-    let hr = match placed_hr {
+    // (a small one the shared pages do not take: on a 4 KiB placement, `XCL_SMALL_TEXTURES=1`)
+    let small_hr = if placed_hr.is_none() && !buffer { super::small_tex::place(this, &std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC), state, clear, riid, ppv) } else { None };
+    let hr = match placed_hr.or(small_hr) {
         Some(hr) => hr,
         None => {
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -1150,6 +1280,8 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         match super::title_textures::register(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)) {
             Ok(()) => {
                 real::note_title_address(*ppv as usize, va as usize);
+                super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
+                super::lut3d::created(if placed_hr.is_some() { "CreatePlacedResourceX (sampled: on shared pages)" } else if small_hr.is_some() { "CreatePlacedResourceX (sampled: 4 KiB placement)" } else { "CreatePlacedResourceX (sampled: committed)" }, *ppv, Some(&x), Some(va as usize), true, state);
                 return hr;
             }
             Err(e) if once(&M, 4) => {
@@ -1165,6 +1297,10 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     }
     if hr >= 0 && !(*ppv).is_null() {
         real::note_title_address(*ppv as usize, va as usize);
+        if !buffer {
+            super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
+            super::lut3d::created("CreatePlacedResourceX (a resource of its own: not kept in step)", *ppv, Some(&x), Some(va as usize), false, state);
+        }
     }
     if hr < 0 || once(&N, 4) {
         let w = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
@@ -1234,8 +1370,32 @@ pub(super) unsafe extern "system" fn get_copyable_footprints_x(
     }
 }
 
-/// device #41 CreateCommandSignature(desc, root signature, riid, signature): the console's
-/// DispatchX argument (105) is a PC Dispatch; the root signature only goes with arguments
+/// The PC argument type of a console one: DispatchX (105) is a PC Dispatch, DispatchMeshX (107)
+/// a PC DispatchMesh (the PC refuses both console types: debug layer 743, "Unexpected
+/// parameter type"); the others are the PC's own.
+fn pc_argument_type(t: u32) -> u32 {
+    match t {
+        XBOX_ARG_DISPATCH_X => D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32,
+        XBOX_ARG_DISPATCH_MESH_X => D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32,
+        t => t,
+    }
+}
+
+fn indirect_arg_bytes(arg: &[u32; 4]) -> u32 {
+    match arg[0] {
+        0 => 16,
+        1 => 20,
+        2 | 10 => 12,
+        3 | 4 => 16,
+        5 => arg[3].saturating_mul(4),
+        6..=8 => 8,
+        9 => 108,
+        _ => 0,
+    }
+}
+
+/// device #41 CreateCommandSignature(desc, root signature, riid, signature): console argument
+/// types become the PC's (`pc_argument_type`); the root signature only goes with arguments
 /// that need one (constants, CBV / SRV / UAV)
 pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_void, desc: *const u8, root: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     if desc.is_null() || ppv.is_null() {
@@ -1247,18 +1407,53 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
     let args = u64::from_le_bytes(pc[8..16].try_into().unwrap()) as *const [u32; 4];
     let mut list: Vec<[u32; 4]> = if args.is_null() || n > 64 { Vec::new() } else { (0..n).map(|i| args.add(i).read_unaligned()).collect() };
     for a in list.iter_mut() {
-        if a[0] == XBOX_ARG_DISPATCH_X {
-            a[0] = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
-        }
+        a[0] = pc_argument_type(a[0]);
     }
     let needs_root = list.iter().any(|a| (5..=8).contains(&a[0]));
     pc[8..16].copy_from_slice(&(if list.is_empty() { 0 } else { list.as_ptr() as u64 }).to_le_bytes());
     let hr = real::dev_create_command_signature(this, pc.as_ptr() as usize, if needs_root { root } else { 0 }, riid, ppv);
-    if hr >= 0 && !ppv.is_null() && needs_root {
-        super::bind::note_root_changing_signature(*ppv as usize);
+    if hr < 0 {
+        crate::xlog_warn!(
+            "D3D12.X: CreateCommandSignature stride {} node mask {:#x} root {root:#x} arguments {:?} → {hr:#x}",
+            u32::from_le_bytes(pc[0..4].try_into().unwrap()),
+            u32::from_le_bytes(pc[16..20].try_into().unwrap()),
+            list
+        );
+    }
+    if hr >= 0 && !ppv.is_null() {
+        // noted at every creation, so a signature made at a freed one's address does not keep
+        // its companion
+        super::bind::forget_dispatch_mesh_signature(*ppv as usize);
+        // (a signature that changes root arguments gets no companion; it is noted as one in
+        // `IndirectSignatureInfo` below)
+        if let Some(idx) = list.iter().position(|a| a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32).filter(|_| !needs_root) {
+            let offset: u32 = list[..idx].iter().map(indirect_arg_bytes).sum();
+            let byte_stride = u32::from_le_bytes(pc[0..4].try_into().unwrap());
+            let mut dispatch_list = list.clone();
+            dispatch_list[idx][0] = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
+            let mut dpc = pc;
+            dpc[8..16].copy_from_slice(&(dispatch_list.as_ptr() as u64).to_le_bytes());
+            let mut companion: *mut c_void = std::ptr::null_mut();
+            let hr2 = real::dev_create_command_signature(this, dpc.as_ptr() as usize, 0, riid, &mut companion);
+            if hr2 >= 0 && !companion.is_null() {
+                super::bind::note_dispatch_mesh_signature(*ppv as usize, companion as usize, byte_stride, offset);
+            }
+        }
     }
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
-        super::bind::note_signature_dispatches(*ppv as usize, list.iter().any(|a| a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32));
+        // (noted at every creation, so a signature made at a freed one's address does not keep
+        // the old one's kind)
+        let dispatches = list.iter().any(|a| a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32);
+        let stride = u32::from_le_bytes(pc[..4].try_into().unwrap());
+        let dispatch_only = list.len() == 1 && dispatches
+            && stride >= 12 && stride % 4 == 0;
+        super::bind::note_indirect_signature(*ppv as usize, super::bind::IndirectSignatureInfo::new(
+            dispatches, needs_root, dispatch_only.then_some(stride),
+        ));
+        super::indirect_guard::note_signature(*ppv as usize, &list.iter().map(|a| a[0] as i32).collect::<Vec<_>>());
+        if super::capture::enabled() {
+            super::capture::note_signature(*ppv as usize, u32::from_le_bytes(pc[0..4].try_into().unwrap()), &list.iter().map(|a| a[0] as i32).collect::<Vec<_>>());
+        }
     }
     hr
 }
@@ -1266,6 +1461,23 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_command_lists_use_the_allocator_pools_active_backing() {
+        assert_eq!(active_list_allocator_with(0x1000, |alloc| {
+            assert_eq!(alloc, 0x1000);
+            0x2000
+        }), 0x2000);
+    }
+
+    #[test]
+    fn console_indirect_argument_types_become_pc_ones() {
+        assert_eq!(pc_argument_type(105), D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32);
+        assert_eq!(pc_argument_type(107), D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32);
+        for t in 0..=10 {
+            assert_eq!(pc_argument_type(t), t, "PC type {t} stays");
+        }
+    }
 
     #[test]
     fn console_types_and_descs_become_pc_ones() {
@@ -1721,5 +1933,109 @@ mod tests {
         if let Some(m) = UAV_FORMAT_SUPPORT.lock().unwrap().as_mut() {
             m.remove(&((luid.LowPart, luid.HighPart), 24));
         }
+    }
+
+    fn placed_desc(dim: u32, width: u64, height: u32, format: u32, flags: u32) -> [u8; 0x38] {
+        let mut x = [0u8; 0x38];
+        x[0..4].copy_from_slice(&dim.to_le_bytes());
+        x[0x10..0x18].copy_from_slice(&width.to_le_bytes());
+        x[0x18..0x1C].copy_from_slice(&height.to_le_bytes());
+        x[0x20..0x24].copy_from_slice(&format.to_le_bytes());
+        x[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
+        x
+    }
+
+    #[test]
+    fn note_alias_logs_first_16_and_drops_table_after_cap() {
+        let first = PlacedDescSummary::from_desc(&placed_desc(3, 1920, 1080, 28, 0x5));
+        assert_eq!(first.to_string(), "dimension 3 1920x1080 format 28 flags 0x5");
+
+        let mut seen = None;
+        let logged = AtomicU64::new(0);
+        assert_eq!(record_alias_in(&mut seen, &logged, 0x1000, first, MAX_ALIAS_TRACKED), None);
+        let mut expected_prev = first;
+        for i in 1..=MAX_ALIAS_LOGS {
+            let next = PlacedDescSummary::from_desc(&placed_desc(3, 1920 + i, 1080, 28, i as u32));
+            assert_eq!(record_alias_in(&mut seen, &logged, 0x1000, next, MAX_ALIAS_TRACKED), Some(expected_prev), "alias #{i}");
+            expected_prev = next;
+            if i < MAX_ALIAS_LOGS {
+                assert!(seen.is_some(), "table stays active before cap (alias #{i})");
+            }
+        }
+        assert!(seen.is_none(), "16th alias must drop the tracking table");
+        let after = PlacedDescSummary::from_desc(&placed_desc(1, 4096, 1, 0, 0));
+        assert_eq!(record_alias_in(&mut seen, &logged, 0x1000, after, MAX_ALIAS_TRACKED), None);
+        assert_eq!(record_alias_in(&mut seen, &logged, 0x2000, after, MAX_ALIAS_TRACKED), None);
+        assert!(seen.is_none(), "calls after cap must not reallocate the tracking table");
+    }
+
+    #[test]
+    fn note_alias_bounds_tracked_entries_without_aliases() {
+        let mut seen = None;
+        let logged = AtomicU64::new(0);
+        let max_tracked = 8;
+        let d0 = PlacedDescSummary::from_desc(&placed_desc(3, 64, 64, 28, 1));
+        for i in 0..(max_tracked + 5) {
+            assert_eq!(record_alias_in(&mut seen, &logged, 0x10000 + i * 0x1000, d0, max_tracked), None);
+        }
+        assert_eq!(seen.as_ref().unwrap().len(), max_tracked, "tracked VA count must stay bounded");
+        let d1 = PlacedDescSummary::from_desc(&placed_desc(3, 128, 128, 28, 2));
+        assert_eq!(record_alias_in(&mut seen, &logged, 0x10000, d1, max_tracked), Some(d0), "aliasing a tracked entry still fires");
+        assert_eq!(logged.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn note_alias_short_circuits_when_cap_already_reached() {
+        let d0 = PlacedDescSummary::from_desc(&placed_desc(3, 32, 32, 28, 0));
+        let mut seen = Some(std::collections::HashMap::from([(0x5000usize, d0)]));
+        let logged = AtomicU64::new(MAX_ALIAS_LOGS);
+        let d1 = PlacedDescSummary::from_desc(&placed_desc(3, 64, 64, 28, 4));
+        assert_eq!(record_alias_in(&mut seen, &logged, 0x5000, d1, MAX_ALIAS_TRACKED), None);
+        assert!(seen.is_none(), "residual map must be freed once cap is reached");
+        assert_eq!(logged.load(Ordering::Relaxed), MAX_ALIAS_LOGS);
+    }
+
+    #[test]
+    fn base_pso_retains_shader_bytecode_after_title_buffer_changes() {
+        let mut vs = vec![0x44u8, 0x58, 0x42, 0x43, 1, 2, 3, 4];
+        let mut ps = vec![0x44u8, 0x58, 0x42, 0x43, 9, 8, 7, 6, 5];
+        let orig_vs = vs.clone();
+        let orig_ps = ps.clone();
+        let mut raw = GfxDesc([0u8; GFX_DESC]);
+        raw.0[STAGES[0]..STAGES[0] + 8].copy_from_slice(&(vs.as_ptr() as u64).to_le_bytes());
+        raw.0[STAGES[0] + 8..STAGES[0] + 16].copy_from_slice(&(vs.len() as u64).to_le_bytes());
+        raw.0[STAGES[1]..STAGES[1] + 8].copy_from_slice(&(ps.as_ptr() as u64).to_le_bytes());
+        raw.0[STAGES[1] + 8..STAGES[1] + 16].copy_from_slice(&(ps.len() as u64).to_le_bytes());
+        let pso_key = 0xDEAD_BEEF_0001usize;
+        let pso_key2 = 0xDEAD_BEEF_0002usize;
+        unsafe {
+            note_base(pso_key as *mut c_void, raw.0.as_ptr() as *const c_void, false);
+            note_base(pso_key2 as *mut c_void, raw.0.as_ptr() as *const c_void, false);
+        }
+        // Overwrite and drop the title's original shader buffers.
+        vs.fill(0xAA);
+        ps.fill(0xBB);
+        drop(vs);
+        drop(ps);
+        let (base, base2) = {
+            let g = BASES.lock().unwrap();
+            let m = g.as_ref().expect("base map");
+            (m.get(&pso_key).cloned().expect("base PSO recorded"), m.get(&pso_key2).cloned().expect("second base PSO recorded"))
+        };
+        assert!(Arc::ptr_eq(base.shader_blobs[0].as_ref().unwrap(), base2.shader_blobs[0].as_ref().unwrap()));
+        assert!(Arc::ptr_eq(base.shader_blobs[1].as_ref().unwrap(), base2.shader_blobs[1].as_ref().unwrap()));
+        let derived = base.desc_with_owned_shaders();
+        let (vp, vn) = (rd64(&derived.0, STAGES[0]) as *const u8, rd64(&derived.0, STAGES[0] + 8) as usize);
+        let (pp, pn) = (rd64(&derived.0, STAGES[1]) as *const u8, rd64(&derived.0, STAGES[1] + 8) as usize);
+        assert_eq!(unsafe { std::slice::from_raw_parts(vp, vn) }, orig_vs.as_slice());
+        assert_eq!(unsafe { std::slice::from_raw_parts(pp, pn) }, orig_ps.as_slice());
+        assert_eq!(rd64(&derived.0, STAGES[2]), 0);
+        let weak_vs = Arc::downgrade(base.shader_blobs[0].as_ref().unwrap());
+        drop(base);
+        drop(base2);
+        forget_base(pso_key);
+        assert!(weak_vs.upgrade().is_some(), "shared blob stays alive while second PSO holds it");
+        forget_base(pso_key2);
+        assert!(weak_vs.upgrade().is_none(), "shared blob drops once all owning PSOs are released");
     }
 }
