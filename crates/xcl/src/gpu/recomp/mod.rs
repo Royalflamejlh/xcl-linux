@@ -64,6 +64,7 @@ pub mod partition;
 pub mod ps_masks;
 pub mod x64_masks;
 pub mod pso;
+mod native_mesh;
 pub use emit::mesh_passthrough;
 pub mod runner;
 pub mod ssa;
@@ -1941,10 +1942,16 @@ pub(crate) fn needs_coherent_mem(insts: &[Decoded]) -> bool {
 #[inline]
 pub fn translate(code: &[u8], opt: &Options) -> Result<Translation, String> {
     let _stall = crate::stall::span(crate::stall::StallKind::ShaderTranslation);
-    translate_inner(code, opt)
+    translate_inner(code, opt, false)
 }
 
-fn translate_inner(code: &[u8], opt: &Options) -> Result<Translation, String> {
+pub(super) fn translate_native_mesh(code: &[u8], opt: &Options) -> Result<Translation, String> {
+    let Mode::Mesh(ms) = &opt.mode else { return Err("not a mesh entry".into()) };
+    native_mesh::preflight(code, ms, opt.wave64)?;
+    translate_inner(code, opt, true)
+}
+
+fn translate_inner(code: &[u8], opt: &Options, native_mesh: bool) -> Result<Translation, String> {
     let program = code;
     let normalized;
     let opt = if opt.mem_windows & HEAP_WINDOWS != 0 {
@@ -1997,6 +2004,7 @@ fn translate_inner(code: &[u8], opt: &Options) -> Result<Translation, String> {
         }
     }
     let mut em = emit::Em::new(opt.clone());
+    em.native_mesh = native_mesh;
     em.coherent_mem = matches!(opt.mode, Mode::Compute(_)) && needs_coherent_mem(&insts);
     em.configure_round_modes(&insts, branches == 0);
     em.writes_lds = emit::lds_order_wanted() && emit::writes_lds(&insts);
@@ -2069,7 +2077,7 @@ fn translate_inner(code: &[u8], opt: &Options) -> Result<Translation, String> {
             // smaller for DXC and the driver on big programs)
             emit_structured(&sctx, &mut em, &mut code, 0, u64::MAX, None, 0, &Conts::default(), &BTreeSet::new(), 1, &mut blocks, &mut flags);
             if code.len() > STRUCTURED_BYTES_PER_CODE_BYTE * program.len() {
-                return translate_inner(program, &Options { structured: false, ..opt.clone() });
+                return translate_inner(program, &Options { structured: false, ..opt.clone() }, native_mesh);
             }
         } else {
             if gs_jump.is_some() && opt.split_wave64 && opt.wave64 {

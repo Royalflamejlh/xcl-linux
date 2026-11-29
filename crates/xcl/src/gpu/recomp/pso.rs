@@ -1547,6 +1547,22 @@ pub fn console_mesh(blob: &[u8], ps: Option<&[u8]>, split_wave64: bool) -> Resul
     })
 }
 
+pub(crate) fn console_native_mesh(blob: &[u8]) -> Result<Vec<u8>, String> {
+    let sh = xbox::parse(blob).ok_or("not a console shader container")?;
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)).ok_or("no NGG hardware variant")?;
+    let mode = interface(blob, &sh, f).ok_or("unknown mesh interface")?;
+    let p = f.programs.first().ok_or("FSSM without a program")?;
+    let code = &f.data[p.offset..p.offset + p.len];
+    let t = super::translate_native_mesh(code, &Options {
+        mode, wave64: super::fssm_wave64(f, code), rodata: f.rodata(p),
+        mem_windows: windows_for_stage(mem_windows(), Stage::Mesh), ..Default::default()
+    })?;
+    if !t.complete() || !t.static_samplers.is_empty() {
+        return Err("native mesh translation or sampler layout unsupported".into());
+    }
+    Ok(dxc::compile_cached(&t.hlsl, "main", "ms_6_6")?.0)
+}
+
 /// Whether the adapter runs only 32-lane waves (its wave range lacks 64): wave64 compute,
 /// mesh and geometry programs then need the split form.
 pub fn wave32_only(wave_min: u32, wave_max: u32) -> bool {
