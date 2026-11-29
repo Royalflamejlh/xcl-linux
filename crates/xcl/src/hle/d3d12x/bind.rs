@@ -1302,35 +1302,75 @@ pub(super) fn bound_pso(this: *mut c_void) -> usize {
     with(this, |s| s.pso)
 }
 
-/// Remap any superseded targets named in the first 256 slots of each descriptor table in `layout`
-/// / `args`. Only called when `placements::any_superseded()` is true.
+/// Remap any superseded targets named in the declared SRV/UAV descriptor ranges of `layout` /
+/// `args`. Only called when `placements::any_superseded()` is true.
 unsafe fn note_superseded_in_tables(u: &crate::gpu::uma::Uma, layout: Option<&Layout>, args: &[u8]) {
     let Some(layout) = layout else { return };
-    const TABLE_SLOTS: usize = 256;
-    let mut table = [0u8; TABLE_SLOTS * 32];
-    for p in &layout.params {
-        let Param::Table { at } = *p else { continue };
-        let at = at as usize;
+    scan_superseded_in_tables_with(
+        layout,
+        args,
+        u.base(),
+        super::console_heap::view_heap_remaining_slots,
+        |addr, len| u.in_committed_window(addr, len),
+        |addr, buf| super::title_textures::read_committed_into(addr, buf),
+        super::console_heap::named_by_index,
+        super::placements::note_use,
+    );
+}
+
+unsafe fn scan_superseded_in_tables_with(
+    layout: &Layout,
+    args: &[u8],
+    uma_base: usize,
+    mut heap_remaining: impl FnMut(usize) -> Option<usize>,
+    mut in_committed: impl FnMut(usize, usize) -> bool,
+    mut read_committed: impl FnMut(usize, &mut [u8]),
+    mut named_by_index: impl FnMut(u32) -> usize,
+    mut on_use: impl FnMut(usize),
+) {
+    const CHUNK_SLOTS: usize = 256;
+    let mut chunk = [0u8; CHUNK_SLOTS * 32];
+    for (at, ranges) in &layout.table_ranges {
+        let at = *at as usize;
         let Some(word) = args.get(at..at + 4) else { continue };
         let offset = u32::from_le_bytes(word.try_into().unwrap()) as usize;
         if offset == 0 {
             continue;
         }
-        let addr = u.base() + offset;
-        if u.in_committed_window(addr, table.len()) {
-            std::ptr::copy_nonoverlapping(addr as *const u8, table.as_mut_ptr(), table.len());
-        } else {
-            table.fill(0);
-            super::title_textures::read_committed_into(addr, &mut table);
-        }
-        for slot in table.chunks_exact(32) {
-            let index = u32::from_le_bytes(slot[..4].try_into().unwrap());
-            if slot[15] >> 4 < 8 || index == 0 {
-                continue;
-            }
-            let res = super::console_heap::named_by_index(index);
-            if res != 0 && res != super::console_heap::GONE {
-                super::placements::note_use(res);
+        let Some(table_base) = uma_base.checked_add(offset) else { continue };
+        let rem = heap_remaining(table_base);
+        for range in ranges {
+            let start = range.start as usize;
+            let total = match (rem, range.count) {
+                (Some(heap_rem), Some(c)) => (c as usize).min(heap_rem.saturating_sub(start)),
+                (Some(heap_rem), None) => heap_rem.saturating_sub(start),
+                (None, Some(c)) => c as usize,
+                // Unbounded range outside any registered view heap: no safe extent to scan.
+                (None, None) => 0,
+            };
+            let mut done = 0usize;
+            while done < total {
+                let n = (total - done).min(CHUNK_SLOTS);
+                let bytes = n * 32;
+                let Some(addr) = start.checked_add(done).and_then(|s| s.checked_mul(32)).and_then(|b| table_base.checked_add(b)) else { break };
+                let buf = &mut chunk[..bytes];
+                if in_committed(addr, bytes) {
+                    std::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), bytes);
+                } else {
+                    buf.fill(0);
+                    read_committed(addr, buf);
+                }
+                for slot in buf.chunks_exact(32) {
+                    let index = u32::from_le_bytes(slot[..4].try_into().unwrap());
+                    if slot[15] >> 4 < 8 || index == 0 {
+                        continue;
+                    }
+                    let res = named_by_index(index);
+                    if res != 0 && res != super::console_heap::GONE {
+                        on_use(res);
+                    }
+                }
+                done += n;
             }
         }
     }
@@ -5326,6 +5366,52 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// A superseded target is looked for in the SRV / UAV ranges a table declares, however far
+    /// from the table's start (the first 256 slots only, before: a view at slot 300 was never
+    /// seen), and not in the slots between them. An unbounded range ends with the view heap the
+    /// table lies in; outside any view heap it is not read (no extent known).
+    #[test]
+    fn superseded_targets_are_found_in_every_declared_table_range() {
+        use console_list::TableRange;
+        const SLOTS: usize = 512;
+        let (uma_base, offset) = (0x1_0000_0000usize, 0x4000u32);
+        let table = uma_base + offset as usize;
+        // T#s (type nibble 8 in byte 15) naming shared-heap indexes 10 + k, at slots 10, 300 and 400
+        let mut mem = vec![0u8; SLOTS * 32];
+        for k in [10usize, 300, 400] {
+            mem[32 * k..32 * k + 4].copy_from_slice(&(10 + k as u32).to_le_bytes());
+            mem[32 * k + 15] = 0x80;
+        }
+        let args = offset.to_le_bytes().to_vec();
+        let found = |ranges: Vec<TableRange>, heap_slots: Option<usize>| {
+            let layout = Layout { table_ranges: vec![(0, ranges)], ..Default::default() };
+            let mut used = Vec::new();
+            unsafe {
+                scan_superseded_in_tables_with(
+                    &layout,
+                    &args,
+                    uma_base,
+                    |at| heap_slots.map(|n| n - (at - table) / 32),
+                    |_, _| false,
+                    |at, buf| buf.copy_from_slice(&mem[at - table..at - table + buf.len()]),
+                    |index| 0x7000 + index as usize,
+                    |res| used.push(res),
+                );
+            }
+            used
+        };
+        // an SRV range of 8 at slot 300: the target there, not the one at slot 10
+        assert_eq!(found(vec![TableRange { start: 300, count: Some(8) }], Some(SLOTS)), vec![0x7000 + 310]);
+        // two ranges: both of their targets
+        assert_eq!(found(vec![TableRange { start: 0, count: Some(16) }, TableRange { start: 390, count: Some(16) }], Some(SLOTS)), vec![0x7000 + 20, 0x7000 + 410]);
+        // unbounded from 300: up to the view heap's end
+        assert_eq!(found(vec![TableRange { start: 300, count: None }], Some(SLOTS)), vec![0x7000 + 310, 0x7000 + 410]);
+        // unbounded outside any view heap: nothing read
+        assert!(found(vec![TableRange { start: 0, count: None }], None).is_empty());
+        // a bounded range is cut at the view heap's end
+        assert_eq!(found(vec![TableRange { start: 300, count: Some(1000) }], Some(350)), vec![0x7000 + 310]);
+    }
 
     #[test]
     fn aligned_list_addresses_reach_many_bind_shards() {
