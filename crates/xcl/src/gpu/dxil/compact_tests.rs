@@ -151,6 +151,128 @@ fn loads_and_literals(copies: usize) -> Vec<u8> {
     v
 }
 
+/// `copies` blocks that each read their own PC (`s_getpc_b64 s[10:11]`) and add it to s1; s0
+/// counts them, and the early out after the copy where s0 == s4 goes to `s_mov s5, 1`.
+fn pcs(copies: usize) -> Vec<u8> {
+    let i = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
+    let mut v = Vec::new();
+    for k in 0..copies {
+        v.extend(i("S_GETPC_B64", "ENC_SOP1", &[("SDST", 10)]));
+        v.extend(i("S_ADD_U32", "ENC_SOP2", &[("SDST", 1), ("SSRC0", 1), ("SSRC1", 10)]));
+        v.extend(i("S_ADD_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 129)]));
+        v.extend(i("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 4)]));
+        // to the s_mov after the last copy: 5 dwords per copy
+        v.extend(i("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", ((copies - 1 - k) * 5) as u64)]));
+    }
+    v.extend(i("S_MOV_B32", "ENC_SOP1", &[("SDST", 5), ("SSRC0", 129)]));
+    v.extend(i("S_ENDPGM", "ENC_SOPP", &[]));
+    v
+}
+
+/// Blocks that differ only in where their `s_getpc_b64` is share a class and read the block's PC
+/// from `xcl_pc`; the result is the plain form's.
+#[test]
+fn gpu_compact_form_with_a_block_pc_table_runs_as_the_plain_form() {
+    match (runner::adapter(), runner::wave64_programs_supported(), crate::gpu::recomp::dxc::location()) {
+        (Ok(_), Ok(true), Ok(_)) => {}
+        (a, _, d) => return runner::skip_test(if a.is_err() { "no GPU" } else if d.is_err() { "no DXC" } else { "no wave64" }),
+    }
+    let code = pcs(200);
+    let cfg = super::cfg::Cfg::build(&code).unwrap();
+    let leaders = cfg.blocks.iter().filter_map(|b| b.insts.first().map(|&i| cfg.insts[i].pc)).collect();
+    let o = KernelOptions { wave64: true, split: runner::split_wave64(), mem_windows: 1, sampler_base: 0 };
+    let lw = super::lower::Lw::new(&cfg.insts, &leaders, o, &super::kernel::Entry::Kernel);
+    let p = super::compact::plan(&cfg, &lw).unwrap();
+    assert!(p.use_pc && p.rep.len() < 8, "block PC table {}, {} classes", p.use_pc, p.rep.len());
+    let mut st = KernelState::default();
+    st.sgpr[4] = 10;
+    let run = |compact: bool| {
+        let k = translate_full_as(&code, o, compact).unwrap_or_else(|e| panic!("compact {compact}: {e}"));
+        runner::run_with_statics(&k.dxil, &st, &[], &[], &[], &k.static_samplers).expect("GPU run")
+    };
+    let (c, p) = (run(true), run(false));
+    // copy k starts at 20 k; its s_getpc_b64 gives the address after it, 20 k + 4
+    assert_eq!((c.sgpr[0], c.sgpr[1], c.sgpr[5]), (10, (0..10).map(|k| 20 * k + 4).sum::<u32>(), 1));
+    assert_eq!((c.sgpr, c.vgpr, c.scc), (p.sgpr, p.vgpr, p.scc));
+}
+
+/// `copies` blocks that each add 1 to s0 and go to the next one through a far-jump veneer
+/// (`s_getpc_b64 s[10:11]`, `s_add_u32` / `s_addc_u32`, `s_setpc_b64`).
+fn far_jumps(copies: usize) -> Vec<u8> {
+    let i = |n: &str, e: &str, f: &[(&str, u64)], lit: Option<u32>| encode(n, e, f, lit).unwrap_or_else(|x| panic!("{n}: {x}"));
+    let mut v = Vec::new();
+    for _ in 0..copies {
+        v.extend(i("S_ADD_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 129)], None));
+        v.extend(i("S_GETPC_B64", "ENC_SOP1", &[("SDST", 10)], None));
+        // the next copy is 16 bytes after the address s_getpc_b64 gives (24 bytes a copy)
+        v.extend(i("S_ADD_U32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 10), ("SSRC1", 255)], Some(16)));
+        v.extend(i("S_ADDC_U32", "ENC_SOP2", &[("SDST", 11), ("SSRC0", 11), ("SSRC1", 128)], None));
+        v.extend(i("S_SETPC_B64", "ENC_SOP1", &[("SSRC0", 10)], None));
+    }
+    v.extend(i("S_ENDPGM", "ENC_SOPP", &[], None));
+    v
+}
+
+/// A far-jump veneer whose address registers and SCC nobody reads after the jump is left out of
+/// the compact form: in a compute program (nothing is live at its end) all of them, in the
+/// kernel form of the tests (every register is read at the end) all but the last.
+#[test]
+fn dead_far_jump_veneers_are_left_out() {
+    let code = far_jumps(70);
+    let cfg = super::cfg::Cfg::build(&code).unwrap();
+    let leaders = cfg.blocks.iter().filter_map(|b| b.insts.first().map(|&i| cfg.insts[i].pc)).collect();
+    let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    let cs = crate::gpu::recomp::CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let getpcs = |entry: &super::kernel::Entry| {
+        let lw = super::lower::Lw::new(&cfg.insts, &leaders, o, entry);
+        let p = super::compact::plan(&cfg, &lw).unwrap();
+        p.mblocks.iter().flat_map(|b| &b.insts).filter(|&&i| cfg.insts[i].inst.name == "S_GETPC_B64").count()
+    };
+    assert_eq!(getpcs(&super::kernel::Entry::Compute(cs)), 0);
+    assert_eq!(getpcs(&super::kernel::Entry::Kernel), 1);
+}
+
+/// With the veneers left out, the kernel form still ends as the plain one (the last veneer's
+/// address in s[10:11] included).
+#[test]
+fn gpu_compact_form_without_dead_veneers_runs_as_the_plain_form() {
+    match (runner::adapter(), runner::wave64_programs_supported(), crate::gpu::recomp::dxc::location()) {
+        (Ok(_), Ok(true), Ok(_)) => {}
+        (a, _, d) => return runner::skip_test(if a.is_err() { "no GPU" } else if d.is_err() { "no DXC" } else { "no wave64" }),
+    }
+    let code = far_jumps(70);
+    let o = KernelOptions { wave64: true, split: runner::split_wave64(), mem_windows: 1, sampler_base: 0 };
+    let st = KernelState::default();
+    let run = |compact: bool| {
+        let k = translate_full_as(&code, o, compact).unwrap_or_else(|e| panic!("compact {compact}: {e}"));
+        runner::run_with_statics(&k.dxil, &st, &[], &[], &[], &k.static_samplers).expect("GPU run")
+    };
+    let (c, p) = (run(true), run(false));
+    assert_eq!((c.sgpr[0], c.sgpr[10]), (70, 69 * 24 + 8 + 16));
+    assert_eq!((c.sgpr, c.vgpr, c.scc), (p.sgpr, p.vgpr, p.scc));
+}
+
+/// The plan's word count is what the tables take, the block-PC and literal ones included.
+#[test]
+fn the_word_count_includes_the_pc_and_literal_tables() {
+    for (code, what) in [(loads_and_literals(300), "literals"), (pcs(200), "pcs")] {
+        let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+        let cfg = super::cfg::Cfg::build(&code).unwrap();
+        let leaders = cfg.blocks.iter().filter_map(|b| b.insts.first().map(|&i| cfg.insts[i].pc)).collect();
+        let lw = super::lower::Lw::new(&cfg.insts, &leaders, o, &super::kernel::Entry::Kernel);
+        let p = super::compact::plan(&cfg, &lw).unwrap();
+        assert!(p.use_lit || p.use_pc, "{what}: no parameterized table");
+        let k = translate_full_as(&code, o, true).expect("compact form");
+        let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
+        let words: usize = dis
+            .lines()
+            .filter(|l| l.starts_with("@xcl_") && l.contains("internal constant ["))
+            .map(|l| l.split("internal constant [").nth(1).unwrap().split(" x i32]").next().unwrap().parse::<usize>().unwrap())
+            .sum();
+        assert_eq!(p.words(), words, "{what}");
+    }
+}
+
 /// Each block's literal index sits in one word of `xcl_lit_idx` (a power-of-two width), so the
 /// lookup reads one word: AMD's driver got the index wrong from a two-word extraction.
 #[test]

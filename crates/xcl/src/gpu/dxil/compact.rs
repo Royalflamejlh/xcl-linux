@@ -237,7 +237,7 @@ impl Plan {
         (bits(self.rep.len()), pb)
     }
 
-    /// 32-bit words of the tables.
+    /// 32-bit words of the tables, the block-PC and literal ones included.
     pub fn words(&self) -> usize {
         let (cb, pb) = self.widths();
         let extra = match self.next_enc {
@@ -245,8 +245,48 @@ impl Plan {
             NextEnc::Inline => 0,
             NextEnc::TargetPool => self.targets.len(),
         };
-        (self.mblocks.len() * (cb + pb) as usize).div_ceil(32) + 1 + extra
+        let packed = |w: u32| (self.mblocks.len() * w as usize).div_ceil(32) + 1;
+        let pc = if self.use_pc { packed(self.pc_width()) } else { 0 };
+        let lit = if self.use_lit {
+            let (pool, _) = self.lit_pool();
+            packed(entry_bits(pool.len())) + pool.len()
+        } else {
+            0
+        };
+        packed(cb + pb) + extra + pc + lit
     }
+
+    /// Bits of a block's PC entry in `xcl_pc` (PCs in dwords).
+    fn pc_width(&self) -> u32 {
+        let max_pc_dw = self.mblocks.iter().map(|blk| (blk.pc >> 2) as usize).max().unwrap_or(0);
+        entry_bits(max_pc_dw + 1)
+    }
+
+    /// The distinct parameterized literals (0 first, for blocks without one) and each block's
+    /// index into them.
+    fn lit_pool(&self) -> (Vec<u32>, Vec<u32>) {
+        let mut pool: Vec<u32> = vec![0];
+        let mut idx_map: HashMap<u32, u32> = HashMap::from([(0, 0)]);
+        let blk_idx = self
+            .blk_lit
+            .iter()
+            .map(|&opt| {
+                let val = opt.unwrap_or(0);
+                *idx_map.entry(val).or_insert_with(|| {
+                    pool.push(val);
+                    pool.len() as u32 - 1
+                })
+            })
+            .collect();
+        (pool, blk_idx)
+    }
+}
+
+/// Bits of an entry of a per-block table that takes `n` values: a power of two, so no entry
+/// straddles two words and a lookup reads one word. AMD's driver (RDNA2 / RDNA3) got the
+/// literal pool index wrong from a two-word extraction (every literal read 0).
+fn entry_bits(n: usize) -> u32 {
+    bits(n).next_power_of_two().min(32)
 }
 
 /// A consumed atomic result prevents cutting a dispatch into independent pipelines.
@@ -318,7 +358,7 @@ fn single_param_lit(cfg: &Cfg, blk: &MicroBlock) -> Option<u32> {
 }
 
 /// Sorts the reachable blocks into classes the lowering would emit the same for.
-/// On large shaders, repeated heavy memory instructions (appearing `>= 4` times) are split
+/// On large shaders, repeated heavy memory instructions (appearing `>= 2` times) are split
 /// into standalone micro-blocks so each unique buffer/SMEM/image lowering is emitted once
 /// instead of once per surrounding ALU context.
 pub fn plan(cfg: &Cfg, lw: &Lw) -> Option<Plan> {
@@ -340,7 +380,7 @@ pub fn plan(cfg: &Cfg, lw: &Lw) -> Option<Plan> {
         }
     }
 
-    // Pass 1: split blocks around repeated heavy memory ops (`>= 4` occurrences).
+    // Pass 1: split blocks around repeated heavy memory ops (`>= 2` occurrences).
     let mut segs_per_orig: Vec<(usize, Vec<Vec<usize>>)> = Vec::with_capacity(orig_order.len());
     let mut orig_to_mb = vec![END; cfg.blocks.len()];
     let mut mb_cursor = 0u32;
@@ -593,7 +633,8 @@ pub fn plan(cfg: &Cfg, lw: &Lw) -> Option<Plan> {
             let only_lit = if has_getpc { build(true, false) } else { cand.clone() };
             let saved_pc = only_lit.1.len().saturating_sub(cand.1.len());
             if has_getpc && saved_pc >= 64 && saved_pc * 60 > mblocks.len() * 2 {
-                (true, true, cand)
+                // (no literal tables when no block has a literal to take from them)
+                (cand.3.iter().any(Option::is_some), true, cand)
             } else if base.1.len().saturating_sub(only_lit.1.len()) >= 64
                 && base.1.len().saturating_sub(only_lit.1.len()) * 60 > mblocks.len() * 2
             {
@@ -774,8 +815,7 @@ pub fn emit_with_nest(lw: &mut Lw, cfg: &Cfg, p: &Plan, head: Block, exit: Block
     let steps = (p.next_enc == NextEnc::Steps).then(|| table(lw, "xcl_steps", &steps));
     let target_pool = (p.next_enc == NextEnc::TargetPool).then(|| table(lw, "xcl_targets", &p.targets));
     let pc_table = p.use_pc.then(|| {
-        let max_pc_dw = p.mblocks.iter().map(|blk| (blk.pc >> 2) as usize).max().unwrap_or(0);
-        let pc_w = bits(max_pc_dw + 1).min(32);
+        let pc_w = p.pc_width();
         let mut pc_packed = vec![0u32; (n * pc_w as usize).div_ceil(32) + 1];
         for (b, blk) in p.mblocks.iter().enumerate() {
             let v = (blk.pc >> 2) as u64;
@@ -786,23 +826,9 @@ pub fn emit_with_nest(lw: &mut Lw, cfg: &Cfg, p: &Plan, head: Block, exit: Block
         (table(lw, "xcl_pc", &pc_packed), pc_w)
     });
     let lit_table = p.use_lit.then(|| {
-        // Deduplicate unique 32-bit literals into a pool and bit-pack pool indices per block.
-        let mut pool: Vec<u32> = vec![0];
-        let mut idx_map: HashMap<u32, u32> = HashMap::from([(0, 0)]);
-        let mut blk_idx: Vec<u32> = Vec::with_capacity(n);
-        for &opt in &p.blk_lit {
-            let val = opt.unwrap_or(0);
-            let idx = *idx_map.entry(val).or_insert_with(|| {
-                let id = pool.len() as u32;
-                pool.push(val);
-                id
-            });
-            blk_idx.push(idx);
-        }
-        // a power of two, so no index straddles two words: AMD's driver (RDNA2 / RDNA3) reads
-        // a wrong pool index from the two-word extraction (`gpu_compact_form_with_micro_blocks_
-        // and_literal_table_runs_as_the_plain_form` read 0 for every literal)
-        let lit_w = bits(pool.len()).next_power_of_two().min(32);
+        // the distinct literals in a pool, and each block's pool index bit-packed
+        let (pool, blk_idx) = p.lit_pool();
+        let lit_w = entry_bits(pool.len());
         let mut idx_packed = vec![0u32; (n * lit_w as usize).div_ceil(32) + 1];
         for (b, &id) in blk_idx.iter().enumerate() {
             let v = id as u64;
@@ -842,13 +868,7 @@ pub fn emit_with_nest(lw: &mut Lw, cfg: &Cfg, p: &Plan, head: Block, exit: Block
             let pi = lw.lshrc(pbit, 5);
             let psh = lw.andc(pbit, 31);
             let plo = word(lw, pc_tbl, pi);
-            let pi1 = lw.addc(pi, 1);
-            let phi = word(lw, pc_tbl, pi1);
-            let plo = lw.lshr(plo, psh);
-            let phi = lw.shlc(phi, 1);
-            let pup = lw.sub(k31, psh);
-            let phi = lw.shl(phi, pup);
-            let pe = lw.or(plo, phi);
+            let pe = lw.lshr(plo, psh);
             lw.andc(pe, (1u32 << pc_w) - 1)
         };
         lw.shlc(pm, 2)
