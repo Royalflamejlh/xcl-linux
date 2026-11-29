@@ -375,6 +375,11 @@ mod translated {
             Some(on) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), if on { "xcl-direct-compact-1" } else { "xcl-direct-compact-0" }),
             _ => id,
         };
+        // `XCL_DIRECT_COMPACT_MIN`: compute programs from that size take the compact form
+        let id = match crate::gpu::dxil::kernel::compact_min() {
+            Some(n) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), &format!("xcl-direct-compact-min-{n}")),
+            _ => id,
+        };
         // `XCL_DIRECT_COMPACT_NEST`: a non-default nesting policy changes the compact IR
         let id = match crate::gpu::dxil::kernel::compact_nest_tag() {
             Some(tag) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), &tag),
@@ -688,6 +693,10 @@ mod translated {
         };
         let id = match nest_tag {
             Some(tag) => identity_for(&id.to_string(), tag),
+            None => id,
+        };
+        let id = match crate::gpu::dxil::kernel::compact_min() {
+            Some(n) => identity_for(&id.to_string(), &format!("xcl-direct-compact-min-{n}")),
             None => id,
         };
         let id = identity_for(&id.to_string(), &format!("dispatch-split-{split_limit}"));
@@ -2126,6 +2135,19 @@ mod slab_tests {
 #[cfg(test)]
 mod shader_cache_tests {
     use super::*;
+
+    /// `XCL_DIRECT_COMPACT_MIN` translations are other entries of the direct translator's caches.
+    #[test]
+    fn a_compact_size_is_another_direct_output() {
+        let with = |n| {
+            let before = crate::gpu::dxil::kernel::COMPACT_MIN_FOR_TEST.with(|c| c.replace(Some(n)));
+            let id = translated::direct_output_identity(None, 1);
+            crate::gpu::dxil::kernel::COMPACT_MIN_FOR_TEST.with(|c| c.set(before));
+            id
+        };
+        assert_ne!(with(None), with(Some(4096)));
+        assert_ne!(with(Some(4096)), with(Some(8192)));
+    }
 
     /// The switch form (no heap windows, or a pipeline retried in it) has 4 root UAVs: a wider
     /// count there is 4, which every translator takes; the heap form keeps all of them.
