@@ -131,6 +131,24 @@ class TestMergeCheckParsing(unittest.TestCase):
         self.assertNotIn("needs:nvidia-test", labels)
 
 
+class TestBuildFeedSearch(unittest.TestCase):
+    def test_query_does_not_use_status_success(self):
+        q = tp.build_feed_search_query("xcl-dev/xcl")
+        self.assertNotIn("status:success", q)
+        self.assertIn("repo:xcl-dev/xcl", q)
+        self.assertIn("-is:draft", q)
+        self.assertIn("base:main", q)
+
+    def test_superseded_pr_description_failure_does_not_block_gates(self):
+        runs = [
+            {"name": tp.PR_CHECK_NAME, "conclusion": "FAILURE", "completed_at": "2026-11-28T21:37:00Z"},
+            {"name": tp.PR_CHECK_NAME, "conclusion": "SUCCESS", "completed_at": "2026-11-28T22:10:00Z"},
+            {"name": tp.CI_CHECK_NAME, "conclusion": "SUCCESS", "completed_at": "2026-11-28T22:11:00Z"},
+        ]
+        ci, pr = tp.extract_gate_statuses(runs)
+        self.assertEqual((ci, pr), ("SUCCESS", "SUCCESS"))
+
+
 class TestLlmTriageValidation(unittest.TestCase):
     def test_parses_fenced_json_and_normalizes(self):
         raw = """```json
