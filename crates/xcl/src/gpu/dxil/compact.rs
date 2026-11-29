@@ -801,7 +801,10 @@ pub fn emit_with_nest(lw: &mut Lw, cfg: &Cfg, p: &Plan, head: Block, exit: Block
             });
             blk_idx.push(idx);
         }
-        let lit_w = bits(pool.len()).min(32);
+        // a power of two, so no index straddles two words: AMD's driver (RDNA2 / RDNA3) reads
+        // a wrong pool index from the two-word extraction (`gpu_compact_form_with_micro_blocks_
+        // and_literal_table_runs_as_the_plain_form` read 0 for every literal)
+        let lit_w = bits(pool.len()).next_power_of_two().min(32);
         let mut idx_packed = vec![0u32; (n * lit_w as usize).div_ceil(32) + 1];
         for (b, &id) in blk_idx.iter().enumerate() {
             let v = id as u64;
@@ -861,13 +864,7 @@ pub fn emit_with_nest(lw: &mut Lw, cfg: &Cfg, p: &Plan, head: Block, exit: Block
             let li = lw.lshrc(lbit, 5);
             let lsh = lw.andc(lbit, 31);
             let llo = word(lw, idx_tbl, li);
-            let li1 = lw.addc(li, 1);
-            let lhi = word(lw, idx_tbl, li1);
-            let llo = lw.lshr(llo, lsh);
-            let lhi = lw.shlc(lhi, 1);
-            let lup = lw.sub(k31, lsh);
-            let lhi = lw.shl(lhi, lup);
-            let le = lw.or(llo, lhi);
+            let le = lw.lshr(llo, lsh);
             lw.andc(le, (1u32 << lit_w) - 1)
         };
         word(lw, pool_tbl, id)
