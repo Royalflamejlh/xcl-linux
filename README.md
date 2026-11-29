@@ -286,7 +286,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   to skip startup preparation, or `XCL_PREPARE_GRAPHICS=0` to skip optional graphics history.
   `XCL_PREPARE_CACHE_ONLY=1` instead stops launch if the complete native cache cannot be reused.
   `xcl cache status <game>` reports the saved and current identities without preparing pipelines.
-  Under Series S (`lockhart`) the usage manifests and graphics history use `-lockhart` file names.
+  Under Series S (`lockhart`) the usage manifests and graphics history use `-lockhart` file names;
+  a missing or empty one starts once as a copy of the shared file.
   `XCL_PREPARE_HISTORY_PRESENT=N` instead prepares at most 500 compute and exact graphics/mesh
   pipelines used through present `N` in the previous `XCL_PSO_MANIFEST=1` recording; use `tail`
   to prepare up to 4,096 pipelines first requested after its last present. Graphics

@@ -53,18 +53,18 @@ pub(crate) fn payload_key(payload: &[u8]) -> u64 {
 
 /// New records belong to the active title. A shared translation cache can serve unrelated titles.
 pub(crate) fn path() -> PathBuf {
-    let name = history_file_name();
-    if let Some(boot) = crate::state::boot() { return boot.cache_dir().join(name); }
+    if let Some(boot) = crate::state::boot() { return history_path_in(&boot.cache_dir()); }
     shared_history_path()
 }
 
-/// `used-graphics-pipelines.bin`, or its Series S (`lockhart`) name.
-fn history_file_name() -> String {
-    super::pso_async::used_file_name("used-graphics-pipelines", "bin", super::pso_async::profile_is_series_s())
+/// `dir`'s `used-graphics-pipelines.bin`, or its Series S (`lockhart`) name, seeded from the
+/// shared one (`pso_async::seeded_used_path`).
+fn history_path_in(dir: &Path) -> PathBuf {
+    super::pso_async::seeded_used_path(dir, "used-graphics-pipelines", "bin", super::pso_async::profile_is_series_s())
 }
 
 pub(crate) fn shared_history_path() -> PathBuf {
-    crate::gpu::recomp::dxc::cache_dir().join(history_file_name())
+    history_path_in(&crate::gpu::recomp::dxc::cache_dir())
 }
 
 /// `XCL_GFX_RECORDS_MB`: the most the records may take on disk (64 MB: ~300 000 pipelines).
@@ -462,6 +462,12 @@ fn header() -> [u8; HEADER] {
     h[..8].copy_from_slice(MAGIC);
     h[8..].copy_from_slice(&VERSION.to_le_bytes());
     h
+}
+
+/// Whether the file at `path`, `len` bytes long, is just this version's header: no entries, as
+/// `Writer::open` leaves it when the first entry is over the cap.
+pub(crate) fn header_only(path: &Path, len: u64) -> bool {
+    len == HEADER as u64 && std::fs::read(path).is_ok_and(|f| f == header())
 }
 
 fn check(payload: &[u8]) -> u32 {
