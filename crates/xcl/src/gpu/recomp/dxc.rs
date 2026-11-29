@@ -1151,7 +1151,7 @@ fn key_for_toolchain(src: &str, entry: &str, profile: &str, toolchain: &str, cod
         h = fnv_bytes(h, part.bytes().chain([0]));
     }
     if code_lines {
-        h = fnv_bytes(h, b"code lines\0".iter().copied());
+        h = fnv_bytes(h, b"code lines v2\0".iter().copied());
         hash_code_lines(h, src)
     } else {
         fnv_bytes(h, src.bytes().chain([0]))
@@ -1189,7 +1189,8 @@ fn hash_code_lines(mut h: u64, src: &str) -> u64 {
                 i += 2;
                 continue;
             }
-            if byte == b'\n' { flush(&mut h, &mut line); }
+            // A multiline block comment is one space to the preprocessor.
+            // A newline inside it cannot end a directive such as #define.
             i += 1;
             continue;
         }
@@ -1837,6 +1838,59 @@ mod cache_tests {
         assert_eq!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-a/signer-a"));
         assert_ne!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-b/signer-a"));
         assert_ne!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-a/signer-b"));
+    }
+
+    #[test]
+    fn generated_cache_keeps_multiline_macro_comments_semantic() {
+        use crate::gpu::recomp::runner;
+        if let Err(reason) = location() {
+            runner::skip_test(&format!("no DXC: {reason}"));
+            return;
+        }
+        if let Err(reason) = runner::device() {
+            runner::skip_test(&reason);
+            return;
+        }
+        const ENTRY: &str = "main";
+        const PROFILE: &str = "cs_6_6";
+        let inputs = ["#define VALUE 3 /*\n*/ ;\nRWByteAddressBuffer outbuf : register(u2);\nuint value() { return VALUE + 5; }\n[numthreads(1, 1, 1)] void main() { outbuf.Store(0, value()); }\n", "#define VALUE 3\n;\nRWByteAddressBuffer outbuf : register(u2);\nuint value() { return VALUE + 5; }\n[numthreads(1, 1, 1)] void main() { outbuf.Store(0, value()); }\n"];
+        let dispatch = |bytes: &[u8]| {
+            let out = runner::dispatch(bytes, [1, 1, 1], &[], &[0xC0FFEE; 64]).unwrap();
+            assert_eq!(&out[1..], &[0xC0FFEE; 63], "no other output words changed");
+            out[0]
+        };
+        let fresh = inputs.map(|src| compile(src, ENTRY, PROFILE, &[]).unwrap());
+        let uncached = fresh.each_ref().map(|bytes| dispatch(bytes));
+        assert_eq!(uncached, [3, 8]);
+        let keys = inputs.map(|src| generated_cache_key(src, ENTRY, PROFILE));
+        assert_ne!(cache_key(inputs[0], ENTRY, PROFILE), cache_key(inputs[1], ENTRY, PROFILE));
+        // The original canonical form gave both sources the plain-newline key.
+        // Make sure a warmed cache cannot reuse that ambiguous entry.
+        let mut previous_hash = 0xcbf2_9ce4_8422_2325u64;
+        for part in [env!("CARGO_PKG_VERSION"), toolchain_identity(), PROFILE, ENTRY] {
+            previous_hash = fnv_bytes(previous_hash, part.bytes().chain([0]));
+        }
+        let previous_key = hash_code_lines(fnv_bytes(previous_hash, b"code lines\0".iter().copied()), inputs[1]);
+        assert!(keys.iter().all(|&key| key != previous_key));
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        for (first, second) in [(0, 1), (1, 0)] {
+            let dir = std::env::temp_dir().join(format!("xcl-3450-macro-{}-{stamp}-{first}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{previous_key:016x}.dxil")), &fresh[0]).unwrap();
+
+            let (initial, initial_hit) = compile_generated_in(&dir, inputs[first], ENTRY, PROFILE).unwrap();
+            let (next, next_hit) = compile_generated_in(&dir, inputs[second], ENTRY, PROFILE).unwrap();
+            let (warm, warm_hit) = compile_generated_in(&dir, inputs[second], ENTRY, PROFILE).unwrap();
+            let values = [dispatch(&initial), dispatch(&next), dispatch(&warm)];
+            println!("MACRO_CACHE keys={keys:016x?} cold_reference={uncached:?} order={first},{second} hits={initial_hit},{next_hit},{warm_hit} output={values:?}");
+            for node in std::fs::read_dir(&dir).unwrap() {
+                std::fs::remove_file(node.unwrap().path()).unwrap();
+            }
+            std::fs::remove_dir(&dir).unwrap();
+            assert_eq!(values, [uncached[first], uncached[second], uncached[second]]);
+            assert_ne!(keys[0], keys[1]);
+            assert!(!initial_hit && !next_hit && warm_hit);
+        }
     }
 
     #[test]
