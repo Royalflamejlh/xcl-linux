@@ -738,9 +738,55 @@ impl VirtualAllocFlags {
     }
 }
 
+/// Address-limited XMemVirtualAlloc requests seen this run and how many landed above their limit,
+/// split by the limit's source: `below_4g` (a 32-bit address) and `address_bits` (40..46 bits).
+/// Diagnostics only; placement is unchanged (PR 2 places them). Reported by `report_address_limits`.
+static LIMIT_32_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+static LIMIT_32_ABOVE: AtomicUsize = AtomicUsize::new(0);
+static LIMIT_BITS_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+static LIMIT_BITS_ABOVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether an allocation of `size` bytes placed at `got` ends above `limit` (its exclusive upper
+/// bound, matching the `end <= limit` "fits" test). `None` when the allocation failed (`got == 0`):
+/// there is no address to judge.
+fn above_limit(limit: u64, size: usize, got: usize) -> Option<bool> {
+    (got != 0).then(|| (got as u64).saturating_add(size as u64) > limit)
+}
+
+/// Count one XMemVirtualAlloc request against its address limit, if it has one (diagnostics only).
+fn note_address_limit(f: &VirtualAllocFlags, size: usize, got: usize) {
+    let Some(limit) = f.limit() else { return };
+    let (requests, above) = if f.below_4g {
+        (&LIMIT_32_REQUESTS, &LIMIT_32_ABOVE)
+    } else {
+        (&LIMIT_BITS_REQUESTS, &LIMIT_BITS_ABOVE)
+    };
+    requests.fetch_add(1, Ordering::Relaxed);
+    if above_limit(limit, size, got) == Some(true) {
+        above.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Log the run's address-limited XMemVirtualAlloc tally at shutdown, if any were seen. Titles ask
+/// for 32-bit- or N-bit-addressable graphics memory (`XMEM_GRAPHICS_32BIT_ADDRESS`,
+/// `XMEM_40BIT_ADDRESS`..); XCL does not place by the limit yet, so this reports how many landed
+/// above it (PR 2 places them).
+pub fn report_address_limits() {
+    let (req32, above32) = (LIMIT_32_REQUESTS.load(Ordering::Relaxed), LIMIT_32_ABOVE.load(Ordering::Relaxed));
+    let (reqbits, abovebits) = (LIMIT_BITS_REQUESTS.load(Ordering::Relaxed), LIMIT_BITS_ABOVE.load(Ordering::Relaxed));
+    if req32 + reqbits == 0 {
+        return;
+    }
+    crate::xlog_info!(
+        "mem: XMemVirtualAlloc address limits (placement unchanged): below-4GiB {above32}/{req32} above the limit, N-bit {abovebits}/{reqbits} above the limit"
+    );
+}
+
 /// `XCL_TRACE_MEM`: every XMemVirtualAlloc call's flags word, decoded, with its result; and,
 /// once per run, a request with an address limit and whether its address fits (PR 2 places them).
+/// Always tallies the request against its address limit (`note_address_limit`).
 fn trace_virtual_alloc_flags(addr: usize, size: usize, w: u64, f: &VirtualAllocFlags, got: usize) {
+    note_address_limit(f, size, got);
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static LIMITED: AtomicUsize = AtomicUsize::new(0);
     keep_last_error(|| {
@@ -2402,6 +2448,23 @@ mod tests {
         assert_eq!(d(0x180).bandwidth, 3);
         let tagged = d((0x41_4243u64 << 40) | 0x11);
         assert_eq!((tagged.tag, tagged.tools, tagged.cpu, tagged.graphics), (0x41_4243, true, true, false));
+    }
+
+    #[test]
+    fn above_limit_judges_placement_against_the_address_limit() {
+        const G4: u64 = 1 << 32;
+        // a failed allocation has no address to judge
+        assert_eq!(above_limit(G4, 0x1000, 0), None);
+        // placed wholly below the limit: within it
+        assert_eq!(above_limit(G4, 0x1000, 0x1000_0000), Some(false));
+        // ends exactly at the limit (exclusive upper bound): within it, as the "fits" test
+        assert_eq!(above_limit(G4, 0x1000, (1usize << 32) - 0x1000), Some(false));
+        // the one GTA VI asks for and XCL places at ~18 GiB: above the 4 GiB limit
+        assert_eq!(above_limit(G4, 0xb90_0000, 0x4_4c61_0000), Some(true));
+        // straddles the limit: above it
+        assert_eq!(above_limit(G4, 0x2000, (1usize << 32) - 0x1000), Some(true));
+        // saturating add: a huge size never wraps to look within the limit
+        assert_eq!(above_limit(G4, usize::MAX, 0x1000), Some(true));
     }
 
     #[test]
