@@ -10528,21 +10528,19 @@ mod used_tests {
         assert_eq!(resolve_pending_budgets(&c, cs2, None, budget, None), 0x6868, "a retained dispatch is waited for");
         released(gfx2);
         released(cs2);
-        // So does a bind or an indirect draw that pins its pipeline (`resolve_and_pin_pending`,
-        // `resolve_for_indirect`), which used to wait by `XCL_PSO_WAIT_MS` alone.
-        let (gfx3, cs3) = (0x7E57_C025usize, 0x7E57_C026usize);
+        // So does a graphics bind or indirect draw that pins its pipeline
+        // (`resolve_and_pin_pending`, `resolve_for_indirect`), which used to wait by
+        // `XCL_PSO_WAIT_MS` alone; a pinned dispatch still does (`pinned_wait_budgets`).
+        let gfx3 = 0x7E57_C025usize;
         submit(gfx3, false, slow(0x6969));
-        submit(cs3, true, slow(0x6A6A));
-        let (p, c) = (entry(gfx3).unwrap(), entry(cs3).unwrap());
+        let p = entry(gfx3).unwrap();
         let t = Instant::now();
         assert_eq!(resolve_and_pin_pending_budgets(gfx3, &p, ResolveMode::Wait, (None, budget, None)).0, gfx3, "a pinned bind is not waited for past the budget");
         assert!(t.elapsed() < Duration::from_millis(400), "waited {:?}", t.elapsed());
-        // (a compute pipeline by its own budget: past it, the stand-in, which is not pinned)
-        let t = Instant::now();
-        assert_eq!(resolve_and_pin_pending_budgets(cs3, &c, ResolveMode::ForBind, (None, None, budget)).0, cs3, "a pinned dispatch is not waited for past the compute budget");
-        assert!(t.elapsed() < Duration::from_millis(400), "waited {:?}", t.elapsed());
         released(gfx3);
-        released(cs3);
+        let (pinned_all, pinned_gfx, pinned_cs) = pinned_wait_budgets();
+        assert_eq!((pinned_all, pinned_gfx), (wait_budget(), gfx_wait_budget()));
+        assert_eq!(pinned_cs, None, "a pinned dispatch is not skipped by XCL_CS_PSO_WAIT_MS");
         let all = Some(Duration::from_secs(5));
         assert_eq!(budget_for(true, all, budget, None), all, "XCL_PSO_WAIT_MS still holds for compute");
         assert_eq!(budget_for(false, all, None, None), all);
@@ -11447,13 +11445,12 @@ impl PipelineResolution {
     }
 
     /// Select a native bind from this retained identity only. Lazy never waits; ForBind keeps
-    /// the existing bounded compute wait (`XCL_CS_PSO_WAIT_MS`, else `XCL_PSO_WAIT_MS`) while
-    /// graphics remains lazy.
+    /// the existing bounded compute wait while graphics remains lazy.
     #[allow(dead_code)] // consumed by the native command-list bind integration stage
     pub(super) fn select_for_native_bind(
         &self, mode: NativePipelineBindMode,
     ) -> NativePipelineChoice {
-        self.select_for_native_bind_with_budget(mode, budget_for(true, wait_budget(), None, cs_wait_budget()))
+        self.select_for_native_bind_with_budget(mode, wait_budget())
     }
 
     #[allow(dead_code)] // testable policy core for the next integration stage
@@ -11519,7 +11516,7 @@ impl PipelineResolution {
 
     #[allow(dead_code)] // consumed by the ExecuteIndirect integration stage
     pub(super) fn resolve_for_indirect(&self) -> IndirectPipelineChoice {
-        self.resolve_for_indirect_with_budget((wait_budget(), gfx_wait_budget(), cs_wait_budget()))
+        self.resolve_for_indirect_with_budget(pinned_wait_budgets())
     }
 
     fn resolve_for_indirect_with_budget(
@@ -12301,7 +12298,15 @@ fn resolve_and_pin_mode(pso: usize, mode: ResolveMode) -> (usize, Option<NativeG
 }
 
 fn resolve_and_pin_pending(pso: usize, p: &Arc<Pending>, mode: ResolveMode) -> (usize, Option<NativeGeneration>) {
-    resolve_and_pin_pending_budgets(pso, p, mode, (wait_budget(), gfx_wait_budget(), cs_wait_budget()))
+    resolve_and_pin_pending_budgets(pso, p, mode, pinned_wait_budgets())
+}
+
+/// The budgets of a bind that pins its pipeline: a graphics pipeline's `XCL_GFX_PSO_WAIT_MS`
+/// share, but a compute pipeline only `XCL_PSO_WAIT_MS`, as before. Skipping a pinned dispatch
+/// after `XCL_CS_PSO_WAIT_MS` left out ~300 compute passes a session in a retail world on an
+/// RTX 3060 Ti (2-12 before), and one run ended in a GPU hang (device removed, no page fault).
+fn pinned_wait_budgets() -> WaitBudgets {
+    (wait_budget(), gfx_wait_budget(), None)
 }
 
 /// `resolve_and_pin_pending` with the budgets of every, graphics and compute pipeline
@@ -12394,7 +12399,8 @@ pub(super) fn resolve_and_pin_if_enabled_identity(pso: usize) -> (usize, Option<
 fn resolve_wait_bound_and_pin(pso: usize) -> ((usize, bool), Option<NativeGeneration>) {
     let Some(p) = entry(pso) else { return ((pso, false), None) };
     p.note_use();
-    let bound = resolve_pending_budgets(&p, pso, wait_budget(), gfx_wait_budget(), cs_wait_budget());
+    let (all, gfx, cs) = pinned_wait_budgets();
+    let bound = resolve_pending_budgets(&p, pso, all, gfx, cs);
     let choice = (bound, p.bound_unbuilt(pso, bound));
     let (resolved, generation, stale_fallback) = pin_resolved(pso, &p, choice.0, choice.1);
     ((resolved, choice.1 || stale_fallback), generation)
