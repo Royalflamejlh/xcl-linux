@@ -12,7 +12,7 @@ pub(super) fn preflight(code: &[u8], ms: &MsInterface, wave64: bool) -> Result<(
     let params = ranked(&ms.outputs, true);
     if !ms.outputs.iter().any(|e| e.system_value == 1 && e.mask == 15)
         || params.iter().any(|e| e.component_type != 3 || e.system_value != 0)
-        || !fits_output(ms.max_vertices, params.len())
+        || !fits_output(ms.max_vertices, ms.max_primitives, params.len())
     {
         return Err("unsupported mesh output signature");
     }
@@ -51,11 +51,12 @@ pub(super) fn preflight(code: &[u8], ms: &MsInterface, wave64: bool) -> Result<(
     Ok(())
 }
 
-fn fits_output(max_vertices: u32, params: usize) -> bool {
+fn fits_output(max_vertices: u32, max_primitives: u32, params: usize) -> bool {
     // D3D12 rounds the vertex count to a multiple of 32 for the 32 KiB output budget.
-    // This entry declares float4 attributes and no per-primitive attributes.
+    // Budget float4 attributes and, conservatively, the uint3 triangle index for each primitive.
     const ROWS: usize = 32;
-    params < ROWS && (params + 1) * 16 * max_vertices.next_multiple_of(32) as usize <= 32 * 1024
+    params < ROWS
+        && (params + 1) * 16 * max_vertices.next_multiple_of(32) as usize + 12 * max_primitives as usize <= 32 * 1024
 }
 
 pub(super) fn entry(h: &mut String, ms: &MsInterface) {
@@ -90,7 +91,8 @@ pub(super) fn finish(h: &mut String, ms: &MsInterface) {
 #[cfg(test)]
 #[test]
 fn native_mesh_output_budget_includes_alignment_and_row_limit() {
-    assert!(fits_output(33, 31));
-    assert!(!fits_output(65, 31));
-    assert!(!fits_output(1, 32));
+    assert!(fits_output(32, 32, 31));
+    assert!(fits_output(33, 1, 30));
+    assert!(!fits_output(33, 1, 31));
+    assert!(!fits_output(1, 1, 32));
 }
