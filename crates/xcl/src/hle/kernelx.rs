@@ -1823,7 +1823,7 @@ pub unsafe extern "system" fn VirtualQuery(address: *const c_void, mbi: *mut mem
     if let Some(n) = query_committed_window(address, mbi, len) {
         return n;
     }
-    mem::VirtualQuery(address, mbi, len)
+    mem::TitleVirtualQuery(address, mbi, len)
 }
 
 pub unsafe extern "system" fn VirtualQueryEx(process: HANDLE, address: *const c_void, mbi: *mut mem::MEMORY_BASIC_INFORMATION, len: usize) -> usize {
@@ -1832,7 +1832,7 @@ pub unsafe extern "system" fn VirtualQueryEx(process: HANDLE, address: *const c_
             return n;
         }
     }
-    mem::VirtualQueryEx(process, address, mbi, len)
+    mem::TitleVirtualQueryEx(process, address, mbi, len)
 }
 
 /// The field at +48 of `XMEM_BASIC_INFORMATION` is 16 bytes; callers inspect more than its low
@@ -1866,7 +1866,7 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const 
         write_xmem_flags(info, 1 | 2);
         return 1;
     }
-    if mem::VirtualQueryEx(process, address, mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>()) == 0 {
+    if mem::TitleVirtualQueryEx(process, address, mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>()) == 0 {
         return 0;
     }
     const READABLE: u32 = mem::PAGE_READONLY

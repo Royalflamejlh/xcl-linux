@@ -610,6 +610,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
     `report.json` records cumulative detach, owner-retirement and restoration totals under
     `d3d12.pipeline_pressure`. A generation-owner release means XCL issued COM `Release`; it does
     not prove that the driver immediately reclaimed the allocation or video memory.
+  - `XCL_LOOK_STATS=2`: every 10 s, XCL's and the title's address-space calls (VirtualQuery,
+    GetWriteWatch, …) by kind and thread role, and the ten call sites that took the longest.
   - `XCL_THREAD_DUMP_AT=s1,s2,…`: at each of those seconds after the start, the state of every
     thread of the title goes into `xcl.log`, for a title that stalls.
   - `XCL_TRACE_FAULTS=1` (any value): the first 32 access violations are logged as they are raised
