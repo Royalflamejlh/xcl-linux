@@ -8948,6 +8948,7 @@ unsafe fn compute_pso(this: *mut c_void, desc: *const c_void, riid: *const GUID,
 /// mesh pipeline state (pass-through MS + PS); the draw first runs `compute` (the console
 /// program, one record per thread group into `res`), then the mesh pipeline over the records.
 pub struct TwoPassPso {
+    pub native: std::sync::OnceLock<ID3D12PipelineState>,
     /// compute pipeline state, owned here, and its root signature (static samplers)
     pub compute: usize,
     pub compute_rs: usize,
@@ -8965,6 +8966,9 @@ impl Drop for TwoPassPso {
         // the compute pipeline state is XCL's (the root signatures are cached or the title's);
         // lists in flight may bind it: `late_release` lets it go once the queues are past them
         super::late_release::hold_pipeline(self.compute);
+        if let Some(native) = self.native.take() {
+            super::late_release::hold_pipeline(native.into_raw() as usize);
+        }
     }
 }
 
@@ -9004,6 +9008,7 @@ pub(super) fn register_two_pass_for_test(pso: usize, kind: &'static str) {
         TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(
             pso,
             std::sync::Arc::new(TwoPassPso {
+                native: Default::default(),
                 compute: 0,
                 compute_rs: 0,
                 mesh_rs: 0,
@@ -9654,7 +9659,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     let mesh_pso = mesh_pso.into_raw();
     *ppv = mesh_pso;
     note_pso_rs(mesh_pso, mesh_rs);
-    TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(mesh_pso as usize, std::sync::Arc::new(TwoPassPso { compute: compute as usize, compute_rs: rs as usize, mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, kind }));
+    TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(mesh_pso as usize, std::sync::Arc::new(TwoPassPso { native: Default::default(), compute: compute as usize, compute_rs: rs as usize, mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, kind }));
     let n = TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
     if n < 5 || n % 1000 == 0 || pso_trace() {
         crate::xlog_info!("D3D12.X: pipeline from the console {kind} in two passes (compute {} B + mesh {} B DXIL; blobs reused: compute {creused}, mesh {greused})", tp.cs.len(), tp.ms.len());
@@ -9840,6 +9845,36 @@ unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_void, riid: *
     with_switch_fallback(|| translated_mesh_stream_once(this, desc, riid, ppv))
 }
 
+unsafe fn try_native_mesh(
+    this: *mut c_void, ms: &[u8], ps: Option<&[u8]>, rs: *mut c_void, state: &[u8],
+) -> Result<ID3D12PipelineState, String> {
+    let dev = ID3D12Device::from_raw_borrowed(&this).ok_or("no device")?;
+    let mut wave = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&mut wave as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS1).cast(), std::mem::size_of_val(&wave) as u32)
+        .map_err(|_| "could not query wave size")?;
+    if !wave.WaveOps.as_bool() || wave.WaveLaneCountMin != 32 || wave.WaveLaneCountMax != 32 {
+        return Err("requires hardware wave32".into());
+    }
+    let shader = crate::gpu::recomp::pso::console_native_mesh(ms)?;
+    let mut stream = two_pass_mesh_stream(rs, &shader, ps);
+    stream.0.extend_from_slice(state);
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: stream.0.len(),
+        pPipelineStateSubobjectStream: stream.0.as_mut_ptr().cast(),
+    };
+    let f: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));
+    let mut raw = std::ptr::null_mut();
+    // An optional PSO refusal must not recreate the already successful two-pass fallback.
+    let oom = HEAP_WINDOW_OOM.with(|flag| flag.get());
+    let iid = pc_iid(Kind::PipelineState);
+    let hr = finish_pso(this, f, (&desc as *const D3D12_PIPELINE_STATE_STREAM_DESC).cast(), &iid, &mut raw);
+    HEAP_WINDOW_OOM.with(|flag| flag.set(oom));
+    if hr < 0 || raw.is_null() {
+        return Err(format!("native mesh pipeline rejected ({hr:#x})"));
+    }
+    Ok(ID3D12PipelineState::from_raw(raw))
+}
+
 unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
     use crate::gpu::recomp::pso::{console_mesh, is_console};
     if !crate::gpu::shader::readable(desc as usize, 16) {
@@ -9901,6 +9936,7 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
     let Some(rs) = abi_rs_for(this, &ps_samplers) else { return Some(E_INVALIDARG) };
     // the title's state (blend, rasteriser, depth, formats …) with XCL's RS and shaders
     let mut out = two_pass_mesh_stream(rs, &tp.ms, ps.as_deref());
+    let state_start = out.0.len();
     for (ty, payload) in &subs {
         let skip = [0, 2, 14, 19, 24, 25].contains(ty); // RS, PS, topology, cached PSO, AS, MS
         if !skip {
@@ -9932,6 +9968,26 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
     let node_mask = stream_node_mask(&subs);
     let hr = finish_two_pass(this, &out, tp, rs, &ps_samplers, node_mask, "MS", riid, ppv);
     if hr >= 0 {
+        static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *NATIVE.get_or_init(|| std::env::var("XCL_NATIVE_MESH").is_ok_and(|s| s == "1"))
+            && !crate::gpu::recomp::dxc::defer()
+            && !crate::shaders::pipeline_library::building()
+        {
+            if let Some(pipeline) = two_pass_of_exact(*ppv as usize) {
+                let result = try_native_mesh(this, ms, ps.as_deref(), rs, &out.0[state_start..]);
+                let hash = crate::gpu::shader::fnv64(ms);
+                static SEEN: Mutex<Option<HashSet<(u64, bool)>>> = Mutex::new(None);
+                if SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((hash, result.is_ok())) {
+                    match &result {
+                        Ok(_) => crate::xlog_info!("D3D12.X: native mesh {hash:016x}: eligible"),
+                        Err(e) => crate::xlog_info!("D3D12.X: native mesh {hash:016x}: using two passes ({e})"),
+                    }
+                }
+                if let Ok(native) = result {
+                    let _ = pipeline.native.set(native);
+                }
+            }
+        }
         super::dred::label(*ppv as usize, &[("ms", Some(ms)), ("ps", console_ps)]);
         if super::gpu_times::enabled() {
             PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (crate::gpu::shader::fnv64(ms), console_ps.map_or(0, crate::gpu::shader::fnv64)));

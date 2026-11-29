@@ -3109,6 +3109,27 @@ unsafe fn prepare_two_pass_stage(
     Ok(StageBind { rs, pso, views: [va(io_at), res_va, w(0), w(1), w(2), w(3)] })
 }
 
+unsafe fn native_mesh_stage(this: *mut c_void, pso: usize, tp: &super::real::TwoPassPso) -> Option<StageBind> {
+    let native = tp.native.get()?;
+    if super::list_x::tracked_list_type(this) != Some(D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        return None;
+    }
+    super::list_x::ensure_view_heap(this);
+    let ms = prepare_two_pass_stage(this, pso, tp, 0, true, 0).ok()?;
+    let mut gfx = prepare_two_pass_stage(this, pso, tp, ms.views[0], false, 0).ok()?;
+    gfx.pso = native.as_raw() as usize;
+    Some(gfx)
+}
+
+unsafe fn emit_native_mesh_stage(this: *mut c_void, list: &ID3D12GraphicsCommandList, stage: &StageBind, original: usize) {
+    let rs = stage.rs as *mut c_void;
+    list.SetGraphicsRootSignature(ID3D12RootSignature::from_raw_borrowed(&rs));
+    for (slot, va) in stage.views.into_iter().enumerate() {
+        list.SetGraphicsRootUnorderedAccessView(slot as u32, va);
+    }
+    super::real::bind_pipeline_exact(this, original, stage.pso);
+}
+
 /// The pass that rewrites a two-pass ExecuteIndirect's arguments, on XCL's ABI: u0 = `count`,
 /// `stride`, `offset` (of the DispatchMesh argument), `split`, `cap` (groups with a record), and
 /// where the commands are (u2) and go (u3), in bytes. Each command goes out twice, for the compute
@@ -3243,6 +3264,7 @@ unsafe fn make_scaled_args_buffer(
     batch: bool,
     fb_va: Option<u64>,
     fb_slot: u32,
+    native_mesh: bool,
 ) -> Result<(ID3D12Resource, u64), String> {
     let (rewrite, dst, dst_off) = prepare_scaled_args(this, src, count, max, stride, mesh_offset, split, cap, fb_va, fb_slot)?;
     // the title's writes of the arguments before this (`fresh_indirect_arguments`)
@@ -3255,7 +3277,11 @@ unsafe fn make_scaled_args_buffer(
     }
     let (rs_raw, pso_raw) = (rewrite.rs as *mut c_void, rewrite.pso as *mut c_void);
     list.SetComputeRootSignature(ID3D12RootSignature::from_raw_borrowed(&rs_raw));
-    list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&pso_raw));
+    if native_mesh {
+        super::real::bind_pipeline_exact(this, rewrite.pso, rewrite.pso);
+    } else {
+        list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&pso_raw));
+    }
     for (slot, va) in rewrite.views {
         list.SetComputeRootUnorderedAccessView(slot, va);
     }
@@ -3399,6 +3425,22 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
         }
         DrawPipeline::Other => None,
     };
+    if let Some(tp) = &tp {
+        let groups = u64::from(x).saturating_mul(u64::from(y)).saturating_mul(u64::from(z));
+        if groups > 0 && groups <= 1 << 22 && [x, y, z].into_iter().all(|dim| dim <= 65535) {
+            if let Some(stage) = native_mesh_stage(this, pso, tp) {
+                let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+                flush_two_pass(this, RunEnd::Draw);
+                emit_native_mesh_stage(this, list, &stage, raw_pso);
+                let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::Draw, [x, y, z]);
+                pc_dm(this, x, y, z);
+                super::gpu_profile::end(this, t);
+                mesh_work(this, super::targets::RAN);
+                count(DRAWS);
+                return;
+            }
+        }
+    }
     // (XCL_TWO_PASS_BATCH=2: deferred, or the deferred ones recorded before this one)
     if let Some(tp) = &tp {
         if two_pass_defer() && defer_dispatch_mesh(this, tp, pso, raw_pso, [x, y, z]) {
@@ -3648,6 +3690,31 @@ unsafe fn execute_indirect_snapshot(
             }
             return;
         };
+        // Keep the existing GPU bounds pass until a native launch can check its arguments.
+        // The final call still uses the title's count, so it executes only the live records.
+        if tp.native.get().is_some() && max > 0 {
+            let src = commands_at.filter(|&(_, n)| max as u64 * u64::from(msig.byte_stride) <= n as u64);
+            let count_source = if count_buf == 0 { Some(None) } else { count_at.map(Some) };
+            if let (Some((src, _)), Some(count_source), Some(list), Some(stage)) =
+                (src, count_source, ID3D12GraphicsCommandList::from_raw_borrowed(&this), native_mesh_stage(this, pso, &tp))
+            {
+                flush_two_pass(this, RunEnd::Draw);
+                let batch = two_pass_batch();
+                if let Ok((scaled, at)) = make_scaled_args_buffer(this, list, src, count_source, max, msig.byte_stride, msig.mesh_offset, 1, 65535, batch, None, 0, true) {
+                    emit_native_mesh_stage(this, list, &stage, raw_pso);
+                    let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::IndirectDraw, [max, 0, 0]);
+                    fresh_indirect_arguments(this, || pc(this, sig, max, scaled.as_raw() as usize, at, count_buf, count_off));
+                    super::gpu_profile::end(this, t);
+                    if !batch {
+                        emit_transition(list, &scaled, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+                    }
+                    mesh_work(this, super::targets::RAN);
+                    super::watch::note(raw_pso, super::watch::INDIRECT_MESH, [max, 0, 0]);
+                    count(DRAWS);
+                    return;
+                }
+            }
+        }
         // (XCL_TWO_PASS_BATCH=2: one command whose arguments and count are in unified memory
         // deferred; anything else as without, after the deferred draws before it)
         if two_pass_defer() && max == 1 && args != 0 {
@@ -3695,7 +3762,7 @@ unsafe fn execute_indirect_snapshot(
                 };
                 // the groups past the record buffer, and the commands past the count, are dropped
                 // on the GPU (`SCALE_ARGS_HLSL`)
-                let (scaled, at) = make_scaled_args_buffer(this, list, src, count, max, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, batch, fb_va, fb_slot)?;
+                let (scaled, at) = make_scaled_args_buffer(this, list, src, count, max, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, batch, fb_va, fb_slot, false)?;
                 if let Some(d) = &fb_dev {
                     if fb_slot != 0 {
                         let dk = d.as_raw() as usize;
@@ -8567,7 +8634,7 @@ void main(uint t : SV_GroupIndex) {
     fn dummy_draw() -> DeferredDraw {
         DeferredDraw {
             snap: snap(0, None),
-            _tp: Arc::new(super::super::real::TwoPassPso { compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, kind: "MS" }),
+            _tp: Arc::new(super::super::real::TwoPassPso { native: Default::default(), compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, kind: "MS" }),
             _mesh_pso: None,
             _block: None,
             raw_pso: 0,
@@ -8738,7 +8805,7 @@ void main(uint t : SV_GroupIndex) {
         let list = 0x7500_0031usize as *mut c_void;
         let draw = || DeferredDraw {
             snap: snap(0, None),
-            _tp: Arc::new(super::super::real::TwoPassPso { compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, kind: "MS" }),
+            _tp: Arc::new(super::super::real::TwoPassPso { native: Default::default(), compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, kind: "MS" }),
             _mesh_pso: None,
             _block: None,
             raw_pso: 0,
@@ -8989,7 +9056,7 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
             let this = &*fake as *const FakeList as *mut c_void;
             let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this).unwrap();
             // no root signatures: the bind stops before it records anything else
-            let tp = super::super::real::TwoPassPso { compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, kind: "MS" };
+            let tp = super::super::real::TwoPassPso { native: Default::default(), compute: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, kind: "MS" };
             for compute_pass in [true, false] {
                 super::super::list_x::set_descriptor_heaps_x(this, 0, std::ptr::null());
                 assert!(super::super::list_x::bound_heaps(this, false).is_empty());
