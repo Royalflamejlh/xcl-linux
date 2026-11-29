@@ -1836,10 +1836,20 @@ fn take_known(dirty: &mut Vec<usize>) {
     }
 }
 
-/// Memory the title just committed or placed something in: the looks take its blocks for a
-/// while, as they do a block new to the ranges (a write made right after the commit is there
-/// for the next submit).
-pub(super) fn mark_hot(at: usize, len: usize) {
+/// Whether the block of `at` is hot now; with `forget`, it is not any more.
+#[cfg(test)]
+pub(crate) fn hot_block(at: usize, forget: bool) -> bool {
+    let mut g = HOT.lock().unwrap_or_else(|e| e.into_inner());
+    let h = g.get_or_insert_with(HotBlocks::default);
+    let b = at & !(HOT_BLOCK - 1);
+    if forget { h.hot.remove(&b).is_some() } else { h.hot.contains_key(&b) }
+}
+
+/// Memory the title just committed or placed something in, or XCL just wrote for it (an XG
+/// copy): the looks take its blocks for a while, as they do a block new to the ranges (a write
+/// made right after it is there for the next submit). The write watch is left as it is: the
+/// next look takes the written pages from it.
+pub(crate) fn mark_hot(at: usize, len: usize) {
     if len == 0 || !hot_looks() {
         return;
     }
