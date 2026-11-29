@@ -642,7 +642,7 @@ impl Em {
     fn compute_or_mesh_hw_waves(&self) -> Option<u32> {
         let threads = match &self.opt.mode {
             Mode::Compute(cs) => cs.threads.iter().product::<u32>(),
-            Mode::Mesh(ms) => ms.threads,
+            Mode::Mesh(ms) => ms.launch_threads(self.opt.wave64),
             _ => return None,
         };
         let hw_lanes = if self.x64() || !self.opt.wave64 { 32 } else { 64 };
@@ -4858,7 +4858,7 @@ impl Em {
     fn x64_threads(&self) -> u32 {
         match &self.opt.mode {
             Mode::Compute(cs) => cs.threads.iter().product(),
-            Mode::Mesh(ms) => ms.threads,
+            Mode::Mesh(ms) => ms.launch_threads(self.opt.wave64),
             _ => 64,
         }
     }
@@ -5289,7 +5289,8 @@ static uint xcl_cap = 1u << 16;
                     h.push_str("groupshared uint xcl_lds[8192]; // D3D12 limit: 32 KB (the console allows 64 KB)\n");
                 }
                 self.safe_barrier_prelude(&mut h);
-                let t = ms.threads;
+                // whole console waves: a program can widen EXEC past its declared threads
+                let t = ms.launch_threads(self.opt.wave64);
                 let _ = writeln!(h, "[WaveSize({native_lanes})]\n[numthreads({t}, 1, 1)]\nvoid main(uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)\n{{");
                 if self.safe_barrier {
                     h.push_str("    xcl_s_barrier_init(gi);\n");
@@ -5318,13 +5319,15 @@ static uint xcl_cap = 1u << 16;
                 if sg.contains(&3) {
                     h.push_str("    s3 = (s3 & 0xF0FFFFFFu) | (xcl_wave << 24);\n");
                 }
-                let _ = writeln!(h, "    uint scc = 0u;\n    {{ uint2 e0 = {}(true); exec_lo = e0.x; exec_hi = e0.y; }}", self.ballot_fn());
+                // EXEC at entry: the declared threads (`true`: no lane is launched past them)
+                let entry = if ms.threads == ms.launch_threads(self.opt.wave64) { "true".to_string() } else { format!("xcl_slot < {}u", ms.threads) };
+                let _ = writeln!(h, "    uint scc = 0u;\n    {{ uint2 e0 = {}({entry}); exec_lo = e0.x; exec_hi = e0.y; }}", self.ballot_fn());
                 if self.x64() && self.x64_spin() {
                     h.push_str(if self.safe_barrier { "    if (xcl_x_dead) { xcl_s_barrier_exit(); return; }\n" } else { "    if (xcl_x_dead) return;\n" });
                 }
                 for &v in &self.vgprs {
                     let init = if v == 5 {
-                        format!("(gid.x + io.Load({}u)) * {t}u + xcl_slot", super::IO_MESH_GROUP_BASE * 4)
+                        format!("(gid.x + io.Load({}u)) * {}u + xcl_slot", super::IO_MESH_GROUP_BASE * 4, ms.group_stride())
                     } else {
                         "0u".into()
                     };

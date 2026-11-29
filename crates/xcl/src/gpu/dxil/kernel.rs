@@ -352,10 +352,12 @@ fn translate_on_this_thread(
             cs.threads
         }
         Entry::Mesh(ms) => {
-            let (tid, _) = lw.setup_lanes_compute([ms.threads, 1, 1], uses_lds);
+            // (whole console waves: a program can widen EXEC past its declared threads)
+            let launched = ms.launch_threads(o.wave64);
+            let (tid, _) = lw.setup_lanes_compute([launched, 1, 1], uses_lds);
             lw.safe_barrier_init();
-            mesh_init(&mut lw, ms, tid, io);
-            [ms.threads, 1, 1]
+            mesh_init(&mut lw, ms, tid, io, launched);
+            [launched, 1, 1]
         }
         Entry::Geometry(g) => {
             let (tid, _) = lw.setup_lanes_compute([64, 1, 1], uses_lds);
@@ -770,7 +772,8 @@ impl Lw {
             Entry::Vertex(_) | Entry::Pixel(_) => None,
             Entry::Kernel => None,
             Entry::Compute(cs) => Some(cs.threads.iter().product()),
-            Entry::Mesh(ms) => Some(ms.threads),
+            // (the launched waves: `launch_threads`)
+            Entry::Mesh(ms) => Some(ms.launch_threads(o.wave64)),
             Entry::Geometry(_) => Some(64),
         };
         if let (Some(t), true) = (group_threads, split) {
@@ -1166,7 +1169,7 @@ pub fn compute_init(lw: &mut Lw, cs: &CsInterface, tid: Value, gtid: [Value; 3])
     }
     let zero = lw.c(0);
     sgpr.insert(VAR_SCC, zero);
-    let (lo, hi) = entry_exec(lw, total, tid);
+    let (lo, hi) = entry_exec(lw, total, total, tid);
     // the wave's threads inside the thread limits: this hardware wave's ballot (all its lanes
     // are here yet), in the split form this half's word and the other half's (`partner_word`)
     let w = lw.s.wave_ballot(inside);
@@ -1246,10 +1249,11 @@ fn loop_passes(lw: &mut Lw, cfg: &Cfg, threads: u32) -> (Value, BTreeMap<usize, 
     (cap, inside)
 }
 
-/// The mesh entry's registers (the HLSL mesh mode's prologue): SGPRs from `io` with the
-/// wave index in s3[27:24], SCC 0, EXEC = the wave's threads, v5 = group · threads + slot,
+/// The mesh entry's registers (the HLSL mesh mode's prologue) for a group of `launched`
+/// threads (`MsInterface::launch_threads`): SGPRs from `io` with the wave index in s3[27:24],
+/// SCC 0, EXEC = the wave's declared threads (`ms.threads`), v5 = group · `group_stride` + slot,
 /// other VGPRs 0; and the record slots.
-pub fn mesh_init(lw: &mut Lw, ms: &MsInterface, tid: Value, io: super::shader::RawUav) {
+pub fn mesh_init(lw: &mut Lw, ms: &MsInterface, tid: Value, io: super::shader::RawUav, launched: u32) {
     let lanes: u32 = if lw.wave64 { 64 } else { 32 };
     let l = lw.c(lanes);
     let wave = lw.bin(super::module::BinOp::UDiv, tid, l);
@@ -1281,10 +1285,10 @@ pub fn mesh_init(lw: &mut Lw, ms: &MsInterface, tid: Value, io: super::shader::R
     let s3 = lw.or(s3, w24);
     sgpr.insert(3, s3);
     sgpr.insert(VAR_SCC, zero);
-    let (lo, hi) = entry_exec(lw, ms.threads, tid);
+    let (lo, hi) = entry_exec(lw, ms.threads, launched, tid);
     sgpr.insert(126, lo);
     sgpr.insert(127, hi);
-    let kt = lw.c(ms.threads);
+    let kt = lw.c(ms.group_stride());
     let group_base_offset = lw.c((crate::gpu::recomp::IO_MESH_GROUP_BASE * 4) as u32);
     let group_base = lw.s.raw_load(io, group_base_offset, 1)[0];
     let console_gid = lw.add(gid, group_base);
@@ -1296,18 +1300,20 @@ pub fn mesh_init(lw: &mut Lw, ms: &MsInterface, tid: Value, io: super::shader::R
     lw.mesh = Some(super::lower::MeshCtx { rec, vtx, prm, vok, pok, outputs: ms.outputs.clone() });
 }
 
-/// EXEC at entry: the console wave's threads (static per wave in the split form: no
-/// exchange); a constant when every wave of the group is full, so vector writes need no
-/// lane guard.
-fn entry_exec(lw: &mut Lw, total: u32, tid: Value) -> (Value, Value) {
+/// EXEC at entry: the console wave's threads of the `total` a program declares, of the
+/// `launched` threads of the group (static per wave in the split form: no exchange); a
+/// constant when every launched wave is full, so vector writes need no lane guard.
+fn entry_exec(lw: &mut Lw, total: u32, launched: u32, tid: Value) -> (Value, Value) {
     let zero = lw.c(0);
     let wave_threads: u32 = if lw.wave64 { 64 } else { 32 };
-    let (lo, hi) = if total % wave_threads == 0 {
+    let (lo, hi) = if total == launched && total % wave_threads == 0 {
         let all = lw.c(u32::MAX);
         (all, if lw.wave64 { all } else { zero })
     } else if lw.split {
         let base = lw.andc(tid, !63);
         let t = lw.c(total);
+        // (a wave past the declared threads: none)
+        let base = lw.umin(base, t);
         let n = lw.sub(t, base);
         let k64 = lw.c(64);
         let n = lw.umin(n, k64);
@@ -1329,7 +1335,7 @@ fn entry_exec(lw: &mut Lw, total: u32, tid: Value) -> (Value, Value) {
         let hi = lw.sel(ge64, all, hi);
         (lo, hi)
     } else {
-        let t = lw.s.m.i1c(true);
+        let t = lw.cmpc(Pred::ULt, tid, total);
         let w = lw.s.wave_ballot(t);
         // HLSL ballot(): (m.x, m.y) — the second word is 0 in a 32-lane wave
         (w[0], if lw.wave64 { w[1] } else { zero })
