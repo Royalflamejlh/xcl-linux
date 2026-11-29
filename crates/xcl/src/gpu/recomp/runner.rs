@@ -1984,3 +1984,6 @@ fn dispatch_with(
         Ok((out, ms))
     }
 }
+
+#[cfg(test)]
+mod cast_tests;

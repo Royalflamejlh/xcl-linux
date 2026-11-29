@@ -2546,6 +2546,7 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         }
         super::depth_uav::forget(this as usize);
         super::barrier_groups::forget(this as usize);
+        super::cast_list::forget(this as usize);
         let final_state = super::title_textures::forget(this as usize);
         super::lut3d::forget(this as usize);
         if !had_private_data {
@@ -3270,6 +3271,15 @@ unsafe fn dev_create_srv_inner(this: *mut c_void, res: *mut c_void, desc: *const
             c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
         }
     }
+    // a texture in the memory of a written one, in a format of its cast list: viewed on that one
+    // (`cast_list`; the slot is noted as the written texture's, so its views go with it)
+    let res = match super::cast_list::view_on_writer(res as usize, copy.as_ref()) {
+        Some((writer, v)) => {
+            copy = Some(v);
+            writer as *mut c_void
+        }
+        None => res,
+    };
     // a depth buffer's view in the formats the PC has for it (a D24S8 format itself, R16_UNORM of
     // a D16S8 buffer …: an invalid call, the device removed)
     if let Some(v) = ID3D12Resource::from_raw_borrowed(&res).and_then(|r| pc_srv(&r.GetDesc(), copy.as_ref())) {
@@ -3829,12 +3839,14 @@ unsafe extern "system" fn dev_create_committed_resource_layout_x(
     layout: u32,
     clear: usize,
     _protected: usize,
-    _castable: u32,
-    _formats: usize,
+    castable: u32,
+    formats: usize,
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
     note_newer_device_method(127);
+    // (the title's cast list: a GPU-written texture on the title's pages is made with it)
+    let _casts = super::cast_list::title_list(castable, formats);
     let state = super::device_x::layout_state(layout) as usize;
     if flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY.0 as u32 != 0 && desc != 0 && crate::gpu::shader::readable(desc, 0x38) {
         return create_display_target(this, props, desc, state, clear, riid, ppv);
@@ -4602,6 +4614,7 @@ unsafe fn pc_allocation_size(device: *mut c_void, d: &[u8; 0x38]) -> u64 {
 creator!(dev_create_placed_resource1, "CreatePlacedResource1", Kind::Resource, [a1, a2, a3, a4, a5]);
 creator!(pc_create_reserved_resource, "CreateReservedResource", Kind::Resource, [a1, a2, a3]);
 creator!(pc_create_reserved_resource1, "CreateReservedResource1", Kind::Resource, [a1, a2, a3, a4]);
+creator!(pc_create_reserved_resource2, "CreateReservedResource2", Kind::Resource, [a1, a2, a3, a4, a5, a6]);
 
 /// Resources made with CreateReservedResource(1), with their description: they have no heap, so
 /// `res_map` asks none of them (GetHeapProperties on one is an invalid call too, debug layer
@@ -4635,6 +4648,13 @@ pub(super) unsafe extern "system" fn dev_create_reserved_resource(this: *mut c_v
 /// CreateReservedResource1
 pub(super) unsafe extern "system" fn dev_create_reserved_resource1(this: *mut c_void, a1: usize, a2: usize, a3: usize, a4: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     reserved_3d(note_reserved(pc_create_reserved_resource1(this, a1, a2, a3, a4, riid, ppv), ppv), ppv, a2)
+}
+
+/// CreateReservedResource2 (ID3D12Device10; `cast_list`): `desc` in `layout`, `casts` its cast
+/// list. Only on a device that has ID3D12Device10.
+pub(super) unsafe fn dev_create_reserved_resource2(this: *mut c_void, desc: usize, layout: u32, clear: usize, casts: &[i32], riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let hr = pc_create_reserved_resource2(this, desc, layout as usize, clear, 0, casts.len(), casts.as_ptr() as usize, riid, ppv);
+    reserved_3d(note_reserved(hr, ppv), ppv, 0)
 }
 
 /// `XCL_DUMP_TARGETS`: a reserved 3D texture (XCL's own for a placed one too: that placement's
