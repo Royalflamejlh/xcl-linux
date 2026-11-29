@@ -54,6 +54,8 @@ struct Due {
     again: texture_upload::Change,
     /// the pages a mapping changed under it, to be compared (`texture_upload::recheck`)
     recheck: Vec<usize>,
+    /// the CPU wrote one of its pages since its last upload
+    written: bool,
     /// (`Entry::target`)
     target: bool,
     /// where its pages are read (`Entry::paged`)
@@ -2187,6 +2189,11 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
                 matches += 1;
             }
             let whole = e.pending;
+            // (for `UPLOADS_FOR`: only of what goes up)
+            let written = !e.gpu_written && {
+                let i = dirty.partition_point(|&p| p + page as usize <= e.src);
+                dirty.get(i).is_some_and(|&p| p < e.src + e.tex.size() as usize)
+            };
             if e.pending {
                 e.pending = false;
                 PENDING.fetch_sub(1, Ordering::Relaxed);
@@ -2205,6 +2212,7 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
                     whole,
                     again,
                     recheck,
+                    written,
                     target: e.target,
                     pages,
                     generation: e.generation,
@@ -2329,6 +2337,42 @@ impl TextureSelectionBench {
 }
 
 static UNCHANGED: AtomicU64 = AtomicU64::new(0);
+
+/// What an upload is for (`UPLOADS_FOR`).
+#[derive(Clone, Copy)]
+enum Why {
+    /// all of it: a new texture, a source changed, one uncovered or tried again
+    Whole,
+    /// pages the CPU wrote that differ
+    Written,
+    /// pages a mapping changed under it that differ (`remap_compare`), or sent with no comparison
+    Remapped,
+    /// parts sent again behind another queue's upload (`texture_upload::sent`)
+    Again,
+}
+
+/// [textures, bytes] that went up for each `Why` since the last `upload_line_now`
+static UPLOADS_FOR: [[AtomicU64; 2]; 4] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 4];
+/// textures whose remapped pages were compared, and those of them (with no CPU-written page)
+/// found holding what they held
+static REMAPS_COMPARED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// `upload_all` calls with something to upload
+static UPLOAD_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Every 1024 submits that upload: what went up, and for what.
+fn upload_line_now() {
+    if UPLOAD_CALLS.fetch_add(1, Ordering::Relaxed) % 1024 != 1023 {
+        return;
+    }
+    let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
+    let [whole, written, remapped, again] = UPLOADS_FOR.each_ref().map(|w| (take(&w[0]), take(&w[1]) as f64 / (1u64 << 20) as f64));
+    let held = take(&REMAPS_COMPARED[1]);
+    let compared = take(&REMAPS_COMPARED[0]) + held;
+    crate::xlog_info!(
+        "title texture uploads in the last 1024 submits that uploaded: {} whole ({:.1} MB: new textures, sources changed, uncovered); {} for CPU-written pages ({:.1} MB); {} for pages a mapping changed under them ({:.1} MB); {} sent again behind another queue ({:.1} MB); textures remapped: {compared} compared, {held} of them held what they held (left out)",
+        whole.0, whole.1, written.0, written.1, remapped.0, remapped.1, again.0, again.1
+    );
+}
 
 /// `XCL_TEXTURE_PARTS=0`: a texture that changed goes up as a whole.
 fn upload_parts() -> bool {
@@ -2827,6 +2871,7 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
     // The written pages that hold what they held at their texture's last upload are nothing to do:
     // the write watch is per page and a title writes next to its textures (and rewrites what it
     // wrote).
+    let any = !todo.is_empty();
     let t = std::time::Instant::now();
     let mut changes: std::collections::VecDeque<texture_upload::Change> = {
         let pages: Vec<std::borrow::Cow<[usize]>> = todo
@@ -2867,6 +2912,17 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
     };
     let mut todo = todo.into_iter().filter_map(|d| {
         let change = if d.whole { texture_upload::Change::All } else { changes.pop_front()? };
+        let found = change != texture_upload::Change::None;
+        let why = match () {
+            _ if d.whole => Why::Whole,
+            _ if d.written && found => Why::Written,
+            _ if !d.recheck.is_empty() && found => Why::Remapped,
+            _ => Why::Again,
+        };
+        if !d.whole && !d.recheck.is_empty() {
+            // (the pages of one with no CPU-written ones held what they held: none of them goes up)
+            REMAPS_COMPARED[usize::from(!d.written && !found)].fetch_add(1, Ordering::Relaxed);
+        }
         let changed = match texture_upload::join(change, d.again.clone()) {
             texture_upload::Change::None => return None,
             texture_upload::Change::All => None,
@@ -2879,6 +2935,8 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
         let volume = d.tex.texels().is_some_and(|s| s.depth > 0);
         let parts = changed.as_ref().filter(|_| !volume);
         let bytes = parts.map_or(size, |p| p.iter().map(|r| (r.1.div_ceil(BLOCK) - r.0 / BLOCK) * BLOCK).sum::<usize>().min(size));
+        UPLOADS_FOR[why as usize][0].fetch_add(1, Ordering::Relaxed);
+        UPLOADS_FOR[why as usize][1].fetch_add(bytes as u64, Ordering::Relaxed);
         Some((d, changed, bytes))
     }).peekable();
     while todo.peek().is_some() {
@@ -2962,6 +3020,9 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
                 RETRY.lock().unwrap().extend(items.iter().zip(&generations).map(|(it, &generation)| (at, it.res.as_raw() as usize, generation)));
             }
         }
+    }
+    if any {
+        upload_line_now();
     }
 }
 
@@ -6939,6 +7000,7 @@ pub(super) mod tests {
                 whole,
                 again: texture_upload::Change::None,
                 recheck: Vec::new(),
+                written: false,
                 target: false,
                 pages: None,
                 generation,
@@ -7053,6 +7115,7 @@ pub(super) mod tests {
                 whole,
                 again: texture_upload::Change::None,
                 recheck: Vec::new(),
+                written: false,
                 target: false,
                 pages: None,
                 generation,
