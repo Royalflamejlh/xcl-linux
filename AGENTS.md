@@ -80,6 +80,7 @@ test counts by hand.
   passes the tests. Squash fixups before the PR is reviewed.
 - Disclose AI use in the PR's **AI use** section (tool, model, what it did). A trailer in the commit
   (`Assisted-by: <tool> (<model>)`) is welcome but not required.
+- When you carry another contributor's commits, keep them as their author (`git cherry-pick`, not a re-commit). If you must squash or rewrite them, add a `Co-authored-by:` trailer for each original author and link the PR they came from.
 
 ### Tests
 - A bug fix comes with a test that fails without the fix. New logic comes with a test of it.
