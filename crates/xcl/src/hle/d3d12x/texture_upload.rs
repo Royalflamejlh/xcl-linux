@@ -435,6 +435,66 @@ struct Piece {
     /// where it lies in the upload buffer
     at: u64,
     footprint: D3D12_SUBRESOURCE_FOOTPRINT,
+    compressed: Option<CompressedMip>,
+}
+
+struct CompressedMip {
+    bytes: Vec<u8>,
+    row_bytes: usize,
+    source_hashes: Vec<u64>,
+}
+
+/// RGBA8 source data paired with a private BC3 resource. Refresh complete mip levels so a
+/// partial source write cannot leave half of a compression block stale.
+unsafe fn plan_compressed(
+    dev: &ID3D12Device, k: usize, it: &Item, rd: &D3D12_RESOURCE_DESC,
+    at: &mut u64, out: &mut Vec<Piece>, quality: crate::gpu::block_compression::Quality,
+) -> Result<(), String> {
+    let s = it.tex.texels().ok_or("a texture without texels")?;
+    let chain = &s.chain;
+    let len = chain.slice_bytes;
+    read(it.pages.as_deref(), it.src, len, |source| {
+        // A title can write the source while the encoder runs. Hash exactly the bytes encoded.
+        let mut snapshot = Vec::new();
+        snapshot.try_reserve_exact(source.len()).map_err(|_| "could not snapshot the BC3 source")?;
+        snapshot.extend_from_slice(source);
+        let source = &snapshot;
+        let first_page = it.src & !(PAGE - 1);
+        let mut hashes: Vec<u64> = (0..pages_of(it.src, len)).map(|i| {
+            let page = first_page + i * PAGE;
+            if page >= it.src && page + PAGE <= it.src + len {
+                let offset = page - it.src;
+                content_hash(&source[offset..offset + PAGE])
+            } else {
+                0
+            }
+        }).collect();
+        for (level, l) in chain.levels.iter().enumerate() {
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let (mut rows, mut row_bytes) = (0u32, 0u64);
+            dev.GetCopyableFootprints(rd, level as u32, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), None);
+            if row_bytes != (l.width.div_ceil(4) * 16) as u64
+                || rows as usize != l.height.div_ceil(4)
+                || fp.Footprint.Depth != 1
+            {
+                return Err(format!("BC3 footprint differs from source mip {level}"));
+            }
+            let rgba = chain.detile_level(source, level, 0);
+            let bytes = crate::gpu::block_compression::encode_bc3_rgba8_with_quality(l.width, l.height, &rgba, quality)
+                .ok_or_else(|| format!("could not encode BC3 mip {level}"))?;
+            *at = at.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
+            out.push(Piece {
+                item: k, sub: level as u32, slice: 0, level,
+                rect: Rect { x0: 0, y0: 0, x1: l.width, y1: l.height },
+                to: (0, 0), at: *at, footprint: fp.Footprint,
+                compressed: Some(CompressedMip {
+                    bytes, row_bytes: row_bytes as usize, source_hashes: std::mem::take(&mut hashes),
+                }),
+            });
+            *at += u64::from(fp.Footprint.RowPitch) * u64::from(rows);
+        }
+        Ok(())
+    })
 }
 
 /// The pieces of item `k`, placed in the upload buffer from `at` on.
@@ -449,6 +509,10 @@ unsafe fn plan_item(dev: &ID3D12Device, k: usize, it: &Item, at: &mut u64, out: 
     }
     if it.states.len() != 1 && it.states.len() != n {
         return Err(format!("{} subresource states for {n} subresources", it.states.len()));
+    }
+    if s.side == 1 && s.bpe == 4 && !volume && array == 1 && matches!(rd.Format.0, 77 | 78) {
+        let quality = super::texture_compression::quality().ok_or("unexpected BC3 destination for RGBA8 source")?;
+        return plan_compressed(dev, k, it, &rd, at, out, quality);
     }
     let bpe = s.bpe as usize;
     let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -481,6 +545,7 @@ unsafe fn plan_item(dev: &ID3D12Device, k: usize, it: &Item, at: &mut u64, out: 
             to: ((rect.x0 as u32) * s.side, (rect.y0 as u32) * s.side),
             at: *at,
             footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: w as u32 * s.side, Height: h as u32 * s.side, Depth: depth as u32, RowPitch: pitch as u32 },
+            compressed: None,
         });
         *at += (pitch * h * depth) as u64;
     };
@@ -543,6 +608,10 @@ fn work_of(items: &[Item], pieces: &[Piece]) -> Vec<Work> {
     let mut k = 0;
     while k < pieces.len() {
         let p = &pieces[k];
+        if p.compressed.is_some() {
+            k += 1;
+            continue;
+        }
         // (planned: it has texels)
         let Some(s) = items[p.item].tex.texels() else { break };
         let (c, l) = (&s.chain, &s.chain.levels[p.level]);
@@ -627,6 +696,18 @@ unsafe fn fill(items: &[Item], pieces: &[Piece], ptr: *mut u8, bytes: u64) {
 }
 
 unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], ptr: *mut u8, bytes: u64, hashes: &[Option<(Vec<AtomicU64>, u64)>]) {
+    for piece in pieces {
+        let Some(mip) = &piece.compressed else { continue };
+        let pitch = piece.footprint.RowPitch as usize;
+        for (row, source) in mip.bytes.chunks_exact(mip.row_bytes).enumerate() {
+            std::ptr::copy_nonoverlapping(source.as_ptr(), ptr.add(piece.at as usize + row * pitch), source.len());
+        }
+        if let Some((pages, _)) = &hashes[piece.item] {
+            for (dst, &src) in pages.iter().zip(&mip.source_hashes) {
+                dst.store(src, Ordering::Relaxed);
+            }
+        }
+    }
     struct Mapped(*mut u8);
     // SAFETY: the workers write disjoint parts of the buffer
     unsafe impl Sync for Mapped {}
@@ -1029,6 +1110,51 @@ mod tests {
                 }
                 dev.GetDeviceRemovedReason().unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn block_compressed_upload_refreshes_dirty_rgba8_source() {
+        use crate::gpu::block_compression::{encode_bc3_rgba8_with_quality, Quality};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC3_UNORM;
+        unsafe {
+            let Some(dev) = test_device() else { return };
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let native = make(&dev, (3, 128, 64, 1, 4, 28, 0x105));
+            let rd = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_BC3_UNORM, ..native.res.GetDesc() };
+            let mut resource: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, None, &mut resource,
+            ).unwrap();
+            let resource = resource.unwrap();
+            let mut src = random_bytes(native.tex.size() as usize, 17);
+            for changed in [None, Some(vec![(256, 320)])] {
+                if changed.is_some() {
+                    src[256..320].fill(0xA5);
+                }
+                let item = Item {
+                    res: resource.clone(), src: src.as_ptr() as usize, tex: Arc::clone(&native.tex),
+                    states: vec![D3D12_RESOURCE_STATE_COMMON], changed, known: None, pages: None,
+                };
+                let (mut pieces, mut bytes) = (Vec::new(), 0);
+                plan_compressed(&dev, 0, &item, &rd, &mut bytes, &mut pieces, Quality::Balanced).unwrap();
+                let job = take(&dev, bytes).unwrap();
+                fill(std::slice::from_ref(&item), &pieces, job.ptr, bytes);
+                job.alloc.Reset().unwrap();
+                job.list.Reset(&job.alloc, None).unwrap();
+                record(&job.list, &[item], &pieces, &job.buf);
+                job.list.Close().unwrap();
+                super::super::sparse::pc_execute(&queue, &job.list);
+                crate::gpu::texture::wait(&dev, &queue).unwrap();
+                let expected = super::super::title_textures::subresources(src.as_ptr() as usize, &native.tex)
+                    .iter()
+                    .map(|s| encode_bc3_rgba8_with_quality(s.row_bytes / 4, s.rows, &s.data, Quality::Balanced).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(read_back(&dev, &queue, &resource, 4), expected);
+                give_back(job);
+            }
+            dev.GetDeviceRemovedReason().unwrap();
         }
     }
 

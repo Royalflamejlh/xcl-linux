@@ -139,10 +139,13 @@ fn color_error(rgb: [u8; 3], color: [u8; 3]) -> u32 {
 
 /// Encode one mip. Edge blocks replicate their last valid row and column.
 /// Reject alpha, malformed sizes and an output allocation that cannot be made.
+#[cfg(test)]
 pub(crate) fn encode_opaque_rgba8(width: usize, height: usize, bytes: &[u8]) -> Option<Vec<u8>> {
     encode_opaque_rgba8_with_quality(width, height, bytes, Quality::Fast)
 }
 
+// Also exercised by the standalone encoder benchmark while the runtime selects BC3.
+#[allow(dead_code)]
 pub(crate) fn encode_opaque_rgba8_with_quality(
     width: usize, height: usize, bytes: &[u8], quality: Quality,
 ) -> Option<Vec<u8>> {
@@ -158,6 +161,7 @@ fn rgb([r, g, b, _]: [u8; 4]) -> [u8; 3] {
     [r, g, b]
 }
 
+#[cfg(test)]
 pub(crate) fn encode_bc3_rgba8(width: usize, height: usize, bytes: &[u8]) -> Option<Vec<u8>> {
     encode_bc3_rgba8_with_quality(width, height, bytes, Quality::Fast)
 }

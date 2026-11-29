@@ -3218,6 +3218,7 @@ fn empty_bvh() -> Option<u64> {
 unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, cpu: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    super::texture_compression::note_object_view(res);
     dev_create_srv_inner(this, res, desc, cpu);
 }
 
@@ -3423,6 +3424,10 @@ unsafe extern "system" fn dev_create_srv_at_x(this: *mut c_void, rdesc: *const u
         let (words, at, len) = buffer_words_at(va, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
         super::view_want::want(super::view_want::Path::ViewAt, at, len);
         return super::console_heap::write(&slot, &words);
+    }
+    if let Some((r, compressed_view)) = super::texture_compression::for_view(this, rdesc, va, &v) {
+        let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+        return dev_create_srv_inner(this, r, &compressed_view, cpu);
     }
     let r = resource_at(this, rdesc, va);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
