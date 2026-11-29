@@ -1,13 +1,13 @@
 //! VALU lowering of 16-bit, 64-bit and packed operations and relative moves
 //! (port of `recomp/emit.rs` `valu16` / `valu64` / `valu_pk` / `movrel`).
 
-use super::lower::{err, Dst, LResult, Lw, VAR_VGPR};
+use super::lower::{err, Dst, LResult, Lw, Mods, VAR_VGPR};
 use super::lower_valu::Src;
 use super::module::{BinOp, CastOp, Pred, Value};
 use super::ops::{Binary, FUnary, Tertiary};
 use super::ops_core::op;
 use super::shader::Feature;
-use crate::gpu::rdna2::{self, Decoded, Variant};
+use crate::gpu::rdna2::{self, Decoded, Operand, Variant};
 
 impl Lw {
     fn hsel(&mut self, s: Value, hi: bool) -> Value {
@@ -810,6 +810,36 @@ impl Lw {
         })
     }
 
+    fn f64_pair(&mut self, pair: (Value, Value), m: &Mods, i: usize) -> Value {
+        let mut hi = pair.1;
+        if m.abs[i.min(2)] {
+            hi = self.andc(hi, 0x7FFF_FFFF);
+        }
+        if m.neg[i.min(2)] {
+            let k = self.c(0x8000_0000);
+            hi = self.xor(hi, k);
+        }
+        self.mkd(pair.0, hi)
+    }
+
+    fn vopc64_cond(&mut self, d: &Decoded, opn: &str, ty: &str, a: (Value, Value), b: (Value, Value), m: &Mods) -> LResult<Value> {
+        if opn == "class" && ty == "f64" {
+            let x = self.f64_pair(a, m, 0);
+            let cls = self.fclass64(x);
+            let s = self.bin(BinOp::LShr, b.0, cls);
+            let s = self.andc(s, 1);
+            return Ok(self.nz(s));
+        }
+        match ty {
+            "f64" => {
+                let (fa, fb) = (self.f64_pair(a, m, 0), self.f64_pair(b, m, 1));
+                self.float_compare(opn, fa, fb).ok_or_else(|| format!("{}: VOPC 64", rdna2::format(d)))
+            }
+            "u64" | "i64" => self.cmp64(opn, ty == "i64", a, b).ok_or_else(|| format!("{}: VOPC 64", rdna2::format(d))),
+            _ => err(d, "VOPC 64"),
+        }
+    }
+
     pub fn valu64(&mut self, d: &Decoded, name: &str) -> LResult<()> {
         let (outs, ins) = Self::ops(d);
         let m = Self::mods(d);
@@ -828,38 +858,71 @@ impl Lw {
             }
         }
         let u64v = |s: &mut Self, i: usize| s.pack64(lh[i].0, lh[i].1);
-        let f64v = |s: &mut Self, i: usize| {
-            let mut hi = lh[i].1;
-            if m.abs[i.min(2)] {
-                hi = s.andc(hi, 0x7FFF_FFFF);
-            }
-            if m.neg[i.min(2)] {
-                let k = s.c(0x8000_0000);
-                hi = s.xor(hi, k);
-            }
-            s.mkd(lh[i].0, hi)
-        };
+        let f64v = |s: &mut Self, i: usize| s.f64_pair(lh[i], &m, i);
         let dst = outs.first().map(|o| Self::dst_of(d, o)).unwrap_or(Dst::Null);
         if let Some(rest) = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_")) {
             let (opn, ty) = rest.rsplit_once('_').ok_or_else(|| format!("{}: VOPC", rdna2::format(d)))?;
+            if lh.len() < 2 {
+                return err(d, "VOPC 64");
+            }
             let dst = if name.starts_with("v_cmpx_") { Dst::S(126) } else { dst };
-            if opn == "class" && ty == "f64" {
-                let x = f64v(self, 0);
-                let cls = self.fclass64(x);
-                let s = self.bin(BinOp::LShr, lh[1].0, cls);
-                let s = self.andc(s, 1);
-                let cond = self.nz(s);
-                self.write_mask(&dst, cond);
+            // Pixel shaders (#134): quad-read the compare's VGPR operands rather than its
+            // predicate result (AMD RDNA2/3/4 amdxc64 crashes on quadOp of values derived
+            // from WaveReadLaneAt, e.g. 64-bit v_readfirstlane waterfall loops with v_cmp_eq_u64).
+            if self.is_pixel() && self.guard_override.is_none() && opn != "f" {
+                if matches!(dst, Dst::Null) && matches!(ty, "f64" | "i64" | "u64") {
+                    return Ok(());
+                }
+                let is_vgpr = |o: &Operand| match o.field {
+                    Some("LITERAL") | None => false,
+                    Some(f) => {
+                        (o.ty.starts_with("OPR_VGPR") && d.enc.field_width(f) <= 8)
+                            || (!matches!(o.ty, "OPR_SIMM16" | "OPR_SIMM32") && Self::field(d, f) >= 256)
+                    }
+                };
+                let (a_vgpr, b_vgpr) = if matches!(opn, "t" | "tru") {
+                    (false, false)
+                } else {
+                    (ins.first().is_some_and(|o| is_vgpr(o)), ins.get(1).is_some_and(|o| is_vgpr(o)))
+                };
+                let (el, eh) = self.exec_mask();
+                let qbase = self.andc(self.lane, !3);
+                let mut q = self.c(0);
+                for p in 0..4u32 {
+                    let kp = self.c(p);
+                    let qa = if a_vgpr {
+                        (self.s.quad_read_lane_at(lh[0].0, kp), self.s.quad_read_lane_at(lh[0].1, kp))
+                    } else {
+                        lh[0]
+                    };
+                    let qb = if b_vgpr {
+                        if opn == "class" {
+                            (self.s.quad_read_lane_at(lh[1].0, kp), lh[1].1)
+                        } else if lh[1] == lh[0] && a_vgpr {
+                            qa
+                        } else {
+                            (self.s.quad_read_lane_at(lh[1].0, kp), self.s.quad_read_lane_at(lh[1].1, kp))
+                        }
+                    } else {
+                        lh[1]
+                    };
+                    let cp = self.vopc64_cond(d, opn, ty, qa, qb, &m)?;
+                    let lp = self.or(qbase, kp);
+                    let ap = self.lanebit_at(el, eh, lp);
+                    let bp = self.land(ap, cp);
+                    let up = self.u(bp);
+                    let sh = self.shlc(up, p);
+                    q = self.or(q, sh);
+                }
+                let (lo, hi) = self.ballot_ps_quad(q);
+                if self.wave64 {
+                    self.write64(&dst, lo, hi);
+                } else {
+                    self.write32(&dst, lo);
+                }
                 return Ok(());
             }
-            let cond = match ty {
-                "f64" => {
-                    let (a, b) = (f64v(self, 0), f64v(self, 1));
-                    self.float_compare(opn, a, b).ok_or_else(|| format!("{}: VOPC 64", rdna2::format(d)))?
-                }
-                "u64" | "i64" => self.cmp64(opn, ty == "i64", lh[0], lh[1]).ok_or_else(|| format!("{}: VOPC 64", rdna2::format(d)))?,
-                _ => return err(d, "VOPC 64"),
-            };
+            let cond = self.vopc64_cond(d, opn, ty, lh[0], lh[1], &m)?;
             self.write_mask(&dst, cond);
             return Ok(());
         }
@@ -1455,6 +1518,191 @@ mod cmp64_tests {
         validate::validate(&dxil).expect("dxil validate");
         let dis = validate::disassemble(&dxil).expect("dxil disassemble");
         assert!(!dis.lines().any(|l| l.contains("icmp ") && l.contains(" i64 ")), "found i64 icmp in carry ops:\n{dis}");
+    }
+
+    fn ps_target0() -> recomp::PsInterface {
+        recomp::PsInterface {
+            inputs: Vec::new(),
+            outputs: vec![crate::gpu::dxbc::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                system_value: 64,
+                component_type: 3,
+                register: 0,
+                mask: 0xF,
+                rw_mask: 0xF,
+                stream: 0,
+            }],
+            input_ena: 3 << 8, // POS_X_FLOAT -> v0, POS_Y_FLOAT -> v1
+            attrs: None,
+        }
+    }
+
+    fn ps_cmp64_waterfall_code(wave64: bool) -> Vec<u8> {
+        const V: u64 = 256;
+        let mut code = Vec::new();
+        fn emit(code: &mut Vec<u8>, name: &str, enc: &str, fields: &[(&str, u64)], lit: Option<u32>) {
+            code.extend(rdna2::encode(name, enc, fields, lit).unwrap_or_else(|e| panic!("encode {name}: {e}")));
+        }
+        // v2 = uint(SV_Position.x), v3 = uint(SV_Position.y)
+        emit(&mut code, "V_CVT_U32_F32", "ENC_VOP1", &[("VDST", 2), ("SRC0", V + 0)], None);
+        emit(&mut code, "V_CVT_U32_F32", "ENC_VOP1", &[("VDST", 3), ("SRC0", V + 1)], None);
+        // Save EXEC into s4 (wave32) or s[4:5] (wave64)
+        if wave64 {
+            emit(&mut code, "S_MOV_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 126)], None);
+        } else {
+            emit(&mut code, "S_MOV_B32", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 126)], None);
+        }
+        // Waterfall loop over 64-bit (v2, v3) via v_readfirstlane_b32 + v_cmp_eq_u64
+        let loop_at = code.len();
+        emit(&mut code, "V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", V + 2)], None);
+        emit(&mut code, "V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", V + 3)], None);
+        emit(&mut code, "V_CMP_EQ_U64", "ENC_VOPC", &[("SRC0", 0), ("VSRC1", 2)], None);
+        if wave64 {
+            emit(&mut code, "S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 106)], None);
+        } else {
+            emit(&mut code, "S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 106)], None);
+        }
+        // v4 = float(s0 + (s1 << 4))
+        emit(&mut code, "S_LSHL_B32", "ENC_SOP2", &[("SDST", 12), ("SSRC0", 1), ("SSRC1", 128 + 4)], None);
+        emit(&mut code, "S_ADD_U32", "ENC_SOP2", &[("SDST", 12), ("SSRC0", 12), ("SSRC1", 0)], None);
+        emit(&mut code, "V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 12)], None);
+        if wave64 {
+            emit(&mut code, "S_XOR_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 10)], None);
+        } else {
+            emit(&mut code, "S_XOR_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 10)], None);
+        }
+        let back_dwords = ((code.len() - loop_at) / 4 + 1) as i16;
+        emit(&mut code, "S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", (-back_dwords) as u16 as u64)], None);
+        // Restore EXEC
+        if wave64 {
+            emit(&mut code, "S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 4)], None);
+        } else {
+            emit(&mut code, "S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 4)], None);
+        }
+        // v8 = 1.0f
+        emit(&mut code, "V_MOV_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 242)], None);
+        // v5 = ((4, 2) >_i64 (v2, v3)) ? 1.0 : 0.0  (i.e. y < 2 || (y == 2 && x < 4))
+        emit(&mut code, "S_MOV_B32", "ENC_SOP1", &[("SDST", 6), ("SSRC0", 128 + 4)], None);
+        emit(&mut code, "S_MOV_B32", "ENC_SOP1", &[("SDST", 7), ("SSRC0", 128 + 2)], None);
+        emit(&mut code, "V_CMP_GT_I64", "ENC_VOPC", &[("SRC0", 6), ("VSRC1", 2)], None);
+        emit(&mut code, "V_CNDMASK_B32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 128), ("VSRC1", 8)], None);
+        // v[10:11] = f64(x), v[12:13] = f64(y); v6 = (x < y) ? 1.0 : 0.0
+        emit(&mut code, "V_CVT_F64_F32", "ENC_VOP1", &[("VDST", 10), ("SRC0", V + 0)], None);
+        emit(&mut code, "V_CVT_F64_F32", "ENC_VOP1", &[("VDST", 12), ("SRC0", V + 1)], None);
+        emit(&mut code, "V_CMP_LT_F64", "ENC_VOPC", &[("SRC0", V + 10), ("VSRC1", 12)], None);
+        emit(&mut code, "V_CNDMASK_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 128), ("VSRC1", 8)], None);
+        // v7 = class_f64(f64(x), POSITIVE_NORMAL = 1 << 8) ? 1.0 : 0.0
+        emit(&mut code, "S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 255)], Some(1 << 8));
+        emit(&mut code, "V_CMP_CLASS_F64", "ENC_VOP3", &[("VDST", 106), ("SRC0", V + 10), ("SRC1", 8)], None);
+        emit(&mut code, "V_CNDMASK_B32", "ENC_VOP2", &[("VDST", 7), ("SRC0", 128), ("VSRC1", 8)], None);
+        // Also exercise V_CMP_CLASS_F64 with a VGPR class mask (ENC_VOPC) and Dst::Null short-circuit
+        emit(&mut code, "V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 8)], None);
+        emit(&mut code, "V_CMP_CLASS_F64", "ENC_VOPC", &[("SRC0", V + 10), ("VSRC1", 9)], None);
+        emit(&mut code, "V_CMP_EQ_U64", "ENC_VOP3", &[("VDST", 125), ("SRC0", 0), ("SRC1", V + 2)], None);
+        // Also exercise V_CMPX_NE_U64 (EXEC destination) with a guaranteed-true predicate (v[2:3] != (0xFFFF_FFFF, 0xFFFF_FFFF))
+        emit(&mut code, "S_MOV_B32", "ENC_SOP1", &[("SDST", 14), ("SSRC0", 193)], None); // -1
+        emit(&mut code, "S_MOV_B32", "ENC_SOP1", &[("SDST", 15), ("SSRC0", 193)], None); // -1
+        emit(&mut code, "V_CMPX_NE_U64", "ENC_VOPC", &[("SRC0", 14), ("VSRC1", 2)], None);
+        // Export MRT0 = (v4, v5, v6, v7)
+        emit(&mut code, "EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("DONE", 1), ("VM", 1), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7)], None);
+        emit(&mut code, "S_ENDPGM", "ENC_SOPP", &[], None);
+        code
+    }
+
+    /// 64-bit pixel-shader compares (`v_cmp_*` / `v_cmpx_*` for `u64`, `i64`, `f64`, and
+    /// `class_f64`) must quad-read VGPR operands with `quadReadLaneAt` + `ballot_ps_quad`
+    /// rather than applying `dx.op.quadOp` to the compare predicate, so 64-bit
+    /// `v_readfirstlane` waterfall loops never emit `quadOp` on `WaveReadLaneAt`-derived values.
+    #[test]
+    fn ps_cmp64_uses_quad_operand_reads_without_quad_op() {
+        let ps = ps_target0();
+        for wave64 in [false, true] {
+            let code = ps_cmp64_waterfall_code(wave64);
+            let k = kernel::translate_entry_rodata(
+                &code,
+                kernel::KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 },
+                kernel::Entry::Pixel(ps.clone()),
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("translate wave64={wave64}: {e}"));
+            validate::validate(&k.dxil).unwrap_or_else(|e| panic!("validate wave64={wave64}: {e}"));
+            let dis = validate::disassemble(&k.dxil).expect("disassemble");
+            assert!(
+                !dis.contains("dx.op.quadOp"),
+                "64-bit PS compares (wave64={wave64}) must not emit dx.op.quadOp:\n{dis}"
+            );
+            assert!(
+                dis.contains("dx.op.quadReadLaneAt"),
+                "64-bit PS compares (wave64={wave64}) must quad-read VGPR operands via dx.op.quadReadLaneAt:\n{dis}"
+            );
+        }
+    }
+
+    /// End-to-end GPU verification of Direct DXIL 64-bit pixel-shader compares (`v_cmp_eq_u64`
+    /// waterfall loop with `v_readfirstlane_b32`, `v_cmp_gt_i64`, `v_cmp_lt_f64`, `v_cmp_class_f64`,
+    /// and `v_cmpx_ne_u64`) including edge quads containing helper lanes.
+    #[test]
+    fn gpu_ps_cmp64_waterfall_and_class_f64() {
+        use crate::gpu::dxil::container::Stage;
+        use crate::gpu::dxil::graphics::{CompType, GraphicsIo, SemKind, SigElement, StageInfo};
+        use crate::gpu::dxil::shader::Shader;
+        use crate::gpu::recomp::runner;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_FLOAT;
+
+        if !matches!(runner::wave32_supported(), Ok(true)) {
+            return runner::skip_test("no wave32 GPU");
+        }
+        // Minimal pass-through VS outputting SV_Position from 2D POSITION.
+        let mut s = Shader::new(Stage::Vertex, (6, 6));
+        let mut io = GraphicsIo::new(Stage::Vertex);
+        let pos = io.input(SigElement::user("POSITION", 0, CompType::F32, 2));
+        let opos = io.output(SigElement::new("SV_Position", 0, SemKind::Position, CompType::F32, 4));
+        let x = io.load_input(&mut s, pos, 0, 0);
+        let y = io.load_input(&mut s, pos, 0, 1);
+        let z = s.m.f32c(0.0f32.to_bits());
+        let w = s.m.f32c(1.0f32.to_bits());
+        for (c, v) in [x, y, z, w].into_iter().enumerate() {
+            io.store_output(&mut s, opos, 0, c as u8, v);
+        }
+        let vs = s.finish_graphics(io, StageInfo::Vertex);
+        validate::validate(&vs).expect("validate vs");
+
+        let ps_code = ps_cmp64_waterfall_code(false);
+        let ps = kernel::translate_entry_rodata(
+            &ps_code,
+            kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 },
+            kernel::Entry::Pixel(ps_target0()),
+            &[],
+        )
+        .expect("translate ps")
+        .dxil;
+        validate::validate(&ps).expect("validate ps");
+
+        const SIZE: u32 = 8;
+        const CLEAR: [f32; 4] = [-1.0, -1.0, -1.0, -1.0];
+        let verts: [f32; 6] = [-1.0, -1.0, -1.0, 1.1, 1.1, -1.0];
+        let layout = [runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 }];
+        let px = match runner::draw(&vs, &ps, &layout, &verts, 8, &[], &[0; 4], SIZE, CLEAR) {
+            Ok(p) => p,
+            Err(e) if e.contains("no D3D12") || e.contains("adapter") => return runner::skip_test(&e),
+            Err(e) => panic!("draw: {e}"),
+        };
+        for y in 0..SIZE as usize {
+            for x in 0..SIZE as usize {
+                let want = if x <= y {
+                    [
+                        (x + y * 16) as f32,
+                        if y < 2 || (y == 2 && x < 4) { 1.0 } else { 0.0 },
+                        if x < y { 1.0 } else { 0.0 },
+                        1.0,
+                    ]
+                } else {
+                    CLEAR
+                };
+                assert_eq!(px[y * SIZE as usize + x], want, "pixel ({x}, {y})");
+            }
+        }
     }
 }
 
