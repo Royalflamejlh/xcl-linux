@@ -590,6 +590,300 @@ impl Lw {
         self.image_result(vdata, &vals, d16, act)
     }
 
+    /// Evaluates one mip level `mip_i` of a 2D / 2DArray comparison sample via `textureLoad`,
+    /// applying RDNA2 address modes, border color, `apply_depth_compare`, and either point or
+    /// 2x2 bilinear PCF filtering.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cmp_mip(
+        &mut self,
+        tex: Texture,
+        mip_i: Value,
+        dim: u64,
+        coords: &[Value],
+        cmp_ref: Value,
+        ovgpr: Option<Value>,
+        unorm: bool,
+        s0: Value,
+        is_linear: Value,
+        border_val: Value,
+        cmp_func: Value,
+    ) -> LResult<Value> {
+        let z0 = self.c(0);
+        let one = self.c(1);
+        let dims = self.s.get_dimensions(tex.handle, Some(mip_i));
+        let w = self.s.m.extract(dims, 0);
+        let h = self.s.m.extract(dims, 1);
+        let w = self.umax(w, one);
+        let h = self.umax(h, one);
+
+        let wf = self.uitof(w);
+        let hf = self.uitof(h);
+        let (px, py) = if unorm {
+            (coords[0], coords[1])
+        } else {
+            let force_unorm = self.lshrc(s0, 15);
+            let force_unorm = self.andc(force_unorm, 1);
+            let is_unorm = self.nz(force_unorm);
+            let sx = self.fmul(coords[0], wf);
+            let sy = self.fmul(coords[1], hf);
+            (self.sel(is_unorm, coords[0], sx), self.sel(is_unorm, coords[1], sy))
+        };
+
+        let slice = if dim == 5 {
+            let arr = self.s.m.extract(dims, 2);
+            let arr = self.umax(arr, one);
+            let max_s = self.sub(arr, one);
+            let sr = self.un(op::ROUND_NE, coords[2]);
+            let si = self.ftosi(sr);
+            let si = self.smin_i32(si, max_s);
+            Some(self.smax_i32(z0, si))
+        } else {
+            None
+        };
+
+        let (ox, oy) = match ovgpr {
+            Some(o) => {
+                let x = self.shlc(o, 26);
+                let x = self.ashrc(x, 26);
+                let y = self.shlc(o, 18);
+                let y = self.ashrc(y, 26);
+                (Some(x), Some(y))
+            }
+            None => (None, None),
+        };
+
+        let mode_x = self.andc(s0, 7);
+        let mode_y = self.lshrc(s0, 3);
+        let mode_y = self.andc(mode_y, 7);
+
+        let eval_tap = |lw: &mut Lw, cx: Value, cy: Value, bx: Value, by: Value| -> Value {
+            let load_coords = match slice {
+                Some(sl) => vec![cx, cy, sl],
+                None => vec![cx, cy],
+            };
+            let loaded = lw.s.texture_load(tex, Some(mip_i), &load_coords, &[]);
+            let is_b = lw.lor(bx, by);
+            let val = lw.sel(is_b, border_val, loaded[0]);
+            lw.apply_depth_compare(cmp_ref, val, cmp_func)
+        };
+
+        let res_var = self.tmp_var();
+        self.wr(res_var, z0);
+
+        self.guarded(is_linear, &mut |lw| {
+            let half = lw.fc(0.5);
+            let pxm = lw.fsub(px, half);
+            let pym = lw.fsub(py, half);
+            let fx_fl = lw.un(op::ROUND_NI, pxm);
+            let fy_fl = lw.un(op::ROUND_NI, pym);
+            let wx = lw.fsub(pxm, fx_fl);
+            let wy = lw.fsub(pym, fy_fl);
+            let mut ix0 = lw.ftosi(fx_fl);
+            let mut iy0 = lw.ftosi(fy_fl);
+            if let (Some(ox), Some(oy)) = (ox, oy) {
+                ix0 = lw.add(ix0, ox);
+                iy0 = lw.add(iy0, oy);
+            }
+            let ix1 = lw.add(ix0, one);
+            let iy1 = lw.add(iy0, one);
+
+            let (x0, bx0) = lw.apply_rdna2_addr_mode(ix0, w, mode_x);
+            let (x1, bx1) = lw.apply_rdna2_addr_mode(ix1, w, mode_x);
+            let (y0, by0) = lw.apply_rdna2_addr_mode(iy0, h, mode_y);
+            let (y1, by1) = lw.apply_rdna2_addr_mode(iy1, h, mode_y);
+
+            let c00 = eval_tap(lw, x0, y0, bx0, by0);
+            let c10 = eval_tap(lw, x1, y0, bx1, by0);
+            let c01 = eval_tap(lw, x0, y1, bx0, by1);
+            let c11 = eval_tap(lw, x1, y1, bx1, by1);
+
+            let d_top = lw.fsub(c10, c00);
+            let m_top = lw.fmul(d_top, wx);
+            let top = lw.fadd(c00, m_top);
+            let d_bot = lw.fsub(c11, c01);
+            let m_bot = lw.fmul(d_bot, wx);
+            let bot = lw.fadd(c01, m_bot);
+            let d_v = lw.fsub(bot, top);
+            let m_v = lw.fmul(d_v, wy);
+            let lin = lw.fadd(top, m_v);
+            let b = lw.bits(lin);
+            lw.wr(res_var, b);
+            Ok(())
+        })?;
+
+        let not_linear = self.lnot(is_linear);
+        self.guarded(not_linear, &mut |lw| {
+            let fx_p = lw.un(op::ROUND_NI, px);
+            let fy_p = lw.un(op::ROUND_NI, py);
+            let mut ix = lw.ftosi(fx_p);
+            let mut iy = lw.ftosi(fy_p);
+            if let (Some(ox), Some(oy)) = (ox, oy) {
+                ix = lw.add(ix, ox);
+                iy = lw.add(iy, oy);
+            }
+            let (xp, bxp) = lw.apply_rdna2_addr_mode(ix, w, mode_x);
+            let (yp, byp) = lw.apply_rdna2_addr_mode(iy, h, mode_y);
+            let pt = eval_tap(lw, xp, yp, bxp, byp);
+            let b = lw.bits(pt);
+            lw.wr(res_var, b);
+            Ok(())
+        })?;
+
+        let rb = self.rd(res_var);
+        Ok(self.f(rb))
+    }
+
+    /// Emulates explicit-LOD comparison sampling (`image_sample_c_l` / `image_sample_c_l_o`)
+    /// on 2D and 2DArray textures in SM 6.6 via mip-level `textureLoad` + `apply_depth_compare`,
+    /// honoring S# `LOD_BIAS`, `[MIN_LOD, MAX_LOD]`, T# `MIN_LOD`, point/linear/none mip filter,
+    /// point/bilinear XY filter (2x2 PCF), address modes, border color, `UNORM=1` /
+    /// `FORCE_UNORMALIZED`, `a16`/`d16`, static samplers, and texel offsets.
+    #[allow(clippy::too_many_arguments)]
+    fn mimg_sample_cmp_lod(
+        &mut self,
+        d: &Decoded,
+        dim: u64,
+        kind: TexKind,
+        tw0: Value,
+        tw1: Value,
+        ssamp: u64,
+        coords: &[Value],
+        lod: Value,
+        cmp_ref: Value,
+        ovgpr: Option<Value>,
+        unorm: bool,
+        comps: &[u64],
+        vdata: u64,
+        d16: bool,
+        act: Value,
+        run: Value,
+    ) -> LResult<()> {
+        let (s0, s1, s2, s3) = match self.static_samplers.get(&d.pc).copied() {
+            Some(w) => (self.c(w[0]), self.c(w[1]), self.c(w[2]), self.c(w[3])),
+            None => (self.sreg(ssamp), self.sreg(ssamp + 1), self.sreg(ssamp + 2), self.sreg(ssamp + 3)),
+        };
+
+        let res_tmp = self.tmp_var();
+        let z0 = self.c(0);
+        self.wr(res_tmp, z0);
+
+        self.guarded(run, &mut |lw| {
+            let tex = lw.s.heap_texture(tw0, kind, false, CompType::F32, 4, true);
+
+            let scale = lw.fc(1.0 / 256.0);
+            let lb_sh = lw.shlc(s2, 18);
+            let lb_se = lw.ashrc(lb_sh, 18);
+            let lb_f = lw.sitof(lb_se);
+            let lod_bias = lw.fmul(lb_f, scale);
+            let l_raw = lw.fadd(lod, lod_bias);
+
+            let min_u = lw.andc(s1, 0xFFF);
+            let min_f = lw.uitof(min_u);
+            let min_lod = lw.fmul(min_f, scale);
+            let max_s = lw.lshrc(s1, 12);
+            let max_u = lw.andc(max_s, 0xFFF);
+            let max_f = lw.uitof(max_u);
+            let max_lod_s = lw.fmul(max_f, scale);
+            let t_min_s = lw.lshrc(tw1, 8);
+            let t_min_u = lw.andc(t_min_s, 0xFFF);
+            let t_min_f = lw.uitof(t_min_u);
+            let t_min_lod = lw.fmul(t_min_f, scale);
+
+            let l_lo = lw.fmax(l_raw, min_lod);
+            let l_hi = lw.fmin(l_lo, max_lod_s);
+            let l_clamped = lw.fmax(l_hi, t_min_lod);
+
+            let one = lw.c(1);
+            let dims0 = lw.s.get_dimensions(tex.handle, Some(z0));
+            let dims_m = lw.s.m.extract(dims0, 3);
+            let num_mips = lw.umax(dims_m, one);
+            let max_mip = lw.sub(num_mips, one);
+            let max_mip_f = lw.uitof(max_mip);
+
+            let zf = lw.fc(0.0);
+            let l_pos = lw.fmax(l_clamped, zf);
+            let l_final = lw.fmin(l_pos, max_mip_f);
+
+            let mip_s = lw.lshrc(s2, 26);
+            let mip_flt = lw.andc(mip_s, 3);
+            let mip_none = lw.cmpc(Pred::Eq, mip_flt, 0);
+            let mip_linear = lw.cmpc(Pred::Eq, mip_flt, 2);
+
+            let t_ni = lw.un(op::ROUND_NI, t_min_lod);
+            let t_fl = lw.fmax(t_ni, zf);
+            let t_u = lw.ftoui(t_fl);
+            let m0_none = lw.umin(t_u, max_mip);
+
+            let half_up = lw.fc(0.501953125);
+            let pt_sum = lw.fadd(l_final, half_up);
+            let pt_ni = lw.un(op::ROUND_NI, pt_sum);
+            let pt_fl = lw.fmax(pt_ni, zf);
+            let pt_u = lw.ftoui(pt_fl);
+            let m0_pt = lw.umin(pt_u, max_mip);
+
+            let l_fl = lw.un(op::ROUND_NI, l_final);
+            let l_u = lw.ftoui(l_fl);
+            let m0_lin = lw.umin(l_u, max_mip);
+            let m0_p1 = lw.add(m0_lin, one);
+            let m1_lin = lw.umin(m0_p1, max_mip);
+            let w_mip = lw.fsub(l_final, l_fl);
+
+            let m0_sel = lw.sel(mip_linear, m0_lin, m0_pt);
+            let m0 = lw.sel(mip_none, m0_none, m0_sel);
+            let m1 = lw.sel(mip_linear, m1_lin, m0);
+
+            let is_mag = lw.fcmp(Pred::FOLe, l_raw, zf);
+            let mag_s = lw.lshrc(s2, 20);
+            let mag = lw.andc(mag_s, 3);
+            let min_s = lw.lshrc(s2, 22);
+            let min = lw.andc(min_s, 3);
+            let xy_flt = lw.sel(is_mag, mag, min);
+            let xy_bit = lw.andc(xy_flt, 1);
+            let is_linear = lw.nz(xy_bit);
+
+            let btype = lw.lshrc(s3, 30);
+            let is_white = lw.cmpc(Pred::Eq, btype, 2);
+            let one_f = lw.fc(1.0);
+            let border_val = lw.sel(is_white, one_f, zf);
+
+            let cmp_s = lw.lshrc(s0, 12);
+            let cmp_func = lw.andc(cmp_s, 7);
+
+            let r0 = lw.sample_cmp_mip(tex, m0, dim, coords, cmp_ref, ovgpr, unorm, s0, is_linear, border_val, cmp_func)?;
+            let r_var = lw.tmp_var();
+            let r0_b = lw.bits(r0);
+            lw.wr(r_var, r0_b);
+
+            let diff_mip = lw.cmp(Pred::Ne, m0, m1);
+            let pos_w = lw.fcmp(Pred::FOGt, w_mip, zf);
+            let lin_diff = lw.land(mip_linear, diff_mip);
+            let do_second = lw.land(lin_diff, pos_w);
+            lw.guarded(do_second, &mut |lw| {
+                let r1 = lw.sample_cmp_mip(tex, m1, dim, coords, cmp_ref, ovgpr, unorm, s0, is_linear, border_val, cmp_func)?;
+                let diff = lw.fsub(r1, r0);
+                let step = lw.fmul(diff, w_mip);
+                let blended = lw.fadd(r0, step);
+                let b = lw.bits(blended);
+                lw.wr(r_var, b);
+                Ok(())
+            })?;
+
+            let fin = lw.rd(r_var);
+            lw.wr(res_tmp, fin);
+            Ok(())
+        })?;
+
+        let rb = self.rd(res_tmp);
+        let val = if d16 {
+            let fv = self.f(rb);
+            self.s.f32_to_f16(fv)
+        } else {
+            rb
+        };
+        let vals = vec![val; comps.len()];
+        self.image_result(vdata, &vals, d16, act)
+    }
+
     /// Lowers non-cube `UNORM=1` sampling / `gather4` (non-`_l`) by converting unnormalized
     /// texel coordinates (plus optional signed 6-bit texel offsets) to normalized `[0, 1]`
     /// via `GetDimensions` before invoking the standard DXIL sample/gather op.
@@ -865,6 +1159,402 @@ mod gather4_lod_tests {
     }
 }
 
+#[cfg(test)]
+mod sample_cmp_lod_tests {
+    use super::super::kernel::{translate_full, translate_pixel, KernelOptions};
+    use super::super::validate::{disassemble, validate};
+    use crate::gpu::rdna2;
+    use crate::gpu::recomp::{self, pso, runner, PsInterface};
+
+    fn mimg(name: &str, fields: &[(&str, u64)]) -> Vec<u8> {
+        rdna2::encode(name, "ENC_MIMG", fields, None).unwrap()
+    }
+
+    fn endpgm() -> Vec<u8> {
+        rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap()
+    }
+
+    fn opts() -> KernelOptions {
+        KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 }
+    }
+
+    /// `image_sample_c_l` and `image_sample_c_l_o` on 2D and 2DArray (compute and pixel,
+    /// normalized and `UNORM=1`, `A16`, `D16`) must emulate explicit-LOD comparison sampling
+    /// via `getDimensions` + `textureLoad` rather than dropping the LOD into `sampleCmpLevelZero`
+    /// or implicit-LOD `sampleCmp`.
+    #[test]
+    fn sample_cmp_lod_variants_translate_validate_and_avoid_implicit_or_lz_cmp() {
+        let cases: &[(&str, &[(&str, u64)])] = &[
+            ("IMAGE_SAMPLE_C_L", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 1)]),
+            ("IMAGE_SAMPLE_C_L_O", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 1)]),
+            ("IMAGE_SAMPLE_C_L", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 5)]),
+            ("IMAGE_SAMPLE_C_L_O", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 5), ("UNORM", 1)]),
+            ("IMAGE_SAMPLE_C_L", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 1), ("A16", 1), ("D16", 1)]),
+        ];
+        for (name, fields) in cases {
+            let mut code = mimg(name, fields);
+            code.extend(endpgm());
+
+            let k = translate_full(&code, opts()).unwrap_or_else(|e| panic!("cs {name} ({fields:?}): {e}"));
+            validate(&k.dxil).unwrap_or_else(|e| panic!("cs {name} ({fields:?}) validate: {e}"));
+            let dis = disassemble(&k.dxil).expect("cs disassemble");
+            assert!(
+                !dis.contains("dx.op.sampleCmpLevelZero") && !dis.contains("dx.op.sampleCmp."),
+                "cs {name} ({fields:?}) must not lower to sampleCmpLevelZero/sampleCmp:\n{dis}"
+            );
+            assert!(
+                dis.contains("dx.op.getDimensions") && dis.contains("dx.op.textureLoad"),
+                "cs {name} ({fields:?}) must lower via getDimensions + textureLoad:\n{dis}"
+            );
+
+            let ps = translate_pixel(&code, opts(), &PsInterface::default())
+                .unwrap_or_else(|e| panic!("ps {name} ({fields:?}): {e}"));
+            validate(&ps.dxil).unwrap_or_else(|e| panic!("ps {name} ({fields:?}) validate: {e}"));
+            let ps_dis = disassemble(&ps.dxil).expect("ps disassemble");
+            assert!(
+                !ps_dis.contains("dx.op.sampleCmpLevelZero") && !ps_dis.contains("dx.op.sampleCmp."),
+                "ps {name} ({fields:?}) must not lower to sampleCmpLevelZero/sampleCmp:\n{ps_dis}"
+            );
+            assert!(
+                ps_dis.contains("dx.op.getDimensions") && ps_dis.contains("dx.op.textureLoad"),
+                "ps {name} ({fields:?}) must lower via getDimensions + textureLoad:\n{ps_dis}"
+            );
+        }
+    }
+
+    /// GPU: run a translated `IMAGE_SAMPLE_C_L` + `IMAGE_SAMPLE_C_L_O` shader against a real
+    /// 2-mip `Texture2D<float>` (mip 0 = all 0.2, mip 1 = checkerboard [0.2, 0.8; 0.8, 0.2])
+    /// and verify explicit LOD selection, linear mip blending, 2x2 bilinear PCF, S# LOD_BIAS,
+    /// MIP_FILTER=none, and texel offsets.
+    #[test]
+    fn gpu_sample_cmp_lod_reads_explicit_mip_and_filters() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let Some(wave64) = (if runner::wave64_supported().unwrap_or(false) {
+            Some(true)
+        } else if runner::wave32_supported().unwrap_or(false) {
+            Some(false)
+        } else {
+            None
+        }) else {
+            runner::skip_test("no wave32 or wave64 GPU");
+            return;
+        };
+
+        // 5 instructions reading tex0 (SRSRC=4 -> s[16:23]):
+        //   1) v10 = sample_c_l(v[0..4],   s[24:27])  (point XY, point mip, cmp LESS, lod in v3)
+        //   2) v11 = sample_c_l(v[4..8],   s[28:31])  (point XY, linear mip, cmp LESS, lod=0.5)
+        //   3) v12 = sample_c_l(v[8..12],  s[32:35])  (linear XY PCF, point mip, cmp LESS, lod=1.0 at (0.5, 0.5))
+        //   4) v13 = sample_c_l(v[12..16], s[36:39])  (point XY, point mip, LOD_BIAS=+1.0, lod=0.0 -> mip 1)
+        //   5) v14 = sample_c_l_o(v[16..21], s[24:27]) (point XY, point mip, offset (+1, 0), lod=1.0 at (0.25, 0.25) -> texel (1,0)=0.8)
+        let mut code = Vec::new();
+        code.extend(mimg("IMAGE_SAMPLE_C_L", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 1)]));
+        code.extend(mimg("IMAGE_SAMPLE_C_L", &[("VDATA", 11), ("VADDR", 4), ("SRSRC", 4), ("SSAMP", 7), ("DMASK", 0x1), ("DIM", 1)]));
+        code.extend(mimg("IMAGE_SAMPLE_C_L", &[("VDATA", 12), ("VADDR", 8), ("SRSRC", 4), ("SSAMP", 8), ("DMASK", 0x1), ("DIM", 1)]));
+        code.extend(mimg("IMAGE_SAMPLE_C_L", &[("VDATA", 13), ("VADDR", 12), ("SRSRC", 4), ("SSAMP", 9), ("DMASK", 0x1), ("DIM", 1)]));
+        code.extend(mimg("IMAGE_SAMPLE_C_L_O", &[("VDATA", 14), ("VADDR", 16), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 1)]));
+        code.extend(endpgm());
+
+        let k = translate_full(
+            &code,
+            KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 },
+        )
+        .expect("translate sample_cmp_lod GPU shader");
+        validate(&k.dxil).expect("validate sample_cmp_lod GPU shader");
+
+        let mut st = runner::KernelState::default();
+        // T# at s[16:23]: SRV heap index 0, format 22 (R32_FLOAT), 2D (type 9)
+        st.sgpr[16..24].copy_from_slice(&[0, 22 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        // S# helpers: clamp UVW (2|2<<3|2<<6), depth compare LESS (1<<12), max_lod = 15.0 (0xF00<<12)
+        let s0_less = 2u32 | (2 << 3) | (2 << 6) | (1 << 12);
+        let s1_all = 0xF00u32 << 12;
+        // s[24:27] (SSAMP=6): point XY, point mip (1<<26)
+        st.sgpr[24..28].copy_from_slice(&[s0_less, s1_all, 1 << 26, 0]);
+        // s[28:31] (SSAMP=7): point XY, linear mip (2<<26)
+        st.sgpr[28..32].copy_from_slice(&[s0_less, s1_all, 2 << 26, 0]);
+        // s[32:35] (SSAMP=8): bilinear XY (1<<20 | 1<<22), point mip (1<<26)
+        st.sgpr[32..36].copy_from_slice(&[s0_less, s1_all, (1 << 20) | (1 << 22) | (1 << 26), 0]);
+        // s[36:39] (SSAMP=9): point XY, point mip (1<<26), LOD_BIAS = +1.0 (0x100)
+        st.sgpr[36..40].copy_from_slice(&[s0_less, s1_all, (1 << 26) | 0x100, 0]);
+
+        let f = |v: f32| v.to_bits();
+        // Lane 0: lod=1.0 at (0.75, 0.25) -> mip 1 texel (1,0)=0.8 (0.5 < 0.8 -> 1.0)
+        // Lane 1: lod=0.0 at (0.75, 0.25) -> mip 0 texel (3,1)=0.2 (0.5 < 0.2 -> 0.0)
+        for lane in 0..2 {
+            let r = &mut st.vgpr[lane];
+            // 1) sample_c_l: cmp=0.5, u=0.75, v=0.25, lod = (lane==0 ? 1.0 : 0.0)
+            r[0] = f(0.5);
+            r[1] = f(0.75);
+            r[2] = f(0.25);
+            r[3] = f(if lane == 0 { 1.0 } else { 0.0 });
+            // 2) sample_c_l linear mip: cmp=0.5, u=0.75, v=0.25, lod=0.5 -> lerp(0.0, 1.0, 0.5) = 0.5
+            r[4] = f(0.5);
+            r[5] = f(0.75);
+            r[6] = f(0.25);
+            r[7] = f(0.5);
+            // 3) sample_c_l bilinear PCF on mip 1 checkerboard [0.2, 0.8; 0.8, 0.2] at (0.5, 0.5) -> 0.5
+            r[8] = f(0.5);
+            r[9] = f(0.5);
+            r[10] = f(0.5);
+            r[11] = f(1.0);
+            // 4) sample_c_l with S# LOD_BIAS=+1.0 and lod=0.0 at (0.75, 0.25) -> mip 1 texel (1,0)=0.8 -> 1.0
+            r[12] = f(0.5);
+            r[13] = f(0.75);
+            r[14] = f(0.25);
+            r[15] = f(0.0);
+            // 5) sample_c_l_o: offset (+1, 0), cmp=0.5, u=0.25, v=0.25, lod=1.0 -> mip 1 texel (1,0)=0.8 -> 1.0
+            r[16] = 1u32; // ox = +1, oy = 0
+            r[17] = f(0.5);
+            r[18] = f(0.25);
+            r[19] = f(0.25);
+            r[20] = f(1.0);
+        }
+
+        // Dispatch on the real hardware adapter with a 2-mip 4x4 R32_FLOAT Texture2D.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+            let mut dev: Option<ID3D12Device> = None;
+            for i in 0..8 {
+                let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                let desc = adapter.GetDesc1().expect("adapter desc");
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                    continue;
+                }
+                if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev).is_ok() {
+                    break;
+                }
+            }
+            let Some(dev) = dev else {
+                runner::skip_test("no hardware GPU");
+                return;
+            };
+            let rs = pso::abi_root_signature_with(&dev, false, &[]).expect("root signature");
+            let pso_obj: ID3D12PipelineState = dev
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&rs),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: k.dxil.as_ptr() as _, BytecodeLength: k.dxil.len() },
+                    ..Default::default()
+                })
+                .expect("CreateComputePipelineState");
+
+            let make_buf = |size: u64, heap_ty: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, uav: bool| -> ID3D12Resource {
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: heap_ty, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: size,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut r,
+                )
+                .expect("CreateCommittedResource buffer");
+                r.unwrap()
+            };
+
+            let mut io = st.sgpr.clone();
+            io.resize(recomp::KERNEL_SGPRS, 0);
+            for lane in 0..recomp::KERNEL_LANES {
+                let mut regs = st.vgpr.get(lane).cloned().unwrap_or_default();
+                regs.resize(recomp::KERNEL_VGPRS, 0);
+                io.extend_from_slice(&regs);
+            }
+            let io_bytes = (io.len() * 4) as u64;
+            let res_bytes = (recomp::KERNEL_RES_DWORDS * 4) as u64;
+            let mem_bytes = 256u64;
+
+            let upload = make_buf(io_bytes + mem_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+            let io_buf = make_buf(io_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, true);
+            let mem_buf = make_buf(mem_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, true);
+            let res_buf = make_buf(res_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+            let readback = make_buf(res_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+
+            let mut p = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut p)).expect("map upload");
+            std::ptr::copy_nonoverlapping(io.as_ptr(), p as *mut u32, io.len());
+            std::ptr::write_bytes((p as *mut u32).add(io.len()), 0, 64);
+            upload.Unmap(0, None);
+
+            // 2-mip 4x4 R32_FLOAT Texture2D: mip 0 = all 0.2, mip 1 = [0.2, 0.8; 0.8, 0.2].
+            let tex_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 2,
+                Format: DXGI_FORMAT_R32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut tex: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut tex,
+            )
+            .expect("create 2-mip texture");
+            let tex = tex.unwrap();
+
+            let mut fps = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+            let mut total = 0u64;
+            dev.GetCopyableFootprints(&tex_desc, 0, 2, 0, Some(fps.as_mut_ptr()), None, None, Some(&mut total));
+            let tex_up = make_buf(total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+            let mut tp = std::ptr::null_mut();
+            tex_up.Map(0, None, Some(&mut tp)).expect("map tex upload");
+            // Mip 0 (4x4): all 0.2f
+            for y in 0..4usize {
+                let row = (tp as *mut u8).add(fps[0].Offset as usize + y * fps[0].Footprint.RowPitch as usize) as *mut f32;
+                for x in 0..4usize {
+                    *row.add(x) = 0.2;
+                }
+            }
+            // Mip 1 (2x2): row 0 = [0.2, 0.8], row 1 = [0.8, 0.2]
+            let mip1 = [[0.2f32, 0.8f32], [0.8f32, 0.2f32]];
+            for y in 0..2usize {
+                let row = (tp as *mut u8).add(fps[1].Offset as usize + y * fps[1].Footprint.RowPitch as usize) as *mut f32;
+                for x in 0..2usize {
+                    *row.add(x) = mip1[y][x];
+                }
+            }
+            tex_up.Unmap(0, None);
+
+            let srv_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("srv heap");
+            let smp_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("sampler heap");
+            dev.CreateShaderResourceView(
+                &tex,
+                Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 2, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                    },
+                }),
+                srv_heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+            dev.CreateSampler(
+                &D3D12_SAMPLER_DESC {
+                    Filter: D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT,
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                    ComparisonFunc: D3D12_COMPARISON_FUNC_LESS,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                },
+                smp_heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+
+            let barrier = |r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(r),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            };
+
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("queue");
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso_obj).expect("list");
+
+            list.CopyBufferRegion(&io_buf, 0, &upload, 0, io_bytes);
+            list.CopyBufferRegion(&mem_buf, 0, &upload, io_bytes, mem_bytes);
+            for sub in 0..2u32 {
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&tex),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&tex_up),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fps[sub as usize] },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+            list.ResourceBarrier(&[
+                barrier(&io_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                barrier(&mem_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                barrier(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+            list.SetDescriptorHeaps(&[Some(srv_heap), Some(smp_heap)]);
+            list.SetComputeRootSignature(&rs);
+            list.SetPipelineState(&pso_obj);
+            list.SetComputeRootUnorderedAccessView(0, io_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(1, res_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, mem_buf.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[barrier(&res_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&readback, 0, &res_buf, 0, res_bytes);
+            list.Close().expect("close");
+
+            let cmd_lists = [Some(list.cast::<ID3D12CommandList>().unwrap())];
+            queue.ExecuteCommandLists(&cmd_lists);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let ev = CreateEventW(None, false, false, None).expect("event");
+            queue.Signal(&fence, 1).expect("signal");
+            fence.SetEventOnCompletion(1, ev).expect("set event");
+            WaitForSingleObject(ev, 10_000);
+
+            let mut rp = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut rp)).expect("map readback");
+            let out = std::slice::from_raw_parts(rp as *const u32, recomp::KERNEL_RES_DWORDS);
+            let lane_vgpr = |lane: usize, reg: usize| -> f32 {
+                let idx = recomp::KERNEL_SGPRS + lane * recomp::KERNEL_VGPRS + reg;
+                f32::from_bits(out[idx])
+            };
+            assert_eq!(lane_vgpr(0, 10), 1.0, "lod=1.0 must read mip 1 (0.5 < 0.8 => 1.0)");
+            assert_eq!(lane_vgpr(1, 10), 0.0, "lod=0.0 must read mip 0 (0.5 < 0.2 => 0.0)");
+            assert!((lane_vgpr(0, 11) - 0.5).abs() < 1e-4, "lod=0.5 linear mip must blend mip0 (0.0) & mip1 (1.0) => 0.5, got {}", lane_vgpr(0, 11));
+            assert!((lane_vgpr(0, 12) - 0.5).abs() < 1e-4, "lod=1.0 bilinear PCF on checkerboard must be 0.5, got {}", lane_vgpr(0, 12));
+            assert_eq!(lane_vgpr(0, 13), 1.0, "lod=0.0 + S# LOD_BIAS=+1.0 must read mip 1 => 1.0");
+            assert_eq!(lane_vgpr(0, 14), 1.0, "sample_c_l_o offset (+1, 0) on mip 1 must read texel (1,0)=0.8 => 1.0");
+            readback.Unmap(0, None);
+        }
+    }
+}
+
 impl Lw {
 
     pub fn mimg(&mut self, d: &Decoded, name: &str) -> LResult<()> {
@@ -1094,7 +1784,8 @@ impl Lw {
         if sampling {
             let unorm = f("UNORM") != 0;
             let gather_l = base.starts_with("gather4") && has_l && matches!(dim, 1 | 5);
-            if gather_l || (unorm && dim != 3) {
+            let sample_c_l = base.starts_with("sample") && has_c && has_l && matches!(dim, 1 | 5);
+            if gather_l || sample_c_l || (unorm && dim != 3) {
                 let bias = i_bias.map(|i| compf(self, i));
                 let cmp = i_cmp.map(|i| compf(self, i));
                 let grads = if has_d {
@@ -1118,6 +1809,11 @@ impl Lw {
                 if gather_l {
                     let lod = lod.expect("gather4_l has explicit LOD");
                     return self.mimg_gather4_lod(d, dim, kind, tw0, tw1, ssamp, &coords, lod, cl, cmp, ovgpr, unorm, &comps, vdata, d16, act, run);
+                }
+                if sample_c_l {
+                    let lod = lod.expect("sample_c_l has explicit LOD");
+                    let cmp = cmp.expect("sample_c_l has cmp ref");
+                    return self.mimg_sample_cmp_lod(d, dim, kind, tw0, tw1, ssamp, &coords, lod, cmp, ovgpr, unorm, &comps, vdata, d16, act, run);
                 }
                 return self.mimg_unorm_sample(
                     d,
