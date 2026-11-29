@@ -167,6 +167,7 @@ XCL is **GPL-3.0-or-later**.
   licence) and an entry in `THIRD_PARTY.md` when it is new.
 - WinDurango (LGPL-3.0) is a reference only: no code is ported from it.
 - Nothing from the console SDK: no headers, no binaries, no copied documentation.
+- **Leaked material.** Don't put code, headers, function signatures, structure layouts or documentation text from leaked or NDA-only SDKs into XCL, and don't base a change on them. Work from the title's own behaviour (tracing, disassembly, captures), from public documentation and from public SDKs.
 - Generated files (`*_spec.rs`, tables) come with the script in `scripts/` that generates them, and
   the PR says how they were generated. Do not edit them by hand.
 - Nothing for decrypting or getting around DRM.
