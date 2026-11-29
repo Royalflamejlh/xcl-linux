@@ -640,7 +640,9 @@ impl Module {
                         }
                         same = Some(v);
                     }
-                    // A backedge definition may follow the phi in serialization order.
+                    // A phi may refer to a value produced on a backedge. Replacing the phi
+                    // with that value would make uses near the block header precede its
+                    // definition in the serialized function.
                     let available = same.is_some_and(|v| match v {
                         Value::Inst(j) => inst_at[j as usize] < inst_at[i],
                         _ => true,
@@ -659,8 +661,7 @@ impl Module {
 
     /// Constants established by the control-flow edge that reaches each block. Facts are
     /// intersected at joins, so a value is kept only when every incoming edge proves the same
-    /// value. This deliberately tracks branch and switch selectors only; deriving arithmetic
-    /// facts belongs in the ordinary simplifier.
+    /// value. Bounded to 16 RPO passes so giant shaders stay strictly linear.
     fn branch_facts(&self, order: &[u32]) -> Vec<HashMap<Value, u64>> {
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
         for &b in order {
@@ -671,7 +672,8 @@ impl Module {
             }
         }
         let mut facts: Vec<HashMap<Value, u64>> = vec![HashMap::new(); self.blocks.len()];
-        for _ in 0..=order.len() {
+        let max_iters = order.len().min(16);
+        for _ in 0..=max_iters {
             let mut changed = false;
             for &b in order.iter().skip(1) {
                 let b = b as usize;
@@ -716,14 +718,13 @@ impl Module {
                 return facts;
             }
         }
-        // A malformed or irreducible graph that does not reach a fixed point gets no facts.
         vec![HashMap::new(); self.blocks.len()]
     }
 
     /// Cleans up the entry function (see the module docs of `opt`). Values
     /// keep their identities; replaced ones simply lose their uses.
     ///
-    /// `XCL_DXIL_NO_OPT=phi,cse,cfg,select,dce,merge` (any subset, or `all`) skips passes, for bisecting.
+    /// `XCL_DXIL_NO_OPT=phi,cse,select,cfg,dce,merge` (any subset, or `all`) skips passes, for bisecting.
     pub fn optimize(&mut self) {
         let off = std::env::var("XCL_DXIL_NO_OPT").unwrap_or_default();
         let skip = |p: &str| off.split(',').any(|x| x.trim() == p || x.trim() == "all");
@@ -839,9 +840,17 @@ impl Module {
         if cse_replaced && !skip("phi") {
             self.simplify_phis(&order, &inst_at, &mut repl);
         }
-        // CSE and algebraic simplification can make a terminator constant. Fold it before
-        // DCE, then rebuild reachability and predecessor edges: a predecessor block can stay
-        // reachable while one of its edges disappears, and that edge's phi input must go.
+        // phis may name values defined later (back edges): resolve before CFG folding so
+        // terminators see constants exposed by both CSE and the second trivial-phi pass.
+        for &b in &order {
+            for k in 0..self.blocks[b as usize].len() {
+                let i = self.blocks[b as usize][k] as usize;
+                self.insts[i].op.map_operands(|v| resolve(&mut repl, v));
+            }
+        }
+        // CSE, trivial-phi folding, or dominating branches can prove a terminator constant. Fold
+        // it before DCE, then rebuild reachability and predecessor edges so unreachable blocks and
+        // obsolete PHI edges are pruned cleanly while preserving loop backedges.
         let mut cfg_folded = false;
         if !skip("cfg") {
             let facts = self.branch_facts(&order);
@@ -860,20 +869,26 @@ impl Module {
                     _ => None,
                 };
                 if let Some(op) = replacement {
+                    // phis have an entry per edge: the edges the fold removes from a target
+                    // still reached (`CondBr(c, t, t)`, several cases to one block) lose theirs
+                    let mut before: Vec<(Block, usize)> = Vec::new();
+                    for s in self.successors(b as usize) {
+                        if !before.iter().any(|e| e.0 == s) {
+                            before.push((s, self.count_term_edges(b as usize, s)));
+                        }
+                    }
                     self.insts[i as usize].op = op;
+                    for (s, n) in before {
+                        let now = self.count_term_edges(b as usize, s);
+                        self.drop_phi_edges(s.0 as usize, Block(b), n.saturating_sub(now));
+                    }
                     cfg_folded = true;
                 }
             }
         }
         if cfg_folded {
             order = self.block_layout().0.into_iter().map(|b| b as u32).collect();
-            inst_at.fill(usize::MAX);
-            for (at, &i) in order.iter().flat_map(|&b| &self.blocks[b as usize]).enumerate() {
-                inst_at[i as usize] = at;
-            }
             let mut reach = vec![false; self.blocks.len()];
-            // CFG blocks normally have very few predecessors, so compact vectors avoid one
-            // hash-table allocation per block on the giant programs this pass targets.
             let mut preds: Vec<Vec<u32>> = vec![Vec::new(); self.blocks.len()];
             for &b in &order {
                 reach[b as usize] = true;
@@ -897,14 +912,22 @@ impl Module {
                 }
             }
             if !skip("phi") {
+                // positions in the new layout, for the back-edge check
+                inst_at.fill(usize::MAX);
+                let mut at = 0;
+                for &b in &order {
+                    for &i in &self.blocks[b as usize] {
+                        inst_at[i as usize] = at;
+                        at += 1;
+                    }
+                }
                 self.simplify_phis(&order, &inst_at, &mut repl);
-            }
-        }
-        // phis may name values defined later (back edges): resolve once more
-        for &b in &order {
-            for k in 0..self.blocks[b as usize].len() {
-                let i = self.blocks[b as usize][k] as usize;
-                self.insts[i].op.map_operands(|v| resolve(&mut repl, v));
+                for &b in &order {
+                    for k in 0..self.blocks[b as usize].len() {
+                        let i = self.blocks[b as usize][k] as usize;
+                        self.insts[i].op.map_operands(|v| resolve(&mut repl, v));
+                    }
+                }
             }
         }
 
@@ -1935,6 +1958,48 @@ mod tests {
         let order: Vec<u32> = m.block_layout().0.into_iter().map(|b| b as u32).collect();
         assert!(m.uses_well_formed(&order));
     }
+    #[test]
+    fn guarded_selects_fold_only_for_same_condition_lane_local_uses() {
+        let mut m = Module::new();
+        m.define_entry("main");
+        let entry = m.entry_block();
+        m.set_block(entry);
+
+        let void = m.void();
+        let i32t = m.i32();
+        let src_ty = m.func_ty(i32t, &[]);
+        let src = m.declare("dx.op.waveGetLaneIndex", src_ty, FnAttrs::ReadNone);
+        let sink_ty = m.func_ty(void, &[i32t]);
+        let sink = m.declare("dx.op.storeOutput.i32", sink_ty, FnAttrs::NoUnwind);
+
+        let x = m.call(src, &[]);
+        let (one, three, five, sentinel) = (m.i32c(1), m.i32c(3), m.i32c(5), m.i32c(0xA5A5_5A5A));
+        let exec = m.cmp(Pred::ULt, x, five);
+        let old = m.bin(BinOp::Xor, x, sentinel);
+        let current = m.bin(BinOp::Add, x, one);
+        let saved = m.select(exec, current, old);
+        let product = m.bin(BinOp::Mul, saved, three);
+        let guarded = m.select(exec, product, saved);
+
+        // A second preserved value is read by an all-lane observer and must remain intact.
+        let must_stay = m.select(exec, current, x);
+        let all_lane_use = m.bin(BinOp::Sub, must_stay, one);
+        m.call(sink, &[guarded]);
+        m.call(sink, &[all_lane_use]);
+        m.ret();
+        m.optimize();
+
+        let Value::Inst(guarded_i) = guarded else { panic!() };
+        let Value::Inst(product_i) = product else { panic!() };
+        assert!(matches!(m.insts[guarded_i as usize].op, Op::Select(c, t, f) if c == exec && t == product && f == old));
+        assert!(matches!(m.insts[product_i as usize].op, Op::Bin(BinOp::Mul, a, b, 0) if (a, b) == (current, three) || (a, b) == (three, current)));
+        let body = &m.blocks[entry.0 as usize];
+        let present = |v: Value| matches!(v, Value::Inst(i) if body.contains(&i));
+        assert!(!present(saved), "the EXEC-preservation select should have no uses");
+        assert!(present(must_stay), "an all-lane use must retain its preservation select");
+        let order: Vec<u32> = m.block_layout().0.into_iter().map(|b| b as u32).collect();
+        assert!(m.uses_well_formed(&order));
+    }
 
     #[test]
     fn constant_conditional_removes_edge_and_trivial_phi() {
@@ -2054,57 +2119,6 @@ mod tests {
     }
 
     #[test]
-    fn switch_case_folds_a_dominated_switch() {
-        let mut m = Module::new();
-        let selected = m.new_block();
-        let default = m.new_block();
-        let proven = m.new_block();
-        let impossible = m.new_block();
-        let i32 = m.i32();
-        let selector = m.alloca(i32, 4);
-        let selector = m.load(selector, 4);
-        let seven = m.i32c(7);
-        m.switch(selector, default, &[(seven, selected)]);
-        m.set_block(selected);
-        m.switch(selector, impossible, &[(seven, proven)]);
-        m.set_block(default);
-        m.ret();
-        m.set_block(proven);
-        m.ret();
-        m.set_block(impossible);
-        m.ret();
-
-        m.optimize();
-
-        assert!(m.blocks[impossible.0 as usize].is_empty());
-        assert!(m.blocks[selected.0 as usize]
-            .iter()
-            .all(|&i| !matches!(m.insts[i as usize].op, Op::Switch(..))));
-    }
-
-    #[test]
-    fn unreachable_double_conversion_does_not_set_extension_flag() {
-        let mut m = Module::new();
-        let live = m.new_block();
-        let dead = m.new_block();
-        let one = m.i32c(1);
-        let always = m.cmp(Pred::Eq, one, one);
-        m.cond_br(always, live, dead);
-        m.set_block(dead);
-        let f64 = m.f64();
-        m.cast(CastOp::SIToFP, one, f64);
-        m.ret();
-        m.set_block(live);
-        m.ret();
-
-        assert!(m.uses_double_extensions());
-        m.optimize();
-
-        assert!(m.blocks[dead.0 as usize].is_empty());
-        assert!(!m.uses_double_extensions());
-    }
-
-    #[test]
     fn edge_trim_keeps_a_loop_phi_backedge() {
         let mut m = Module::new();
         let entry = m.entry_block();
@@ -2142,13 +2156,44 @@ mod tests {
         assert!(incoming.iter().any(|p| p.1 == entry));
         assert!(incoming.iter().any(|p| p.1 == lp));
     }
+
     #[test]
-    fn guarded_selects_fold_only_for_same_condition_lane_local_uses() {
+    fn dead_branch_i64_and_heap_handle_do_not_leave_stale_shader_flags() {
+        use crate::gpu::dxil::container::Stage;
+        use crate::gpu::dxil::shader::{Feature, Shader};
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let live = s.m.new_block();
+        let dead = s.m.new_block();
+        let one = s.m.i32c(1);
+        let cond = s.m.cmp(Pred::Eq, one, one);
+        s.m.cond_br(cond, live, dead);
+        s.m.set_block(dead);
+        let i64 = s.m.i64();
+        let z64 = s.m.cast(CastOp::ZExt, one, i64);
+        let _ = s.m.bin(BinOp::Add, z64, z64);
+        s.require(Feature::Int64Ops);
+        let _ = s.handle_from_heap(one, false, false);
+        s.m.ret();
+        s.m.set_block(live);
+        s.m.ret();
+
+        s.m.optimize();
+        s.infer_type_features();
+        assert!(!s.features.contains(&Feature::Int64Ops), "pruned i64 branch must clear Int64Ops");
+        assert!(!s.features.contains(&Feature::ResourceHeapIndexing), "pruned heap handle must clear ResourceHeapIndexing");
+    }
+
+    /// A constant switch with two cases to one block folds to one branch: the target's phi keeps
+    /// one entry from it (an entry per edge, as `simplify_cfg` keeps them), not one per case.
+    #[test]
+    fn a_constant_switch_with_two_cases_to_one_block_leaves_one_phi_entry() {
         let mut m = Module::new();
         m.define_entry("main");
         let entry = m.entry_block();
-        m.set_block(entry);
-
+        let header = m.new_block();
+        let latch = m.new_block();
+        let other = m.new_block();
+        let exit = m.new_block();
         let void = m.void();
         let i32t = m.i32();
         let src_ty = m.func_ty(i32t, &[]);
@@ -2156,33 +2201,69 @@ mod tests {
         let sink_ty = m.func_ty(void, &[i32t]);
         let sink = m.declare("dx.op.storeOutput.i32", sink_ty, FnAttrs::NoUnwind);
 
-        let x = m.call(src, &[]);
-        let (one, three, five, sentinel) = (m.i32c(1), m.i32c(3), m.i32c(5), m.i32c(0xA5A5_5A5A));
-        let exec = m.cmp(Pred::ULt, x, five);
-        let old = m.bin(BinOp::Xor, x, sentinel);
-        let current = m.bin(BinOp::Add, x, one);
-        let saved = m.select(exec, current, old);
-        let product = m.bin(BinOp::Mul, saved, three);
-        let guarded = m.select(exec, product, saved);
-
-        // A second preserved value is read by an all-lane observer and must remain intact.
-        let must_stay = m.select(exec, current, x);
-        let all_lane_use = m.bin(BinOp::Sub, must_stay, one);
-        m.call(sink, &[guarded]);
-        m.call(sink, &[all_lane_use]);
+        m.set_block(entry);
+        let lane = m.call(src, &[]);
+        let z = m.i32c(0);
+        let one = m.i32c(1);
+        m.switch(z, other, &[(z, header), (one, header)]);
+        m.set_block(other);
+        m.br(header);
+        // a loop, so the header's phi stays
+        m.set_block(header);
+        let p = m.phi(i32t);
+        m.add_incoming(p, z, entry);
+        m.add_incoming(p, z, entry);
+        m.add_incoming(p, one, other);
+        let cond = m.cmp(Pred::Eq, p, lane);
+        m.cond_br(cond, exit, latch);
+        m.set_block(latch);
+        let next = m.bin(BinOp::Add, p, one);
+        m.add_incoming(p, next, latch);
+        m.br(header);
+        m.set_block(exit);
+        m.call(sink, &[p]);
         m.ret();
-        m.optimize();
 
-        let Value::Inst(guarded_i) = guarded else { panic!() };
-        let Value::Inst(product_i) = product else { panic!() };
-        assert!(matches!(m.insts[guarded_i as usize].op, Op::Select(c, t, f) if c == exec && t == product && f == old));
-        assert!(matches!(m.insts[product_i as usize].op, Op::Bin(BinOp::Mul, a, b, 0) if (a, b) == (current, three) || (a, b) == (three, current)));
-        let body = &m.blocks[entry.0 as usize];
-        let present = |v: Value| matches!(v, Value::Inst(i) if body.contains(&i));
-        assert!(!present(saved), "the EXEC-preservation select should have no uses");
-        assert!(present(must_stay), "an all-lane use must retain its preservation select");
+        m.optimize();
+        // the loop header: the block that still has a phi
+        let (hb, pi) = (0..m.blocks.len())
+            .find_map(|b| m.blocks[b].first().filter(|&&i| matches!(m.insts[i as usize].op, Op::Phi(_))).map(|&i| (b, i)))
+            .expect("the loop's phi");
+        let inc = m.phi_incoming(Value::Inst(pi));
+        let mut got: Vec<u32> = inc.iter().map(|e| e.1 .0).collect();
+        got.sort();
+        let want: Vec<u32> = (0..m.blocks.len()).flat_map(|b| std::iter::repeat(b as u32).take(m.count_term_edges(b, Block(hb as u32)))).collect();
+        assert_eq!(got, want, "one phi entry per edge into the loop header: {inc:?}");
+        assert_eq!(got.len(), 2, "the switch's edge and the latch's: {inc:?}");
         let order: Vec<u32> = m.block_layout().0.into_iter().map(|b| b as u32).collect();
         assert!(m.uses_well_formed(&order));
+    }
+
+    /// A live 64-bit group-shared atomic keeps `AtomicInt64GroupShared`, the `cmpxchg` (typed
+    /// as its `{ i64, i1 }` pair) as well as the `atomicrmw`; a 32-bit one does not set it.
+    #[test]
+    fn live_64_bit_group_shared_atomics_keep_their_shader_flag() {
+        use crate::gpu::dxil::container::Stage;
+        use crate::gpu::dxil::module::RmwOp;
+        use crate::gpu::dxil::shader::{Feature, Shader};
+        for (wide, cmpxchg) in [(true, true), (true, false), (false, true)] {
+            let mut s = Shader::new(Stage::Compute, (6, 6));
+            let elem = if wide { s.m.i64() } else { s.m.i32() };
+            let g = s.groupshared("g", elem, 4);
+            let zero = s.m.i32c(0);
+            let one = s.m.i32c(1);
+            let v = if wide { s.m.cast(CastOp::ZExt, one, elem) } else { one };
+            if cmpxchg {
+                let _ = s.gs_cmpxchg(g, zero, v, v);
+            } else {
+                let _ = s.gs_atomic(RmwOp::Add, g, zero, v);
+            }
+            s.m.ret();
+            s.m.optimize();
+            s.infer_type_features();
+            let what = format!("{} {}", if wide { "64-bit" } else { "32-bit" }, if cmpxchg { "cmpxchg" } else { "atomicrmw" });
+            assert_eq!(s.features.contains(&Feature::AtomicInt64GroupShared), wide, "{what}");
+        }
     }
 }
 

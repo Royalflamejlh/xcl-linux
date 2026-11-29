@@ -279,6 +279,10 @@ fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_w
 /// `XCL_TRANSLATED_CACHE=0` turns it off.
 pub(crate) fn translation_cache_identity() -> u64 { translated::identity() }
 
+pub(crate) fn legacy_translation_cache_identity() -> u64 {
+    translated::identity_from_source(env!("XCL_LEGACY_TRANSLATOR_SOURCE_ID"))
+}
+
 mod translated {
     use super::{Compiled, Stage};
     use std::path::{Path, PathBuf};
@@ -352,38 +356,38 @@ mod translated {
     /// Zero means the disk cache is disabled.
     pub(super) fn identity() -> u64 {
         static I: OnceLock<u64> = OnceLock::new();
-        *I.get_or_init(|| {
-            if std::env::var("XCL_TRANSLATED_CACHE").is_ok_and(|v| v == "0") {
-                return 0;
-            }
-            let id =             identity_with(
-                env!("XCL_TRANSLATOR_SOURCE_ID"),
-                super::dxc::toolchain_identity(),
-                Backend::current(),
-                direct_version(crate::gpu::dxil::kernel::TRANSLATOR_VERSION, env!("XCL_DIRECT_DXIL_SOURCE_ID")),
-            );
-            // `XCL_DIRECT_COMPACT=0` or `1`: the compact form forced off or on is another output
-            let id = match crate::gpu::dxil::kernel::compact_mode() {
-                Some(on) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), if on { "xcl-direct-compact-1" } else { "xcl-direct-compact-0" }),
-                _ => id,
-            };
-            // `XCL_DIRECT_COMPACT_NEST`: a non-default nesting policy changes the compact IR
-            let id = match crate::gpu::dxil::kernel::compact_nest_tag() {
-                Some(tag) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), &tag),
-                _ => id,
-            };
-            let id = if Backend::current() != Backend::Hlsl {
-                identity_for(&id.to_string(), &format!("dispatch-split-{}", crate::gpu::dxil::kernel::dispatch_piece_limit()))
-            } else { id };
-            // `XCL_X_LDS_ORDER=0`: the split wave64 form without its LDS order, in both translators
-            let id = if crate::gpu::recomp::emit::lds_order_wanted() { id } else { identity_for(&id.to_string(), "xcl-x-lds-order-0") };
-            // `XCL_PER_LANE=1` (direct compute only): its entries under their own identity
-            if Backend::current() != Backend::Hlsl && crate::gpu::recomp::lower_dxil::enabled() {
-                identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))
-            } else {
-                id
-            }
-        })
+        *I.get_or_init(|| identity_from_source(env!("XCL_TRANSLATOR_SOURCE_ID")))
+    }
+
+    pub(super) fn identity_from_source(source: &str) -> u64 {
+        if std::env::var("XCL_TRANSLATED_CACHE").is_ok_and(|v| v == "0") { return 0; }
+        let id = identity_with(
+            source,
+            super::dxc::toolchain_identity(),
+            Backend::current(),
+            direct_version(crate::gpu::dxil::kernel::TRANSLATOR_VERSION, env!("XCL_DIRECT_DXIL_SOURCE_ID")),
+        );
+        // `XCL_DIRECT_COMPACT=0` or `1`: the compact form forced off or on is another output
+        let id = match crate::gpu::dxil::kernel::compact_mode() {
+            Some(on) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), if on { "xcl-direct-compact-1" } else { "xcl-direct-compact-0" }),
+            _ => id,
+        };
+        // `XCL_DIRECT_COMPACT_NEST`: a non-default nesting policy changes the compact IR
+        let id = match crate::gpu::dxil::kernel::compact_nest_tag() {
+            Some(tag) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), &tag),
+            _ => id,
+        };
+        let id = if Backend::current() != Backend::Hlsl {
+            identity_for(&id.to_string(), &format!("dispatch-split-{}", crate::gpu::dxil::kernel::dispatch_piece_limit()))
+        } else { id };
+        // `XCL_X_LDS_ORDER=0`: the split wave64 form without its LDS order, in both translators
+        let id = if crate::gpu::recomp::emit::lds_order_wanted() { id } else { identity_for(&id.to_string(), "xcl-x-lds-order-0") };
+        // `XCL_PER_LANE=1` (direct compute only): its entries under their own identity
+        if Backend::current() != Backend::Hlsl && crate::gpu::recomp::lower_dxil::enabled() {
+            identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))
+        } else {
+            id
+        }
     }
 
     /// a second hash of the bytes, independent of `fnv64`'s
@@ -846,23 +850,28 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
             Err(e) => direct_fallback("CS", &e),
         }
     }
+    let mut edited = false;
     if let Some([r, g, b]) = (stage == Stage::Pixel).then(|| debug_color(blob)).flatten() {
         t.hlsl = t.hlsl.replacen("    return xo;\n}", &format!("    xo.t0 = float4({r:.3}, {g:.3}, {b:.3}, 1.0);\n    return xo;\n}}"), 1);
+        edited = true;
     }
     // `XCL_DEBUG_LOD0=hash,…`: those pixel shaders sample at LOD 0 instead of with implicit
     // derivatives – tells derivative (helper lane) trouble apart from the rest
     if stage == Stage::Pixel && std::env::var("XCL_DEBUG_LOD0").is_ok_and(|v| v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).any(|h| h == crate::gpu::shader::fnv64(blob))) {
         t.hlsl = sample_at_lod0(&t.hlsl);
+        edited = true;
     }
     // `XCL_DEBUG_PS_SUB=hash:from=>to||from=>to…` (one pixel shader): every `from` in its HLSL
     // becomes `to`
     if let Some(v) = (stage == Stage::Pixel).then(|| std::env::var("XCL_DEBUG_PS_SUB").ok()).flatten() {
         if let Some(subs) = debug_subs(&v, crate::gpu::shader::fnv64(blob)) {
             apply_debug_subs(&mut t.hlsl, &subs, "XCL_DEBUG_PS_SUB");
+            edited = true;
         }
     }
     if let Some(subs) = &cs_subs {
         apply_debug_subs(&mut t.hlsl, subs, "XCL_DEBUG_CS_SUB");
+        edited = true;
     }
     // `XCL_DEBUG_PS_EXPR=hash:expression` (one pixel shader): its target 0 gets that HLSL
     // expression, e.g. `float4(xi.a1.rgb, 1)` – an input or a register made visible
@@ -871,8 +880,13 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
         (u64::from_str_radix(h.trim(), 16).ok()? == crate::gpu::shader::fnv64(blob)).then(|| e.to_string())
     }) {
         t.hlsl = t.hlsl.replacen("    if (!xcl_live) discard;\n    return xo;\n}", &format!("    xo.t0 = {expr};\n    return xo;\n}}"), 1);
+        edited = true;
     }
-    let dxil = dxc::compile_cached(&t.hlsl, "main", profile)?.0;
+    let dxil = if edited {
+        dxc::compile_cached_in(&dxc::cache_dir(), &t.hlsl, "main", profile)
+    } else {
+        dxc::compile_cached(&t.hlsl, "main", profile)
+    }?.0;
     if stage == Stage::Compute {
         note_compute_path(blob, if cs_subs.is_some() { "HLSL, with XCL_DEBUG_CS_SUB" } else { "HLSL" });
     }

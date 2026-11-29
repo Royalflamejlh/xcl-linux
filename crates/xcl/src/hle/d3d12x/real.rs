@@ -993,6 +993,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
             }
             for (adapter, desc) in list {
                 if let Ok(dev) = crate::gpu::agility::create_device(&adapter, D3D_FEATURE_LEVEL_12_0) {
+                    super::gpu_awake::start(&dev, desc.VendorId);
                     device = Some(dev);
                     vendor = desc.VendorId;
                     name = format!("{} ({} MiB VRAM)", crate::gpu::adapter::name(&desc), desc.DedicatedVideoMemory >> 20);
@@ -1021,7 +1022,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         }
         open_uma(&device, allow_driver_remap);
         super::device_x::probe_dynamic_depth_bias(&device);
-        crate::shaders::pipeline_library::activate(&device);
+        crate::shaders::pipeline_library::activate(&device)?;
         probe_logic_op(&device);
         let raw = device.into_raw(); // one reference kept for the process lifetime
         adopt(raw, Kind::Device);
@@ -2529,6 +2530,7 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             super::small_tex::gone(this as usize);
         }
         super::depth_uav::forget(this as usize);
+        super::barrier_groups::forget(this as usize);
         let final_state = super::title_textures::forget(this as usize);
         super::lut3d::forget(this as usize);
         if !had_private_data {
@@ -6323,7 +6325,7 @@ pub(crate) mod driver_cache {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// builds shorter than this are not worth a file
-    const KEEP: std::time::Duration = std::time::Duration::from_millis(250);
+    const KEEP: std::time::Duration = std::time::Duration::from_millis(50);
     /// … of a compute pipeline: one not kept is compiled again in every run, at its first bind,
     /// often on one of the title's threads (a retail title's thread spent 228 ms on a 4 KB
     /// program that no file was kept for)
@@ -7001,13 +7003,13 @@ pub(crate) mod driver_cache {
             assert_eq!(std::fs::read(&target).unwrap(), b"not the cache entry");
         }
 
-        /// A compute build of 20 ms or more keeps its file (it was 250 ms, as for the others, and
-        /// `XCL_PSO_DISK_CACHE_MIN_MS` did not reach it); the switch chooses for both.
+        /// A compute build of 20 ms or more keeps its file; other pipelines use 50 ms. The
+        /// `XCL_PSO_DISK_CACHE_MIN_MS` switch chooses for both.
         #[test]
         fn a_compute_build_of_a_tenth_of_a_second_keeps_its_file() {
             let ms = std::time::Duration::from_millis;
             assert_eq!(keep_threshold_of(None, COMPUTE_KEEP), ms(20));
-            assert_eq!(keep_threshold_of(None, KEEP), ms(250), "the others' as before");
+            assert_eq!(keep_threshold_of(None, KEEP), ms(50));
             assert_eq!(keep_threshold_of(Some(" 100 "), COMPUTE_KEEP), ms(100));
             assert_eq!(keep_threshold_of(Some("0"), KEEP), ms(0));
             assert_eq!(keep_threshold_of(Some("soon"), COMPUTE_KEEP), ms(20));
@@ -9223,16 +9225,21 @@ fn driver_identity(device: *mut c_void) -> Option<u64> {
     *ids.entry(key).or_insert_with(|| unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
         let adapter: IDXGIAdapter = factory.EnumAdapterByLuid(luid).ok()?;
-        let desc = adapter.GetDesc().ok()?;
-        let version = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok()?;
-        let mut h = Fnv64::new();
-        h.u32(desc.VendorId);
-        h.u32(desc.DeviceId);
-        h.u32(desc.SubSysId);
-        h.u32(desc.Revision);
-        h.u64(version as u64);
-        Some(h.finish())
+        preparation_adapter_identity(&adapter)
     })
+}
+
+fn preparation_adapter_identity(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter) -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::*;
+    let desc = unsafe { adapter.GetDesc().ok()? };
+    let version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok()? };
+    let mut h = Fnv64::new();
+    h.u32(desc.VendorId);
+    h.u32(desc.DeviceId);
+    h.u32(desc.SubSysId);
+    h.u32(desc.Revision);
+    h.u64(version as u64);
+    Some(h.finish())
 }
 
 /// Bitmask of render targets 0..8 whose D3D12 format has 32-bit per-channel components.
@@ -9271,6 +9278,21 @@ fn two_pass_ps(ps: Option<&[u8]>, split_wave64: bool, rt32_mask: u8) -> Result<(
 
 pub(crate) fn preparation_driver_identity(dev: &ID3D12Device) -> Option<u64> {
     driver_identity(dev.as_raw())
+}
+
+pub(crate) fn preparation_driver_identity_for_adapter(configured: &str) -> Option<u64> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::*;
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let selector = crate::gpu::adapter::Selector::from_env_or(configured);
+        let adapter: IDXGIAdapter = if selector == crate::gpu::adapter::Selector::Warp {
+            factory.EnumWarpAdapter().ok()?
+        } else {
+            crate::gpu::adapter::candidates(&factory, &selector).into_iter().next()?.0.cast().ok()?
+        };
+        preparation_adapter_identity(&adapter)
+    }
 }
 
 /// Create the mesh pipeline (RS and shaders already in the stream) and its compute pass.
@@ -11826,6 +11848,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
         stop_if_device_removed();
         return;
     }
+    super::gpu_awake::note_activity();
     super::capture::submit(this, std::slice::from_raw_parts(lists, n as usize));
     crate::stall::note_submitter();
     // from here to the end: XCL's uploads and tile mappings before the lists, then the driver's

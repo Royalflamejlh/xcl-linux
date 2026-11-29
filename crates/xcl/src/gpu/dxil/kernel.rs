@@ -346,12 +346,14 @@ fn translate_on_this_thread(
         }
         Entry::Compute(cs) => {
             let (tid, gtid) = lw.setup_lanes_compute(cs.threads, uses_lds);
+            lw.safe_barrier_init();
             if split && !uses_lds && cs.threads == [64, 1, 1] { split_tid = Some(tid); }
             group_runs = Some(compute_init(&mut lw, cs, tid, gtid));
             cs.threads
         }
         Entry::Mesh(ms) => {
             let (tid, _) = lw.setup_lanes_compute([ms.threads, 1, 1], uses_lds);
+            lw.safe_barrier_init();
             mesh_init(&mut lw, ms, tid, io);
             [ms.threads, 1, 1]
         }
@@ -578,6 +580,7 @@ fn translate_on_this_thread(
     let tail = lw.block(Some(1));
     lw.br(tail);
     lw.s.m.set_block(tail);
+    lw.safe_barrier_exit();
     if let (Some(res), true) = (res, kernel) {
         store_registers(&mut lw, res);
     }
@@ -696,11 +699,23 @@ impl Lw {
             track_frexp_denorm: crate::gpu::recomp::emit::tracks_frexp_f32_denorm(insts),
             has_f64_round_op: false,
             img_writes: crate::gpu::recomp::emit::image_write_srsrcs(insts),
+            max_vgpr: insts
+                .iter()
+                .flat_map(|d| {
+                    let (r, w) = crate::gpu::rdna2::vgpr_uses(d);
+                    r.into_iter().chain(w)
+                })
+                .filter(|&v| v < 256)
+                .max()
+                .unwrap_or(0),
             exec_cache: HashMap::new(),
+            compact_blk_pc: None,
+            compact_lit: None,
             xs: None,
             xw: None,
             xc: None,
             barrier_waves: None,
+            safe_bar: None,
             waves: 1,
             cw: z,
             xn: z,
@@ -781,7 +796,11 @@ impl Lw {
                 _ => Partner::Spin,
             };
         }
-        lw.setup_storage(uses_lds, if split { slot } else { 1 });
+        let has_s_barrier = insts.iter().any(|d| d.inst.name == "S_BARRIER");
+        let safe_bar = lw.barrier_waves.is_some_and(|w| w > 1)
+            && has_s_barrier
+            && crate::gpu::recomp::emit::safe_barrier_wanted();
+        lw.setup_storage(uses_lds, if split { slot } else { 1 }, safe_bar);
         lw
     }
 
