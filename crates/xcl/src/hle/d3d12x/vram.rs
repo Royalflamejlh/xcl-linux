@@ -1730,6 +1730,9 @@ struct Pages {
     scratch_flags: Vec<D3D12_TILE_RANGE_FLAGS>,
     scratch_offsets: Vec<u32>,
     scratch_counts: Vec<u32>,
+    /// the first transitions of cast-list writers (`settle`): the list and its allocator, kept
+    /// until the fence passes the value signalled after them
+    settling: Vec<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
 }
 
 // D3D12 objects are free-threaded
@@ -1876,6 +1879,7 @@ impl Pages {
             scratch_flags: Vec::new(),
             scratch_offsets: Vec::new(),
             scratch_counts: Vec::new(),
+            settling: Vec::new(),
         })
     }
 
@@ -1953,6 +1957,35 @@ impl Pages {
         }
         self.value += 1;
         let _ = super::real::native_queue_signal(&self.queue, &self.fence, self.value);
+    }
+
+    /// Move the cast-list writer `res`, made in COMMON (`cast_list`), to the title's initial state
+    /// `state` on this queue: every title queue waits for its fence before its work
+    /// (`before_execute`), so the title finds the texture where it made it. False: not sent.
+    unsafe fn settle(&mut self, dev: &ID3D12Device, res: &ID3D12Resource, state: u32) -> bool {
+        let done = self.fence.GetCompletedValue();
+        self.settling.retain(|(v, _, _)| *v > done);
+        let Ok(alloc) = dev.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT) else { return false };
+        let Ok(list) = dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) else { return false };
+        let b = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::transmute_copy(res),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COMMON,
+                    StateAfter: D3D12_RESOURCE_STATES(state as i32),
+                }),
+            },
+        };
+        list.ResourceBarrier(&[b]);
+        let Ok(l) = list.Close().and_then(|_| list.cast::<ID3D12CommandList>()) else { return false };
+        super::real::native_queue_execute(&self.queue, &l);
+        self.value += 1;
+        let _ = super::real::native_queue_signal(&self.queue, &self.fence, self.value);
+        self.settling.push((self.value, alloc, list));
+        true
     }
 
     /// Unmap every tile of `res` (`D3D12_TILE_RANGE_FLAG_NULL`) so its unshared tiles can return
@@ -2339,6 +2372,8 @@ unsafe fn place_on_pages(
     let recycle_key = (!require_aligned && clear.is_null() && tiled.Flags.0 == 0 && reserved_pool_enabled())
         .then(|| ReservedKey::from_desc(&tiled, state));
     let mut pooled = None;
+    // (GPU-owned only: sampled ones are pooled by description and state, `recycle_key`)
+    let mut cast = if require_aligned { super::cast_list::for_writer(dev, desc) } else { None };
     let is_reservable = {
         let mut g = PAGES.lock().unwrap();
         let pages = g.entry(dev_key).or_insert_with(|| Pages::new(dev)).as_mut()?;
@@ -2378,6 +2413,25 @@ unsafe fn place_on_pages(
             (hr, None)
         }
     } else {
+        // a written texture read in another format at its address: one texture, by its cast list
+        if let Some(casts) = cast.as_ref() {
+            let hr = super::real::dev_create_reserved_resource2(this, &tiled as *const _ as usize, D3D12_BARRIER_LAYOUT_COMMON.0 as u32, clear as usize, casts, riid, ppv);
+            if hr >= 0 && !(*ppv).is_null() {
+                (hr, None)
+            } else {
+                static REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    crate::xlog_warn!("D3D12.X: cast lists: CreateReservedResource2 of a {}x{} format {} texture with formats {casts:?}: {hr:#x}; made without", desc.Width, desc.Height, desc.Format.0);
+                }
+                cast = None;
+                let hr = super::real::dev_create_reserved_resource(this, &tiled as *const _ as usize, state as usize, clear as usize, riid, ppv);
+                if hr < 0 || (*ppv).is_null() {
+                    log(&format!("{hr:#x}"));
+                    return None;
+                }
+                (hr, None)
+            }
+        } else {
         // CreateReservedResource and GetResourceTiling do not touch `PAGES`; keep them outside the
         // lock so concurrent streaming threads, `before_execute`, and `page_bytes` do not serialize.
         let hr = super::real::dev_create_reserved_resource(this, &tiled as *const _ as usize, state as usize, clear as usize, riid, ppv);
@@ -2386,6 +2440,7 @@ unsafe fn place_on_pages(
             return None;
         }
         (hr, None)
+        }
     };
     let raw = *ppv;
     let res = ID3D12Resource::from_raw_borrowed(&raw)?;
@@ -2434,6 +2489,11 @@ unsafe fn place_on_pages(
                 pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels, recycle: recycle_key });
                 true
             } else if let Some((used, used_extra)) = pages.bind(dev, res, va, console_bytes, total) {
+                // (a cast-list writer, made in COMMON, to the title's initial state)
+                let s = super::cast_list::read_state(state);
+                if cast.is_some() && s != 0 && !pages.settle(dev, res, s) {
+                    crate::xlog_warn!("D3D12.X: cast lists: the texture at {va:#x} could not be moved to its initial state {s:#x}: it stays in COMMON");
+                }
                 record_texel_insert(&texels);
                 pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels, recycle: recycle_key });
                 true
@@ -2450,6 +2510,9 @@ unsafe fn place_on_pages(
         return None;
     }
     PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(raw as usize);
+    if let Some(casts) = cast {
+        super::cast_list::made(dev_key, raw as usize, va, desc, casts);
+    }
     let (first, own) = owned_pages(va, console_bytes, total as usize).unwrap_or((va, 0));
     let kind = if gpu_owned(desc.Flags.0 as u32) { super::placements::Kind::Target } else { super::placements::Kind::Sampled };
     // (the older targets it supersedes leave the shared pages once the work before is done)

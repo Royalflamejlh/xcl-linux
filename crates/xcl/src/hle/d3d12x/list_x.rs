@@ -6440,6 +6440,12 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
                 b[5] &= !BUFFER_ONLY_STATES;
                 b[6] &= !BUFFER_ONLY_STATES;
             }
+            // (a texture made with a cast list, and so with a barrier layout: its read-only
+            // states are COMMON, `cast_list::read_state`; both sides, so every list agrees)
+            if super::cast_list::is_writer((b[2] as u64 | (b[3] as u64) << 32) as usize) {
+                b[5] = super::cast_list::read_state(b[5]);
+                b[6] = super::cast_list::read_state(b[6]);
+            }
             if b[5] == b[6] {
                 continue;
             }
