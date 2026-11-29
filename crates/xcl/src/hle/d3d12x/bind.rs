@@ -3144,6 +3144,7 @@ unsafe fn emit_native_mesh_stage(this: *mut c_void, list: &ID3D12GraphicsCommand
 /// both passes find a group's record by `gid.x` alone. With a count buffer (u0 dword 7 set: the
 /// count at dword 8's byte offset in u4), the commands past its count get no groups: they are run
 /// one by one (`two_pass_steps`), so without one.
+/// Native mesh uses `split = 0`: keep valid dimensions and zero unsafe or inactive arguments.
 pub(super) const SCALE_ARGS_HLSL: &str = r#"RWByteAddressBuffer io : register(u0);
 RWByteAddressBuffer fb : register(u1);
 RWByteAddressBuffer src : register(u2);
@@ -3168,18 +3169,18 @@ void main(uint tid : SV_DispatchThreadID) {
         raw_n = min(g.x, lim);
         raw_n = g.y > lim / raw_n ? lim : raw_n * g.y;
         raw_n = g.z > lim / raw_n ? lim : raw_n * g.z;
-        n = min(raw_n, cap);
+        n = split == 0u && (any(g > 65535u) || raw_n > cap) ? 0u : min(raw_n, cap);
     }
     uint fb_slot = io.Load(36);
     if (fb_slot != 0u) {
         uint prev;
-        if (raw_n > cap) {
+        if (raw_n > n) {
             fb.InterlockedAdd(0u, 1u);
-            fb.InterlockedAdd(4u, raw_n - cap);
+            fb.InterlockedAdd(4u, raw_n - n);
         }
         fb.InterlockedMax((fb_slot + 1u) * 4u, raw_n + 1u, prev);
     }
-    dst.Store3(d + offset, uint3(n, 1u, 1u));
+    dst.Store3(d + offset, split == 0u && n != 0u ? g : uint3(n, 1u, 1u));
     dst.Store3(m + offset, uint3(n * split, 1u, 1u));
 }
 "#;
@@ -3439,7 +3440,7 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
                 let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
                 flush_two_pass(this, RunEnd::Draw);
                 emit_native_mesh_stage(this, list, &stage, raw_pso);
-                let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::Draw, [x, y, z]);
+                let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::NativeMesh, [x, y, z]);
                 pc_dm(this, x, y, z);
                 super::gpu_profile::end(this, t);
                 mesh_work(this, super::targets::RAN);
@@ -3707,18 +3708,26 @@ unsafe fn execute_indirect_snapshot(
             if let (Some((src, _)), Some(count_source), Some(list), Some(stage)) =
                 (src, count_source, ID3D12GraphicsCommandList::from_raw_borrowed(&this), native_mesh_stage(this, pso, &tp))
             {
+                let (fb_dev, fb_va, fb_slot) = super::real::list_device(this).and_then(|dev| {
+                    prepare_indirect_feedback(&dev, stage.pso)
+                        .map(|(va, slot, _)| (dev.as_raw() as usize, Some(va), slot))
+                }).unwrap_or_default();
                 flush_two_pass(this, RunEnd::Draw);
                 let batch = two_pass_batch();
-                if let Ok((scaled, at)) = make_scaled_args_buffer(this, list, src, count_source, max, msig.byte_stride, msig.mesh_offset, 1, 65535, batch, None, 0, true) {
+                let cap = 1 << 22;
+                if let Ok((scaled, at)) = make_scaled_args_buffer(this, list, src, count_source, max, msig.byte_stride, msig.mesh_offset, 0, cap, batch, fb_va, fb_slot, true) {
+                    if fb_slot != 0 {
+                        with(this, |s| s.fb_uses.push((fb_dev, fb_slot, cap)));
+                        track_two_pass_list(this as usize);
+                    }
                     emit_native_mesh_stage(this, list, &stage, raw_pso);
-                    let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::IndirectDraw, [max, 0, 0]);
+                    let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::IndirectNativeMesh, [max, 0, 0]);
                     fresh_indirect_arguments(this, || pc(this, sig, max, scaled.as_raw() as usize, at, count_buf, count_off));
                     super::gpu_profile::end(this, t);
                     if !batch {
                         emit_transition(list, &scaled, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
                     }
                     mesh_work(this, super::targets::RAN);
-                    super::watch::note(raw_pso, super::watch::INDIRECT_MESH, [max, 0, 0]);
                     count(DRAWS);
                     return;
                 }
@@ -8165,6 +8174,13 @@ void main(uint t : SV_GroupIndex) {
         let Some((compute, mesh)) = scale_args(&commands, 3, 1000) else { return };
         assert_eq!(compute, [[1, 2, 1, 1], [2, 24, 1, 1], [3, 1000, 1, 1], [4, 0, 1, 1], [5, 1000, 1, 1], [6, 1000, 1, 1], [7, 1000, 1, 1], [8, 0, 1, 1]]);
         assert_eq!(mesh, [[1, 6, 1, 1], [2, 72, 1, 1], [3, 3000, 1, 1], [4, 0, 1, 1], [5, 3000, 1, 1], [6, 3000, 1, 1], [7, 3000, 1, 1], [8, 0, 1, 1]]);
+    }
+
+    #[test]
+    fn gpu_native_mesh_indirect_preserves_legal_dimensions() {
+        let commands = [[1, 300, 300, 1], [2, 65_536, 1, 1], [3, 4096, 4096, 1], [4, 2, 3, 4]];
+        let Some((mesh, _)) = scale_args_counted(&commands, 0, 1 << 22, Some(3)) else { return };
+        assert_eq!(mesh, [[1, 300, 300, 1], [2, 0, 1, 1], [3, 0, 1, 1], [4, 0, 1, 1]]);
     }
 
     /// Freed two-pass buffers are kept, many of one size too (a frame of recordings hands back
