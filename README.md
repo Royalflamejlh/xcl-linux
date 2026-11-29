@@ -399,6 +399,7 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   console shaders' hashes (`cs`, `vs` / `ps`, `ms` / `ps`, `vs` / `gs` / `ps`).
 - `XCL_TEXTURE_LEVEL_PAGES=1` gives sampled title textures backing as their mip levels stream in.
   Zero-filled mip uploads in a batch share one staging span and still clear any mapped tiles.
+- Reserved sampled textures are recycled for reuse (at most 512 idle per device, matched by exact description and uniform state, with tiles unmapped while parked); `XCL_RESERVED_POOL=0` turns this off.
 - `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` enables parallel CPU decompression for file-backed zlib
   requests with virtual destinations. Defaults: four workers and a shared 32 MiB staging budget
   (`XCL_DSTORAGE_WORKERS`, `XCL_DSTORAGE_MEMORY_BUDGET_MIB`). Requests retire in queue order.
