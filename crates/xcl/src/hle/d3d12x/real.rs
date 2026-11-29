@@ -1674,6 +1674,9 @@ fn console_slots(kind: Kind) -> Vec<(usize, usize)> {
                 // the newer layout's (called before anything tells the layouts apart)
                 (131, l::flush_cache_range_x as usize),
                 (132, l::flush_cache_range_x as usize),
+                (137, l::write32_bottom_2x as usize),
+                (138, l::write64_bottom_2x as usize),
+                (140, l::resource_barrier_ext_x as usize),
                 // console compute/BVH builder extensions (`XboxBvhBuilder.dll`)
                 (146, l::uav_barrier_x as usize),
                 (148, b::allocate_upload_memory as usize),
@@ -12789,6 +12792,18 @@ mod readback_routing_tests {
         let slots = console_slots(Kind::CommandList);
         assert!(slots.contains(&(53, l::clear_uav_uint_x as usize)));
         assert!(slots.contains(&(54, l::clear_uav_float_x as usize)));
+    }
+
+    /// Newer console command-list sync / BOP-write / ResourceBarrierX slots are hooked.
+    #[test]
+    fn console_slots_hook_sync_bop2x_and_resource_barrier_x() {
+        use super::super::list_x as l;
+        let slots = console_slots(Kind::CommandList);
+        assert!(slots.contains(&(131, l::flush_cache_range_x as usize)));
+        assert!(slots.contains(&(132, l::flush_cache_range_x as usize)));
+        assert!(slots.contains(&(137, l::write32_bottom_2x as usize)));
+        assert!(slots.contains(&(138, l::write64_bottom_2x as usize)));
+        assert!(slots.contains(&(140, l::resource_barrier_ext_x as usize)));
     }
 
     /// Bug #6: `Kind::DmaList` must install `cl_release` so releasing a DMA command list removes
