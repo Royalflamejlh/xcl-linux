@@ -332,7 +332,7 @@ fn note_readable(first: usize, last: usize) {
 
 /// `readable` asked of the system: the working set first, `VirtualQuery` when it cannot say.
 fn readable_asked(p: usize, end: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+    use crate::hle::vm_stats::os::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
     if let Some(answer) = pages_readable(p, end) {
         return answer;
     }
@@ -362,9 +362,10 @@ fn readable_asked(p: usize, end: usize) -> bool {
 /// byte of it): a committed one is then resident, as the caller's reads would make it, any other
 /// is not readable.
 fn pages_readable(p: usize, end: usize) -> Option<bool> {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use crate::hle::vm_stats::os::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_NOACCESS};
-    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use crate::hle::vm_stats::os::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const SMALL: usize = 16;
     const BATCH: usize = 512;

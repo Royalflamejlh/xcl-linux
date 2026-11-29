@@ -276,7 +276,8 @@ fn is_writable_protect(protect: u32) -> bool {
 /// `None` so `writable` can inspect the virtual-memory regions without touching the pages.
 fn resident_and_writable(p: usize, end: usize) -> Option<bool> {
     use windows_sys::Win32::System::Memory::PAGE_GUARD;
-    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use crate::hle::vm_stats::os::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION;
     const MAX_PAGES: usize = 16;
     let first = p >> 12;
     let pages = ((end - 1) >> 12) - first + 1;
@@ -308,7 +309,7 @@ fn resident_and_writable(p: usize, end: usize) -> Option<bool> {
 
 /// Whether `[p, p + len)` is committed, unguarded and writable without touching any page.
 fn writable(p: usize, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD};
+    use crate::hle::vm_stats::os::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD};
     if p == 0 || len == 0 || len > 256 << 20 {
         return false;
     }

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation as fnd;
 use windows_sys::Win32::System::LibraryLoader as ll;
-use windows_sys::Win32::System::Memory as mem;
+use crate::hle::vm_stats::os as mem;
 use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
 use windows_sys::Win32::System::Threading as thr;
 
@@ -2407,7 +2407,7 @@ fn committed_page_in(a: usize, run: &mut StateRun) -> bool {
     // walks the page table to the end of the committed range the page is in (gigabytes of
     // homes: 0.25 ms a page, and a scatter of pages from their homes grew with its square).
     let mut ws = windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: a as *mut c_void, ..Default::default() };
-    if unsafe { windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx(thr::GetCurrentProcess(), &mut ws as *mut _ as *mut c_void, std::mem::size_of_val(&ws) as u32) } != 0
+    if unsafe { mem::K32QueryWorkingSetEx(thr::GetCurrentProcess(), &mut ws as *mut _ as *mut c_void, std::mem::size_of_val(&ws) as u32) } != 0
         && unsafe { ws.VirtualAttributes.Flags } & 1 != 0
     {
         return true;
