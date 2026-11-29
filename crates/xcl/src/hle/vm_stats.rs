@@ -65,16 +65,29 @@ fn site_slot(table: &[Site], key: u64) -> Option<&Site> {
 }
 
 /// The `n` sites of `table` that took the longest since the last call, each with its [calls, ns,
-/// cycles, bytes], longest first; the sums are taken (set to 0).
+/// cycles, bytes], longest first; the sums are taken (set to 0). One call site can have more than
+/// one `Location` (a copy in each codegen unit its function is inlined into): their sums are added
+/// up under the first, so the site is not split across lines nor pushed out of the top.
 fn take_top(table: &[Site], n: usize) -> Vec<(u64, [u64; 4])> {
-    let mut all: Vec<(u64, [u64; 4])> = table
-        .iter()
-        .filter_map(|s| {
-            let key = s.key.load(Ordering::Relaxed);
-            (key != 0).then(|| (key, std::array::from_fn(|i| s.sums[i].swap(0, Ordering::Relaxed))))
-        })
-        .filter(|(_, v)| v[0] > 0)
-        .collect();
+    let place = |key: u64| {
+        let (at, role, kind) = site_of(key);
+        (at.file(), at.line(), at.column(), role, kind)
+    };
+    let mut all: Vec<(u64, [u64; 4])> = Vec::new();
+    for s in table {
+        let key = s.key.load(Ordering::Relaxed);
+        if key == 0 {
+            continue;
+        }
+        let v: [u64; 4] = std::array::from_fn(|i| s.sums[i].swap(0, Ordering::Relaxed));
+        if v[0] == 0 {
+            continue;
+        }
+        match all.iter_mut().find(|(k, _)| place(*k) == place(key)) {
+            Some((_, sums)) => sums.iter_mut().zip(v).for_each(|(a, b)| *a += b),
+            None => all.push((key, v)),
+        }
+    }
     all.sort_by(|a, b| b.1[1].cmp(&a.1[1]).then(b.1[0].cmp(&a.1[0])));
     all.truncate(n);
     all
@@ -283,5 +296,24 @@ mod tests {
         let top: Vec<(usize, u64)> = take_top(&t, 2).into_iter().map(|(k, s)| (site_of(k).1, s[1])).collect();
         assert_eq!(top, [(0, 30), (2, 20)]);
         assert!(take_top(&t, 10).is_empty());
+    }
+
+    /// Two `Location`s of one call site (copies in two codegen units) are one site in the top.
+    #[test]
+    fn copies_of_a_location_are_one_site() {
+        let t = table();
+        let at = Location::caller();
+        let copy: &'static Location<'static> = Box::leak(Box::new(*at));
+        assert!(!std::ptr::eq(at, copy));
+        for (loc, ns) in [(at, 30u64), (copy, 25)] {
+            let s = site_slot(&t, site_key(loc, 0, Kind::Query)).unwrap();
+            s.sums[0].store(1, Ordering::Relaxed);
+            s.sums[1].store(ns, Ordering::Relaxed);
+        }
+        let other = site_slot(&t, site_key(at, 1, Kind::Query)).unwrap();
+        other.sums[0].store(1, Ordering::Relaxed);
+        other.sums[1].store(40, Ordering::Relaxed);
+        let top: Vec<(usize, [u64; 2])> = take_top(&t, 10).into_iter().map(|(k, s)| (site_of(k).1, [s[0], s[1]])).collect();
+        assert_eq!(top, [(0, [2, 55]), (1, [1, 40])]);
     }
 }
