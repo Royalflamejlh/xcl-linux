@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(progress.done.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(progress.total.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(!dir.join(RECEIPT).exists(), "migration waits for the runtime device to validate both libraries");
-        super::super::pipeline_library::activate(&pipelines.dev).unwrap();
+        super::super::pipeline_library::activate(&pipelines.dev);
         assert!(dir.join(RECEIPT).exists(), "runtime validation commits the migrated receipt");
         assert!(super::super::pipeline_library::load_compute("fixture.pso", &desc).is_some());
         assert!(super::super::pipeline_library::load_compute("missing.pso", &desc).is_none());

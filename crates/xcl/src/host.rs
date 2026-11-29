@@ -286,7 +286,11 @@ pub fn host_main(boot_path: &Path) -> i32 {
     }
     crate::eh::install_crash_handler();
     crate::eh::start_probes();
-    crate::hle::d3d12x::backend_before_guest();
+    if let Err(e) = crate::hle::d3d12x::backend_before_guest() {
+        crate::xlog_error!("D3D12.X: title launch stopped: {e}");
+        crate::report::write_final(Some(format!("D3D12.X: {e}")));
+        return 0x7C1_0003;
+    }
     HOST_MODE.store(true, Ordering::Release);
 
     // `XCL_RUN_SECONDS=n`: the title ends itself after n seconds – the GPU drained, the log and

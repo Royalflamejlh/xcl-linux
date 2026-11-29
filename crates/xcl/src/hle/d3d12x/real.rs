@@ -1022,7 +1022,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         }
         open_uma(&device, allow_driver_remap);
         super::device_x::probe_dynamic_depth_bias(&device);
-        crate::shaders::pipeline_library::activate(&device)?;
+        crate::shaders::pipeline_library::activate(&device);
         probe_logic_op(&device);
         let raw = device.into_raw(); // one reference kept for the process lifetime
         adopt(raw, Kind::Device);
