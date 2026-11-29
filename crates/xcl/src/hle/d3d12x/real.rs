@@ -993,6 +993,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
             }
             for (adapter, desc) in list {
                 if let Ok(dev) = crate::gpu::agility::create_device(&adapter, D3D_FEATURE_LEVEL_12_0) {
+                    super::gpu_awake::start(&dev, desc.VendorId);
                     device = Some(dev);
                     vendor = desc.VendorId;
                     name = format!("{} ({} MiB VRAM)", crate::gpu::adapter::name(&desc), desc.DedicatedVideoMemory >> 20);
@@ -2811,6 +2812,7 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             super::small_tex::gone(this as usize);
         }
         super::depth_uav::forget(this as usize);
+        super::barrier_groups::forget(this as usize);
         let final_state = super::title_textures::forget(this as usize);
         super::lut3d::forget(this as usize);
         if !had_private_data {
@@ -12351,6 +12353,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
         stop_if_device_removed();
         return;
     }
+    super::gpu_awake::note_activity();
     super::capture::submit(this, std::slice::from_raw_parts(lists, n as usize));
     crate::stall::note_submitter();
     // from here to the end: XCL's uploads and tile mappings before the lists, then the driver's

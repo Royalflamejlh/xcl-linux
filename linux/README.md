@@ -17,7 +17,7 @@ so its merge brings `main` up to `f9a0cb80`.
 program's `ExecuteIndirect` now runs its pieces only once its indirect set (pieces and whole form on the CBV root, built on
 one background thread) is ready; until then it runs the whole form, built on the title's thread (#2404 ran the pieces
 without it). #751's commit has been in `main` since #2844 (`fa671a2f`), so it leaves the table too.
-`main` `1bd9cee1` (2026-11-29, with #3203: `nvidia-dev` merged into `main`) is merged on top of that. `main` now has
+`main` `53e85fb1` (2026-11-29, with #3203: `nvidia-dev` merged into `main`) is merged on top of that. `main` now has
 #1599, #2082, #1803 and #3090, and its own forms of #688 (`3842807a`), #3091 (`7e242379`) and the stack's
 multidimensional-groups commit (`daae0330`, the change of #3189), so those leave the table. It has #684's
 `CopyFromSubresource` argument fix in its own form (`adccb7d8`); #684's destination guard stays. It has an earlier
