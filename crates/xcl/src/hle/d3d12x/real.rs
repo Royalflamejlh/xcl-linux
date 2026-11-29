@@ -6644,9 +6644,11 @@ pub(crate) mod driver_cache {
         took >= min || keep_fixtures()
     }
 
-    /// The blob files are kept under this many bytes (`XCL_PSO_DISK_CACHE_MAX_MB`; 0: no cap).
-    /// Nothing else ever removed them: every driver, adapter and title change left its files.
-    const MAX_BYTES: u64 = 2048 << 20;
+    // The blob files can be kept under a size (`XCL_PSO_DISK_CACHE_MAX_MB`, `max_bytes`): nothing
+    // else ever removed them, and every driver, adapter and title change left its files. No cap
+    // unless asked: a title's own set can be larger than any default (a retail title's was
+    // 3.1 GB, with most of its pipelines still to build), and a cap under it removes blobs the
+    // title goes on to use, so their pipelines are compiled again.
     /// A file read again is marked used (its last access time: the sweep orders by `last_used`)
     /// at most this often. Not its last write time: `warm_replay` checks that one.
     const TOUCH_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
@@ -6656,12 +6658,11 @@ pub(crate) mod driver_cache {
         *MAX.get_or_init(|| max_bytes_of(std::env::var("XCL_PSO_DISK_CACHE_MAX_MB").ok().as_deref()))
     }
 
-    /// The cap from the environment in MiB (unset or not a number: `MAX_BYTES`; 0: none).
+    /// The cap from the environment in MiB (unset, not a number or 0: none).
     fn max_bytes_of(v: Option<&str>) -> Option<u64> {
         match v.and_then(|v| v.trim().parse::<u64>().ok()) {
-            Some(0) => None,
+            Some(0) | None => None,
             Some(mib) => Some(mib.saturating_mul(1 << 20)),
-            None => Some(MAX_BYTES),
         }
     }
 
@@ -6813,8 +6814,8 @@ pub(crate) mod driver_cache {
 
         #[test]
         fn the_disk_cap_comes_from_the_environment() {
-            assert_eq!(max_bytes_of(None), Some(MAX_BYTES));
-            assert_eq!(max_bytes_of(Some("soon")), Some(MAX_BYTES));
+            assert_eq!(max_bytes_of(None), None, "unset: no cap");
+            assert_eq!(max_bytes_of(Some("soon")), None);
             assert_eq!(max_bytes_of(Some(" 64 ")), Some(64 << 20));
             assert_eq!(max_bytes_of(Some("0")), None, "0: no cap");
         }
