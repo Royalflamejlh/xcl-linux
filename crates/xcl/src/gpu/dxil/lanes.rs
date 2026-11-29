@@ -4,12 +4,15 @@
 //! value built with `WaveActiveBallot`; a lane tests its own bit
 //! ([`Lw::lanebit`], cached per block). In the split form (a wave64 console
 //! program on a GPU with 32-lane waves only, `docs/wave64-on-wave32.md`) the
-//! two hardware halves of the console wave are the whole thread group and
-//! meet at a group barrier to exchange one word each: ballot words and
-//! `v_readlane` values. Lane reads the ISA keeps inside a 32-lane half (DPP,
-//! `ds_swizzle`, permlane) need no exchange.
+//! two hardware halves of a console wave exchange one word each: ballot words
+//! and `v_readlane` values. Those of a compute or mesh group meet through
+//! bounded groupshared counters (`Partner::Spin`), however many console waves
+//! it has; only the ES phase of a geometry pass (direct only with
+//! `XCL_SAFE_BARRIER=0`) and the tests' kernel form meet at a group barrier.
+//! Lane reads the ISA keeps inside a 32-lane half (DPP, `ds_swizzle`,
+//! permlane) need no exchange.
 
-use super::lower::{Lw, Partner};
+use super::lower::{Lw, Partner, VAR_XLW};
 use super::module::{BinOp, Pred, RmwOp, Value};
 use super::ops::barrier;
 
@@ -39,7 +42,7 @@ impl Lw {
         } else if self.split {
             let w = self.s.groupshared("xcl_xw", i32, 1);
             self.xw = Some((w, 0));
-            if self.waves > 1 {
+            if self.waves > 1 || self.partner == Partner::Spin {
                 let x = self.s.groupshared("xcl_xs", i32, (4 * self.xslot * self.waves) as u64);
                 self.xs = Some((x, 0));
                 let c = self.s.groupshared("xcl_xc", i32, 2 * self.waves as u64);
@@ -180,6 +183,10 @@ impl Lw {
 
     /// This lane's bit of the mask (lo, hi), cached per block.
     pub fn lanebit(&mut self, lo: Value, hi: Value) -> Value {
+        // the launch EXEC once the lanes outside it have left: set in every lane still here
+        if self.live_exec == Some((lo, hi)) {
+            return self.b(true);
+        }
         let key = (self.cur(), lo, hi);
         if let Some(&v) = self.exec_cache.get(&key) {
             return v;
@@ -215,6 +222,67 @@ impl Lw {
     /// Group barrier for the split form's exchanges.
     fn meet(&mut self) {
         self.s.barrier(barrier::GROUP_SYNC);
+        self.lds_met();
+    }
+
+    /// The halves met (an exchange, a group barrier): each has made its LDS writes so far.
+    pub fn lds_met(&mut self) {
+        if self.writes_lds {
+            let z = self.c(0);
+            self.wr(VAR_XLW, z);
+        }
+    }
+
+    /// Split form, before the LDS access `name` (lower case): the console runs a wave's LDS
+    /// accesses in order for all 64 lanes, the halves do not. A read first meets the other half
+    /// when either may have written LDS since they last met, a write when either may have read
+    /// it (`VAR_XLW`'s bits: the same in both halves, which run the same instructions; every
+    /// meet clears them; `recomp::emit::x64_lds_order`, the HLSL `xcl_x_lw`). Not in the
+    /// per-lane form's bridge (`local_masks`), whose blocks one half may enter alone.
+    pub fn lds_in_order(&mut self, name: &str) -> super::lower::LResult<()> {
+        if !self.writes_lds || self.local_masks || matches!(self.partner, Partner::Missing) {
+            return Ok(());
+        }
+        let (wait, set) = crate::gpu::recomp::emit::x64_lds_order(name);
+        if wait != 0 {
+            let w = self.rd(VAR_XLW);
+            // known while lowering in straight-line code: no test
+            match self.s.m.const_u64(w) {
+                Some(v) if v as u32 & wait == 0 => {}
+                Some(_) => self.meet_only(),
+                None => {
+                    let b = self.andc(w, wait);
+                    let c = self.nz(b);
+                    self.guarded(c, &mut |lw| {
+                        lw.meet_only();
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        if set != 0 {
+            let w = self.rd(VAR_XLW);
+            let v = match self.s.m.const_u64(w) {
+                Some(v) => self.c(v as u32 | set),
+                None => {
+                    let k = self.c(set);
+                    self.or(w, k)
+                }
+            };
+            self.wr(VAR_XLW, v);
+        }
+        Ok(())
+    }
+
+    /// The halves meet with nothing to exchange.
+    fn meet_only(&mut self) {
+        match self.partner {
+            Partner::Present => self.meet(),
+            Partner::Spin => {
+                let _ = self.spin_exchange(&[], &[]);
+            }
+            _ => {}
+        }
     }
 
     /// Split form: this half gives `vals` (uniform in the half), gets the other half's.
@@ -223,10 +291,6 @@ impl Lw {
             Partner::Present => {}
             Partner::Spin => return self.exchange_spin(vals),
             Partner::Missing => return vals.iter().map(|_| self.c(0)).collect(),
-            Partner::Unsupported(why) => {
-                self.exchange_error.get_or_insert_with(|| format!("pc {:#x}: wave64 exchange: {why}", self.pc));
-                return vals.iter().map(|_| self.c(0)).collect();
-            }
         }
         let (xs, base) = self.xs_storage();
         let slot = self.xslot;
@@ -255,11 +319,12 @@ impl Lw {
         out
     }
 
-    /// The spin exchange (several console waves per group): the HLSL `xcl_x_meet` with
-    /// `XCL_X_SPIN`. Each half stores its words in its slot (double-buffered by the parity
+    /// The spin exchange (a compute or mesh group, of one console wave or several): the HLSL
+    /// `xcl_x_meet` with `XCL_X_SPIN`. Each half stores its words in its slot (double-buffered by the parity
     /// of the exchange count), fences, adds its lane count to its arrival counter and waits
-    /// (one lane, bounded) for the partner's counter; a partner that never arrives marks
-    /// the wave dead and its exchanges give 0 from then on.
+    /// (one lane, bounded) for the partner's counter. A timed-out half sets the high bit of
+    /// the shared partner counter with compare-exchange; both halves observe that marker and
+    /// stop consuming exchanged values, so failure is dispatch-wide rather than half-local.
     fn exchange_spin(&mut self, vals: &[Value]) -> Vec<Value> {
         let stores: Vec<(Value, Value)> = vals.iter().enumerate().map(|(i, &v)| (self.c(i as u32), v)).collect();
         let loads: Vec<Value> = (0..vals.len()).map(|i| self.c(i as u32)).collect();
@@ -276,6 +341,8 @@ impl Lw {
         let k = self.rd(VAR_XK);
         let k1 = self.addc(k, 1);
         self.wr(VAR_XK, k1);
+        // (whether or not the partner is there: one that is not has nothing to wait for)
+        self.lds_met();
         let (cw, h, xn) = (self.cw, self.half, self.xn);
         let par = self.andc(k, 1);
         let at = |lw: &mut Lw, half: Value| -> Value {
@@ -318,28 +385,73 @@ impl Lw {
             let other = lw.add(other, ho);
             let other = lw.addc(other, cbase);
             lw.guarded(first, &mut |lw| {
-                lw.s.gs_atomic(super::module::RmwOp::Add, xc, own, lanes);
+                const FAIL: u32 = 0x8000_0000;
+                let old = lw.s.gs_atomic(super::module::RmwOp::Add, xc, own, lanes);
+                let after = lw.add(old, lanes);
+                let bounds = lw.or(old, after);
+                let bounds = lw.or(bounds, need);
+                let bounds_high = lw.andc(bounds, FAIL);
+                let bounds_fail = lw.cmpc(Pred::Ne, bounds_high, 0);
                 let pre = lw.cur();
-                let lp = lw.block(Some(2));
-                let ex = lw.block(Some(1));
-                lw.br(lp);
+                let lp = lw.block(Some(3));
+                let check_done = lw.block(Some(1));
+                let check_timeout = lw.block(Some(1));
+                let timeout = lw.block(Some(1));
+                let check_race = lw.block(Some(1));
+                let retry = lw.block(Some(1));
+                let success = lw.block(Some(2));
+                let failure = lw.block(Some(3));
+                let ex = lw.block(Some(2));
+                lw.cond_br(bounds_fail, failure, lp);
                 lw.s.m.set_block(lp);
                 let i32 = lw.s.m.i32();
                 let n = lw.s.m.phi(i32);
                 let z = lw.c(0);
                 lw.s.m.add_incoming(n, z, pre);
                 let c = lw.s.gs_atomic(super::module::RmwOp::Add, xc, other, z);
-                let d = lw.sub(c, need);
-                let done = lw.cmp(Pred::SGe, d, z);
+                let partner_high = lw.andc(c, FAIL);
+                let partner_failed = lw.cmpc(Pred::Ne, partner_high, 0);
+                lw.cond_br(partner_failed, failure, check_done);
+
+                lw.s.m.set_block(check_done);
+                let done = lw.cmp(Pred::UGe, c, need);
+                lw.cond_br(done, success, check_timeout);
+
+                lw.s.m.set_block(check_timeout);
                 let n1 = lw.addc(n, 1);
                 let out = lw.cmpc(Pred::UGe, n1, 1 << 20);
-                let stop = lw.lor(done, out);
-                let me = lw.cur();
-                lw.s.m.add_incoming(n, n1, me);
-                lw.cond_br(stop, ex, lp);
+                let keep_polling = lw.cur();
+                lw.cond_br(out, timeout, lp);
+                lw.s.m.add_incoming(n, n1, keep_polling);
+
+                lw.s.m.set_block(timeout);
+                let marked = lw.orc(c, FAIL);
+                let actual = lw.s.gs_cmpxchg(xc, other, c, marked);
+                let marked_partner = lw.cmp(Pred::Eq, actual, c);
+                let actual_high = lw.andc(actual, FAIL);
+                let already_failed = lw.cmpc(Pred::Ne, actual_high, 0);
+                let failed = lw.lor(marked_partner, already_failed);
+                lw.cond_br(failed, failure, check_race);
+
+                lw.s.m.set_block(check_race);
+                let raced_done = lw.cmp(Pred::UGe, actual, need);
+                lw.cond_br(raced_done, success, retry);
+
+                lw.s.m.set_block(retry);
+                let retry_from = lw.cur();
+                lw.br(lp);
+                lw.s.m.add_incoming(n, n1, retry_from);
+
+                lw.s.m.set_block(success);
+                lw.wr(ok, one);
+                lw.br(ex);
+
+                lw.s.m.set_block(failure);
+                let zero = lw.c(0);
+                lw.wr(ok, zero);
+                lw.br(ex);
+
                 lw.s.m.set_block(ex);
-                let okv = lw.u(done);
-                lw.wr(ok, okv);
                 Ok(())
             })?;
             let okv = lw.rd(ok);
@@ -434,9 +546,28 @@ impl Lw {
         self.sel(same, own, other)
     }
 
+    /// Whether this shader is a pixel shader (has helper lanes under `s_wqm`).
+    pub fn is_pixel(&self) -> bool {
+        self.gfx.as_ref().is_some_and(|g| g.ps.is_some())
+    }
+
+    /// Live lanes of the current wave (`WaveActiveBallot(true)`), matching HLSL `ballot(true)`.
+    pub fn live_lanes(&mut self) -> (Value, Value) {
+        let t = self.s.m.i1c(true);
+        let w = self.s.wave_ballot(t);
+        if !self.wave64 {
+            let z = self.c(0);
+            if let Some(h) = self.gfx_half {
+                return (self.sel(h, w[1], w[0]), z);
+            }
+            return (w[0], z);
+        }
+        (w[0], w[1])
+    }
+
     /// The program's ballot of `cond` → (lo, hi) mask words.
     pub fn ballot(&mut self, cond: Value) -> (Value, Value) {
-        if self.gfx.as_ref().is_some_and(|g| g.ps.is_some()) {
+        if self.is_pixel() {
             return self.ballot_ps(cond);
         }
         let w = self.s.wave_ballot(cond);
@@ -564,7 +695,7 @@ impl Lw {
     pub fn rla(&mut self, v: Value, l: Value) -> Value {
         let h = self.hw_lane(l);
         let w = self.s.wave_read_lane_at(v, h);
-        if !self.gfx.as_ref().is_some_and(|g| g.ps.is_some()) {
+        if !self.is_pixel() {
             return w;
         }
         let q: Vec<Value> = (0..4u32).map(|k| {
@@ -615,8 +746,23 @@ impl Lw {
         self.sel(same, qv, w)
     }
 
-    /// First set lane of (lo, hi), 0 when none (the recompiler's `first_lane`).
-    pub fn first_lane(&mut self, lo: Value, hi: Value) -> Value {
+    /// First set lane of (lo, hi), 0 when none (the recompiler's `first_lane`, or
+    /// `first_lane_live` in a pixel shader: prefer a live lane when one is set).
+    pub fn first_lane(&mut self, mut lo: Value, mut hi: Value) -> Value {
+        if self.is_pixel() {
+            let (lv_lo, lv_hi) = self.live_lanes();
+            let mlo = self.and(lo, lv_lo);
+            if self.wave64 {
+                let mhi = self.and(hi, lv_hi);
+                let both = self.or(mlo, mhi);
+                let has = self.nz(both);
+                lo = self.sel(has, mlo, lo);
+                hi = self.sel(has, mhi, hi);
+            } else {
+                let has = self.nz(mlo);
+                lo = self.sel(has, mlo, lo);
+            }
+        }
         let fl = self.firstbitlow(lo);
         let fh = self.firstbitlow(hi);
         let fh = self.addc(fh, 32);
@@ -813,6 +959,121 @@ mod ps_ballot_tests {
                 bad.len(),
                 &bad[..bad.len().min(6)]
             );
+        }
+    }
+
+    #[test]
+    fn direct_ps_readfirstlane_filters_exec_by_live_lanes() {
+        let (psi, ins) = (ps_interface(), |n, e, f: &[(&str, u64)]| encode(n, e, f, None).unwrap());
+        for wave64 in [false, true] {
+            let ps = [
+                ins(if wave64 { "S_WQM_B64" } else { "S_WQM_B32" }, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)]),
+                ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", V + 2)]),
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 4)]),
+                ins("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 3), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1), ("VM", 1)]),
+                ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ].concat();
+            let k = kernel::translate_pixel(&ps, KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 }, &psi).expect("translate PS");
+            validate::validate(&k.dxil).expect("validate PS");
+            let dis = validate::disassemble(&k.dxil).expect("disassemble PS");
+            let sels: Vec<&str> = dis.lines().filter(|l| l.contains(" = select i1 ")).collect();
+            let fbl_from_sel = dis.lines().any(|l| {
+                l.contains("@dx.op.unaryBits.i32(i32 32, i32 ") && sels.iter().any(|s| s.split('=').next().is_some_and(|v| l.contains(&format!(", i32 {})", v.trim()))))
+            });
+            assert!(fbl_from_sel, "wave64 {wave64}: PS first_lane must select live-masked EXEC before firstbitlow:\n{dis}");
+        }
+        let cs = [ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", V)]), ins("S_ENDPGM", "ENC_SOPP", &[])].concat();
+        let kc = runner::direct_kernel_full(&cs, false).expect("translate CS");
+        validate::validate(&kc.dxil).expect("validate CS");
+        assert!(!validate::disassemble(&kc.dxil).unwrap().contains("dx.op.waveActiveBallot(i32 116, i1 true)"));
+    }
+
+    #[test]
+    fn direct_ps_mask_and_scc_counts_live_lanes_only() {
+        let (psi, ins) = (ps_interface(), |n, e, f: &[(&str, u64)]| encode(n, e, f, None).unwrap());
+        let ballots = |dis: &str| dis.matches("dx.op.waveActiveBallot(i32 116, i1 true)").count();
+        for (wave64, op, dst, s0, s1, want) in [
+            (false, "S_ANDN2_B32", 10, 10, 106, 2), (false, "S_AND_B32", 10, 10, 126, 2),
+            (false, "S_AND_B32", 125, 10, 126, 2), (true, "S_ANDN2_B64", 10, 10, 106, 2),
+            (false, "S_AND_B32", 10, 10, 143, 1), // non-mask SGPR op: entry EXEC ballot only
+        ] {
+            let c = [
+                ins(if wave64 { "S_MOV_B64" } else { "S_MOV_B32" }, "ENC_SOP1", &[("SDST", 10), ("SSRC0", 126)]),
+                ins(if wave64 { "S_WQM_B64" } else { "S_WQM_B32" }, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)]),
+                ins("V_CMP_LT_F32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 2)]),
+                // Split basic block so block-local CSE keeps `op`'s live-lane ballot distinct from entry EXEC.
+                ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)]),
+                ins("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 1)]),
+                ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 14), ("SSRC0", 14), ("SSRC1", 129)]),
+                ins(op, "ENC_SOP2", &[("SDST", dst), ("SSRC0", s0), ("SSRC1", s1)]),
+                ins("S_CSELECT_B32", "ENC_SOP2", &[("SDST", 11), ("SSRC0", 129), ("SSRC1", 128)]),
+                ins("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 11)]),
+                ins("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 3), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1), ("VM", 1)]),
+                ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ].concat();
+            let k = kernel::translate_pixel(&c, KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 }, &psi).expect("translate PS");
+            validate::validate(&k.dxil).expect("validate PS");
+            let dis = validate::disassemble(&k.dxil).expect("disassemble PS");
+            assert_eq!(ballots(&dis), want, "wave64 {wave64} {op} dst={dst} s1={s1}:\n{dis}");
+        }
+        let cs = [ins("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 10), ("SSRC1", 106)]), ins("S_ENDPGM", "ENC_SOPP", &[])].concat();
+        let kc = runner::direct_kernel_full(&cs, false).expect("translate CS");
+        validate::validate(&kc.dxil).expect("validate CS");
+        assert_eq!(ballots(&validate::disassemble(&kc.dxil).unwrap()), 0);
+    }
+
+    #[test]
+    fn gpu_direct_ps_readfirstlane_and_mask_live_on_triangle_edges() {
+        match (runner::adapter(), runner::wave32_supported(), dxc::location()) {
+            (Ok(_), Ok(true), Ok(_)) => {}
+            (a, w, d) => return runner::skip_test(if a.is_err() || w.is_err() { "no GPU" } else if d.is_err() { "no DXC" } else { "no wave32" }),
+        }
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_FLOAT;
+        let vs = dxc::compile("float4 main(float2 p : POSITION) : SV_Position { return float4(p, 0.5, 1.0); }\n", "main", "vs_6_6", &[]).unwrap();
+        let (psi, ins) = (ps_interface(), |n, e, f: &[(&str, u64)], x| encode(n, e, f, x).unwrap());
+        let (quad, layout) = ([-1.0f32, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0], [runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 }]);
+        for &wave64 in if runner::wave64_programs_supported() == Ok(true) { &[false, true][..] } else { &[false][..] } {
+            let (mov, wqm, and, andn2, or, xor) = if wave64 { ("S_MOV_B64", "S_WQM_B64", "S_AND_B64", "S_ANDN2_B64", "S_OR_B64", "S_XOR_B64") } else { ("S_MOV_B32", "S_WQM_B32", "S_AND_B32", "S_ANDN2_B32", "S_OR_B32", "S_XOR_B32") };
+            let march = [
+                ins("V_ADD_F32", "ENC_VOP2", &[("VDST", 9), ("SRC0", 242), ("VSRC1", 9)], None),
+                ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)], None),
+                ins("V_CMP_LE_F32", "ENC_VOPC", &[("SRC0", 255), ("VSRC1", 9)], Some(0x40C0_0000)),
+                ins(andn2, "ENC_SOP2", &[("SDST", 14), ("SSRC0", 14), ("SSRC1", 106)], None),
+            ].concat();
+            let back = (-((march.len() as i64 + 4) / 4)) as u16 as u64;
+            let c = [
+                ins(mov, "ENC_SOP1", &[("SDST", 20), ("SSRC0", 126)], None),
+                ins(wqm, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)], None),
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 242)], None), // helpers = 1.0
+                ins(mov, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 20)], None),
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 244)], None), // live = 2.0
+                ins(wqm, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 20)], None),
+                ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", V + 4)], None),
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 4)], None),
+                // s[10:11] = EXEC & ~live (helper bits only): SCC must be 0, while dst preserves helper bits.
+                ins(andn2, "ENC_SOP2", &[("SDST", 10), ("SSRC0", 126), ("SSRC1", 20)], None),
+                ins("S_CSELECT_B32", "ENC_SOP2", &[("SDST", 16), ("SSRC0", 129), ("SSRC1", 128)], None),
+                ins("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 16)], None),
+                ins(or, "ENC_SOP2", &[("SDST", 12), ("SSRC0", 10), ("SSRC1", 20)], None),
+                ins(xor, "ENC_SOP2", &[("SDST", 12), ("SSRC0", 12), ("SSRC1", 126)], None),
+                ins("S_CSELECT_B32", "ENC_SOP2", &[("SDST", 17), ("SSRC0", 128), ("SSRC1", 129)], None),
+                ins(and, "ENC_SOP2", &[("SDST", 14), ("SSRC0", 20), ("SSRC1", 126)], None),
+                ins("S_CSELECT_B32", "ENC_SOP2", &[("SDST", 18), ("SSRC0", 17), ("SSRC1", 128)], None),
+                ins("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 18)], None),
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 128)], None),
+                ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 128)], None),
+                ins(mov, "ENC_SOP1", &[("SDST", 14), ("SSRC0", 126)], None),
+                march,
+                ins("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back)], None),
+                ins(mov, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 20)], None),
+                ins("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 8)], None),
+                ins("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 5), ("VSRC1", 6), ("VSRC2", 7), ("VSRC3", 8), ("DONE", 1), ("VM", 1)], None),
+                ins("S_ENDPGM", "ENC_SOPP", &[], None),
+            ].concat();
+            let ps = kernel::translate_pixel(&c, KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 }, &psi).expect("translate PS");
+            let px = runner::draw(&vs, &ps.dxil, &layout, &quad, 8, &[], &[], 32, [9.0; 4]).unwrap();
+            let bad: Vec<(usize, usize, [f32; 4])> = (0..1024).filter(|&i| px[i] != [2.0, 0.0, 1.0, 6.0]).map(|i| (i % 32, i / 32, px[i])).collect();
+            assert!(bad.is_empty(), "wave64 {wave64}: {} of 1024 pixels wrong, first {:?}", bad.len(), &bad[..bad.len().min(6)]);
         }
     }
 }

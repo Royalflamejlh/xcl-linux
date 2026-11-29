@@ -34,6 +34,7 @@ struct Job {
     fence: ID3D12Fence,
     value: u64,
     writes: Vec<Write>,
+    done: Option<mpsc::Sender<()>>,
 }
 
 // SAFETY: the fence is a free-threaded COM object; the writes are plain data
@@ -49,6 +50,16 @@ unsafe impl Send for QueueFence {}
 
 static FENCES: Mutex<Option<HashMap<usize, QueueFence>>> = Mutex::new(None);
 
+/// Forget a retired queue's cached fence before its address can be reused. Submitted jobs own
+/// fence clones, so extracting this entry cannot let their writes run early.
+pub(super) fn forget_queue(id: super::present::QueueId) {
+    let gone = {
+        let mut fences = FENCES.lock().unwrap();
+        fences.as_mut().and_then(|fences| fences.remove(&id.raw()))
+    };
+    drop(gone);
+}
+
 /// how long the worker waits for one submission before writing anyway (a removed device, a
 /// queue that never gets there)
 const WAIT_MS: u32 = 10_000;
@@ -60,13 +71,13 @@ fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
         let spawned = std::thread::Builder::new().name("xcl-cpu-writes".into()).spawn(move || unsafe {
             let event = th::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
             for job in rx {
-                if job.fence.GetCompletedValue() < job.value && job.fence.SetEventOnCompletion(job.value, HANDLE(event as *mut c_void)).is_ok() {
+                if super::real::fence_completed(&job.fence) < job.value && job.fence.SetEventOnCompletion(job.value, HANDLE(event as *mut c_void)).is_ok() {
                     th::WaitForSingleObject(event, WAIT_MS);
-                    if job.fence.GetCompletedValue() < job.value {
+                    if super::real::fence_completed(&job.fence) < job.value {
                         static LATE: AtomicU64 = AtomicU64::new(0);
                         let k = LATE.fetch_add(1, Ordering::Relaxed) + 1;
                         if k.is_power_of_two() {
-                            crate::xlog_warn!("D3D12.X: {k} writes after the GPU so far done although their queue had not got there after {WAIT_MS} ms (fence at {}, wanted {}; {} writes)", job.fence.GetCompletedValue(), job.value, job.writes.len());
+                            crate::xlog_warn!("D3D12.X: {k} writes after the GPU so far done although their queue had not got there after {WAIT_MS} ms (fence at {}, wanted {}; {} writes)", super::real::fence_completed(&job.fence), job.value, job.writes.len());
                         }
                     }
                 }
@@ -79,6 +90,9 @@ fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
                         }
                     }
                 }
+                if let Some(done) = job.done {
+                    let _ = done.send(());
+                }
             }
         });
         if let Err(e) = spawned {
@@ -88,9 +102,42 @@ fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
     })
 }
 
+/// Where the CPU writes for the GPU at `va`: at the CPU view behind a GPU view of the title's
+/// memory in a view window (the CPU cannot touch the GPU view; its tiles show the CPU view, and
+/// the write reaches them as any CPU write does), else at `va`.
+fn cpu_at(va: usize) -> usize {
+    cpu_at_in(va, |a| super::view_want::is_view(a as u64))
+}
+
+/// `cpu_at`, with `in_view` saying which addresses lie in a view window.
+fn cpu_at_in(va: usize, in_view: impl Fn(usize) -> bool) -> usize {
+    if in_view(va) {
+        super::view_want::cpu(va as u64) as usize
+    } else {
+        va
+    }
+}
+
 /// The dwords at `va`, if the memory is still there and writable.
 unsafe fn write_now(va: usize, words: &[u32]) {
+    write_now_in(va, words, &|a, n| if super::view_want::is_view(a as u64) { super::view_want::cpu_run(a as u64, n as u64).map(|c| c as usize) } else { Some(a) });
+}
+
+/// `write_now`, with `run` giving where the CPU writes `[a, a + n)` (`cpu_at`) when that is one
+/// piece, None when the range covers pages of a GPU view kept apart (the queue's page mappings):
+/// then the dwords are written in two calls, split at the first 64 KiB page boundary, each part
+/// where its own pages are.
+unsafe fn write_now_in(va: usize, words: &[u32], run: &dyn Fn(usize, usize) -> Option<usize>) {
     let bytes = 4 * words.len();
+    let asked = va;
+    let Some(va) = run(va, bytes) else {
+        let first = ((va | 0xFFFF) - va + 1).div_ceil(4);
+        if first < words.len() {
+            write_now_in(va, &words[..first], run);
+            write_now_in(va + 4 * first, &words[first..], run);
+        }
+        return;
+    };
     if !crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(va, bytes)) {
         use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
         let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
@@ -103,6 +150,19 @@ unsafe fn write_now(va: usize, words: &[u32]) {
     }
     for (i, &w) in words.iter().enumerate() {
         (*((va + 4 * i) as *const AtomicU32)).store(w, Ordering::Release);
+    }
+    note_placed(asked, va, bytes);
+}
+
+/// A write for the GPU at `va` was made at `at`, where XCL keeps the page the queue's page
+/// mappings put at `va` (`kernelx::mirrors`): it is told as XCL's own write there
+/// (`title_textures::note_known_write`) – that place may be a home, which is not write-watched,
+/// and the tiles and textures that show the page would not see it. One atomic load while nothing
+/// is mapped.
+fn note_placed(va: usize, at: usize, bytes: usize) {
+    use crate::hle::kernelx::mirrors::{any_mapped, shows, Shows};
+    if at != va && any_mapped() && matches!(shows(va), Shows::Page { .. }) {
+        super::title_textures::note_known_write(at, bytes);
     }
 }
 
@@ -127,22 +187,29 @@ unsafe fn u64_writable_now(va: usize) -> bool {
 
 /// An 8-byte aligned 64-bit value at `va`, if the memory is still there and writable.
 unsafe fn write_u64_now(va: usize, value: u64) {
+    let (asked, va) = (va, cpu_at(va));
     if u64_writable_now(va) {
         (*(va as *const AtomicU64)).store(value, Ordering::Release);
+        note_placed(asked, va, 8);
     }
 }
 
 /// Advance an 8-byte aligned 64-bit value at `va` to at least `value` (`fetch_max`), if the memory
-/// is still committed and writable. Best-effort check before the atomic write (same TOCTOU
-/// trade-off as `write_u64_now`: a concurrent title decommit between check and store is unguarded).
+/// is still committed and writable (a GPU view's at its CPU view, `cpu_at`). Best-effort check
+/// before the atomic write (same TOCTOU trade-off as `write_u64_now`: a concurrent title decommit
+/// between check and store is unguarded).
 pub(super) unsafe fn max_u64_now(va: usize, value: u64) {
+    let (asked, va) = (va, cpu_at(va));
     if u64_writable_now(va) {
         (*(va as *const AtomicU64)).fetch_max(value, Ordering::AcqRel);
+        note_placed(asked, va, 8);
     }
 }
 
-/// Whether `[va, va + bytes)` is memory the CPU can write for the GPU later.
+/// Whether `[va, va + bytes)` is memory the CPU can write for the GPU later (a GPU view's at its
+/// CPU view, `cpu_at`).
 pub(super) fn writable(va: usize, bytes: usize) -> bool {
+    let va = cpu_at(va);
     if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(va, bytes)) {
         return true;
     }
@@ -156,12 +223,34 @@ pub(super) fn writable(va: usize, bytes: usize) -> bool {
         && m.BaseAddress as usize + m.RegionSize >= va + bytes
 }
 
-/// `writes` of lists just submitted to `queue`: done when the GPU has finished them.
-pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>) {
-    if writes.is_empty() || queue.is_null() {
-        return;
+/// Receipt published only after the worker has applied every deferred store in a submission.
+pub(super) struct Completion(mpsc::Receiver<()>);
+
+impl Completion {
+    pub(super) fn wait(self) -> bool {
+        let _stall = crate::stall::span(crate::stall::StallKind::MemorySynchronization);
+        self.0.recv().is_ok()
     }
-    let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) else { return };
+}
+
+#[cfg(test)]
+pub(super) fn completion_pair_for_test() -> (Completion, mpsc::Sender<()>) {
+    let (tx, rx) = mpsc::channel();
+    (Completion(rx), tx)
+}
+
+/// Schedule `writes` from lists just submitted to `queue` after the GPU has finished them.
+unsafe fn schedule(queue: *mut c_void, writes: Vec<Write>, completion: bool) -> Option<Completion> {
+    if writes.is_empty() || queue.is_null() {
+        return None;
+    }
+    let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) else { return None };
+    let (done, receipt) = if completion {
+        let (tx, rx) = mpsc::channel();
+        (Some(tx), Some(Completion(rx)))
+    } else {
+        (None, None)
+    };
     let job = {
         let mut g = FENCES.lock().unwrap();
         let m = g.get_or_insert_with(HashMap::new);
@@ -170,22 +259,31 @@ pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 let mut dev: Option<ID3D12Device> = None;
                 if q.GetDevice(&mut dev).is_err() {
-                    return;
+                    return None;
                 }
-                let Some(dev) = dev else { return };
-                let Ok(fence) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return };
+                let Some(dev) = dev else { return None };
+                let Ok(fence) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return None };
                 v.insert(QueueFence { fence, value: 0 })
             }
         };
         entry.value += 1;
-        if q.Signal(&entry.fence, entry.value).is_err() {
-            return;
+        if super::real::native_queue_signal(q, &entry.fence, entry.value).is_err() {
+            return None;
         }
-        Job { fence: entry.fence.clone(), value: entry.value, writes }
+        Job { fence: entry.fence.clone(), value: entry.value, writes, done }
     };
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| crate::xlog_info!("D3D12.X: bottom-of-pipe writes outside unified memory are done by the CPU after the GPU ({} in the first submission)", job.writes.len()));
-    let _ = worker().lock().unwrap().send(job);
+    worker().lock().unwrap().send(job).ok()?;
+    receipt
+}
+
+pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>) {
+    let _ = schedule(queue, writes, false);
+}
+
+pub(super) unsafe fn after_with_completion(queue: *mut c_void, writes: Vec<Write>) -> Option<Completion> {
+    schedule(queue, writes, true)
 }
 
 #[cfg(test)]
@@ -209,13 +307,97 @@ mod tests {
             let cell = Box::new([0u32; 2]);
             let va = cell.as_ptr() as usize;
             assert!(writable(va, 8));
-            after(q.as_raw(), vec![Write::Immediate(va, vec![7, 9])]);
-            let t = std::time::Instant::now();
-            while (*(va as *const AtomicU32)).load(Ordering::Acquire) != 7 {
-                assert!(t.elapsed().as_secs() < 5, "never written");
-                std::thread::yield_now();
-            }
+            let completion = after_with_completion(q.as_raw(), vec![Write::Immediate(va, vec![7, 9])]).expect("scheduled CPU write");
+            assert!(completion.wait());
             assert_eq!(*cell, [7, 9]);
+        }
+    }
+
+    /// A write for the GPU into a GPU view of the title's memory is made at the CPU view behind
+    /// it (the CPU cannot touch the GPU view: such a write was not done); any other address, and
+    /// every one without view windows, is written where it is.
+    #[test]
+    fn a_write_into_a_gpu_view_is_made_at_its_cpu_view() {
+        use crate::hle::kernelx::mirrors;
+        const SIZE: usize = 71 << 16;
+        // (addresses far above anything Windows hands out: only the pairing is used)
+        let (c, g) = (0x7260_0000_0000usize, 0x7268_0000_0000usize);
+        mirrors::reserved(c, SIZE, 0x2040_2000, 0x04);
+        assert!(mirrors::reserved(g, SIZE, 0x2040_2000, 0x801));
+        let view = |a: usize| (g..g + SIZE).contains(&a);
+        assert_eq!(cpu_at_in(g + 0x4_5678, view), c + 0x4_5678);
+        assert_eq!(cpu_at_in(c + 0x10, view), c + 0x10);
+        assert_eq!(cpu_at_in(g + 0x10, |_| false), g + 0x10, "no view windows: as it was");
+        mirrors::released(c);
+    }
+
+    /// Dwords for the GPU over two pages of a GPU view whose pages are kept apart land, each,
+    /// where its own page is; a write that is one piece is made in one.
+    #[test]
+    fn a_write_over_pages_kept_apart_is_made_page_by_page() {
+        unsafe {
+            const PAGE: usize = 0x1_0000;
+            // (two pages of a view, kept in two buffers of their own)
+            let (mut one, mut two) = (vec![0u32; 8], vec![0u32; 8]);
+            let (p1, p2) = (one.as_mut_ptr() as usize, two.as_mut_ptr() as usize);
+            let g = 0x7268_0000_0000usize;
+            let place = |a: usize| if a < g + PAGE { p1 + 16 + (a - (g + PAGE - 16)) } else { p2 + (a - (g + PAGE)) };
+            let calls = std::cell::Cell::new(0);
+            let run = |a: usize, n: usize| {
+                calls.set(calls.get() + 1);
+                ((a ^ (a + n.max(1) - 1)) < PAGE).then(|| place(a))
+            };
+            write_now_in(g + PAGE - 8, &[1, 2, 3, 4, 5], &run);
+            assert_eq!(one[4..], [0, 0, 1, 2]);
+            assert_eq!(two[..4], [3, 4, 5, 0]);
+            assert_eq!(calls.get(), 3, "split once, at the page boundary");
+            write_now_in(g + PAGE + 4, &[6, 7], &run);
+            assert_eq!(two[..4], [3, 6, 7, 0]);
+            assert_eq!(calls.get(), 4, "inside one page: one piece");
+        }
+    }
+
+    /// A write for the GPU into a GPU-view page the queue's page mappings named is made where its
+    /// page is kept – here its home, which is not write-watched – and told as XCL's own write
+    /// there; one into a page never named is made at the CPU view, as before, and not told.
+    #[test]
+    fn a_write_where_a_mapped_page_is_kept_is_a_known_write() {
+        use crate::hle::kernelx::{self, mirrors::{self, PAGE}};
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        unsafe {
+            if crate::gpu::uma::get().is_none() {
+                return crate::gpu::recomp::runner::skip_test("no unified memory");
+            }
+            // a pair of views of a size of the test's own, and a physical page at its home: the pool
+            let size = 211 * PAGE;
+            let cpu = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) as usize;
+            let gpu = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(cpu != 0 && gpu != 0);
+            mirrors::reserved(cpu, size, 0x2040_2000, 0x04);
+            assert!(mirrors::reserved(gpu, size, 0x2040_2000, 0x801));
+            let (mut n, mut pages) = (1usize, [0usize; 1]);
+            assert_eq!(kernelx::AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let home = kernelx::MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, 4, pages.as_mut_ptr()) as usize;
+            assert_ne!(home, 0);
+            // pool page 0 at view page 1
+            let ranges: [[u32; 3]; 1] = [[0, 0, 1]];
+            let batch = [(gpu + PAGE) as u64, 1, ranges.as_ptr() as u64];
+            assert!(mirrors::apply_batches(1, batch.as_ptr() as usize, home, 1).is_some());
+            let run = |a: usize, n: usize| super::super::view_want::cpu_run(a as u64, n as u64).map(|c| c as usize);
+            let known = |at: usize| super::super::title_textures::known_in(at, PAGE);
+            write_now_in(gpu + PAGE + 0x40, &[1, 2], &run);
+            assert_eq!(*((home + 0x40) as *const [u32; 2]), [1, 2]);
+            assert_eq!(known(home), vec![(home + 0x40, 8)]);
+            // a page never named: the CPU view, write-watched as the title's
+            assert_eq!(VirtualAlloc(cpu as *const c_void, PAGE, MEM_COMMIT, PAGE_READWRITE) as usize, cpu);
+            write_now_in(gpu + 0x40, &[3], &run);
+            assert_eq!(*((cpu + 0x40) as *const u32), 3);
+            assert!(known(cpu).is_empty());
+            super::super::title_textures::forget_known_in(home, PAGE);
+            kernelx::FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages.as_mut_ptr());
+            mirrors::released(cpu);
+            VirtualFree(cpu as *mut c_void, 0, MEM_RELEASE);
+            VirtualFree(gpu as *mut c_void, 0, MEM_RELEASE);
         }
     }
 
