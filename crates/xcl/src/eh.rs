@@ -515,7 +515,7 @@ fn rewrite_code(at: usize, expected: &[u8], new: &[u8]) -> bool {
 }
 
 fn is_writable(va: usize, bytes: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
+    use crate::hle::vm_stats::os::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
     // a committed window of unified memory is read-write as a whole and is not asked about, as in
     // `gpu::shader::readable`: `VirtualQuery` walks a region to its end to size it, and a title's
     // memset there asked at every emulated CLZERO loop

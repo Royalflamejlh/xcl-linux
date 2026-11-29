@@ -50,7 +50,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
-use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
+use crate::hle::vm_stats::os::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, ResetEvent, SetEvent, EVENT_MODIFY_STATE};
 
 use crate::util::{HRESULT, S_OK};
@@ -842,7 +842,7 @@ unsafe fn snapshot_page_array(ptr: u64, offset: u16, byte_len: u32) -> Result<Ve
 /// `len` bytes of this process at `at` into `out`, false when any cannot be read (a page not
 /// committed, or decommitted meanwhile: the kernel's copy fails, nothing faults)
 pub(crate) unsafe fn read_own(at: usize, out: *mut u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use crate::hle::vm_stats::os::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0usize;
     at != 0 && ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out as *mut c_void, len, &mut done) != 0 && done == len
@@ -864,8 +864,9 @@ unsafe fn write_title(p: usize, bytes: &[u8]) -> bool {
         fn NtWriteVirtualMemory(process: HANDLE, at: *mut c_void, data: *const c_void, len: usize, done: *mut usize) -> i32;
     }
     crate::hle::write_log::record("DirectStorage write", p, bytes.len());
-    let mut done = 0usize;
+    let (mut done, t) = (0usize, crate::hle::vm_stats::start());
     let st = NtWriteVirtualMemory(windows_sys::Win32::System::Threading::GetCurrentProcess(), p as *mut c_void, bytes.as_ptr().cast(), bytes.len(), &mut done);
+    crate::hle::vm_stats::done(t, crate::hle::vm_stats::Kind::Copy, bytes.len());
     st >= 0 && done == bytes.len()
 }
 

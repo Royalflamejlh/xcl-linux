@@ -26,7 +26,7 @@ use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows_sys::Win32::System::Memory::{
+use crate::hle::vm_stats::os::{
     VirtualAlloc, VirtualFree, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_DECOMMIT, PAGE_GUARD,
     PAGE_NOACCESS, PAGE_READWRITE,
 };
@@ -217,7 +217,8 @@ impl TileEntry {
 /// The others go to VirtualQuery, once for each region it reports: it walks a region to its end,
 /// so a call a tile over a long committed range grew with the square of the range.
 unsafe fn source_holes(tiles: &[usize]) -> Vec<u16> {
-    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use crate::hle::vm_stats::os::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     /// tiles a working-set query asks for
     const BATCH: usize = 256;
@@ -6469,7 +6470,8 @@ fn mark_protection(mapped: &mut FxHashMap<usize, TileEntry>, a: usize, n: usize,
 /// No resident page in `[p, end)` has a non-writable or guard protection. Nonresident pages are
 /// judged by the protection record above; this query inspects metadata without touching pages.
 fn resident_pages_writable(p: usize, end: usize) -> bool {
-    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use crate::hle::vm_stats::os::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION;
     const BATCH: usize = 64;
     const WRITABLE: usize = 0x04 | 0x08 | 0x40 | 0x80;
     let (first, last) = (p >> 12, (end - 1) >> 12);

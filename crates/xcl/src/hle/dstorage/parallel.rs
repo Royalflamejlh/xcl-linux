@@ -487,11 +487,12 @@ extern "system" {
 
 fn write_destination(at: usize, bytes: &[u8]) -> bool {
     crate::hle::write_log::record("DirectStorage write", at, bytes.len());
-    let mut done = 0;
+    let (mut done, t) = (0, crate::hle::vm_stats::start());
     // Use the current-process handle so an access fault is returned as a status.
     let status = unsafe {
         NtWriteVirtualMemory(GetCurrentProcess(), at as *mut c_void, bytes.as_ptr().cast(), bytes.len(), &mut done)
     };
+    crate::hle::vm_stats::done(t, crate::hle::vm_stats::Kind::Copy, bytes.len());
     status >= 0 && done == bytes.len()
 }
 
