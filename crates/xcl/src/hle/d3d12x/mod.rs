@@ -41,6 +41,7 @@ mod lut3d;
 pub mod memory_report;
 pub mod null;
 mod placements;
+mod pixel_history;
 pub mod present;
 pub mod pso_async;
 mod queue_submit;

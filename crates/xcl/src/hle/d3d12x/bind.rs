@@ -3805,6 +3805,11 @@ unsafe fn execute_indirect_snapshot(
     if !gfx && super::real::skip_named_cs(pso) {
         return;
     }
+    if gfx && super::real::skip_named_ps(pso) {
+        ei_work(this, dispatches, super::targets::SKIPPED);
+        count(DRAWS_SKIPPED);
+        return;
+    }
     // an indirect draw gets its frame trace line as a direct one (`graphics_bound`), marked
     if gfx && super::present::trace_frame() {
         trace_ui_draw(this, raw_pso, pso, true);
@@ -3899,6 +3904,7 @@ unsafe fn execute_indirect_snapshot(
             ei_work(this, dispatches, super::targets::RAN);
             count(if gfx { DRAWS } else { DISPATCHES });
             let t = super::gpu_profile::begin(this, pso, if gfx { super::gpu_profile::Kind::IndirectDraw } else { super::gpu_profile::Kind::IndirectDispatch }, [max, 0, 0]);
+            let px = if gfx { super::pixel_history::before(this, list, pso, true) } else { super::pixel_history::note_dispatch(this, pso); None };
             match (&checked, clamped) {
                 (_, Some((from, at))) => {
                     if let Some(c) = &checked {
@@ -3915,6 +3921,7 @@ unsafe fn execute_indirect_snapshot(
                 }
                 (None, None) => fresh_indirect_arguments(this, || pc(this, sig, max, args, args_off, count_buf, count_off)),
             }
+            super::pixel_history::after(this, list, px);
             super::gpu_profile::end(this, t);
         }
         Err(e) => {
@@ -4115,10 +4122,12 @@ pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices:
     DRAW_ARGS.with(|d| d.set((false, vertices, instances, first_vertex, 0)));
     if let Some((list, pso)) = graphics_bound(this) {
         let t = super::gpu_profile::begin(this, with(this, |s| s.pso), super::gpu_profile::Kind::Draw, [vertices, instances, 0]);
+        let px = super::pixel_history::before(this, &list, pso, false);
         if !draw_rects(this, &list, pso, vertices, instances, first_vertex, first_instance) {
             super::list_x::sync_title_buffers(this, None, first_vertex, vertices, if first_instance != 0 { instances.max(2) } else { instances });
             list.DrawInstanced(vertices, instances, first_vertex, first_instance);
         }
+        super::pixel_history::after(this, &list, px);
         super::gpu_profile::end(this, t);
     }
 }
@@ -4171,7 +4180,9 @@ pub(super) unsafe fn emit_prepared_indexed_draw(
 ) {
     let this = list.as_raw();
     let t = super::gpu_profile::begin(this, with(this, |s| s.pso), super::gpu_profile::Kind::Draw, [indices, instances, 0]);
+    let px = super::pixel_history::before(this, list, with(this, |s| s.pso), false);
     list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
+    super::pixel_history::after(this, list, px);
     super::gpu_profile::end(this, t);
 }
 
@@ -4252,6 +4263,12 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ID3D12GraphicsCommandList
     }
     if super::present::trace_frame() {
         trace_ui_draw(this, pso, real, false);
+    }
+    // `XCL_SKIP_PS`: left out as a skipped draw
+    if super::real::skip_named_ps(real) {
+        super::targets::note_draw(this, super::targets::SKIPPED);
+        count(DRAWS_SKIPPED);
+        return None;
     }
     match bind_abi_resolved(this, &list, pso, real, true) {
         Ok(_) => {
@@ -4999,6 +5016,7 @@ unsafe fn translated_dispatch(
     if super::real::skip_named_cs(pso) {
         return Ok(());
     }
+    super::pixel_history::note_dispatch(this, pso);
     // more groups in X than D3D12 takes: folded (`recomp::IO_GROUP_LIMIT`). The loop budget is
     // the console's groups' share: those are the groups that run
     let (limit, folded) = fold_counts(x, y, z);

@@ -123,6 +123,7 @@ unsafe fn raw_plane_words(plane_count: u32, planes: *const u8) -> Vec<u64> {
 unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u8) {
     let frames = BOUNDARIES.fetch_add(1, Ordering::Relaxed) + 1;
     super::targets::frame_end();
+    super::pixel_history::frame_end(frames);
     super::gpu_times::present(frames);
     super::bvh_want::frame();
     if frames % 300 == 0 {
@@ -1801,7 +1802,7 @@ fn rgb(format: DXGI_FORMAT, t: u32) -> Option<[u8; 3]> {
 /// float channel is tone-mapped as the HDR formats are, its sign dropped (a normal, a motion
 /// vector); an integer target shows its low bytes. A flat picture over a scene that was drawn
 /// could not be followed through these: they were written black, "format not decoded".
-fn texel_rgb(format: DXGI_FORMAT, t: &[u8]) -> Option<[u8; 3]> {
+pub(super) fn texel_rgb(format: DXGI_FORMAT, t: &[u8]) -> Option<[u8; 3]> {
     let u16_at = |i: usize| u16::from_le_bytes([t[i], t[i + 1]]);
     let u32_at = |i: usize| u32::from_le_bytes([t[i], t[i + 1], t[i + 2], t[i + 3]]);
     // (NaN and infinities: white, so that they show)

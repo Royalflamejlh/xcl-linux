@@ -451,6 +451,23 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   Tracked, completed and pending receipt counts are reported separately, along with exact-marker
   failures, receipts discarded on tracker contention and pending receipts evicted at the capacity
   bound. They are the correlation foundation for GPU timestamp durations, not GPU timing samples.
+  `XCL_PIXEL_HISTORY=<x>,<y>[,<s>[,<frames>]]` tells which draw wrote a pixel, where PIX and Nsight
+  captures do not replay the title: from `s` seconds after the first present (default 0), for `frames`
+  frames (default 1, at most 8), each draw copies the texel at pixel `x`, `y` of the presented picture
+  (`XCL_PIXEL_HISTORY_SPACE=<w>x<h>`, default 3840x2160) in each bound render target shaped as that
+  picture, before and after itself, into a readback buffer. A few presents later
+  `xcl.log` gets one `pixel history r1:` line per draw that changed the texel (frame, list and place
+  in it, console `vs` / `ps` hashes, the target, the value before and after, decoded, and the slot's
+  blend state) and one `changed BETWEEN draws` line when it changed between two draws of a list
+  (the dispatches in between named by their `cs`), then a `done` line with what was not followed.
+  `XCL_PIXEL_HISTORY_ALSO=<x>,<y>[;<x>,<y>]` adds up to 3 points; `XCL_PIXEL_HISTORY_CROP=<w>,<h>[,<n>]`
+  follows as many frames again in which the draws whose pipeline changed a point write a `w`×`h`
+  crop around it after themselves (`pixel-history/*.bmp` next to the log, at most `n` a frame,
+  default 200); `XCL_PIXEL_HISTORY_SLOTS` sets the readback slots of a round (default 131072, 64 MiB).
+  Multisampled targets, depth buffers and formats other than 8-bit RGBA / BGRA, RGBA16, R11G11B10,
+  R10G10B10A2 and R32 are not followed; a compute write shows only as a change between two draws.
+  `XCL_SKIP_PS=<hash>,<hash>` leaves out the draws whose console pixel shader has one of these
+  hashes (as `XCL_SKIP_CS` leaves out dispatches), counted in the log: to check that the draw found is the one.
 - **Diagnostics for a bug report** (all off by default; set them in the environment of `xcl run`):
   - `XCL_RUN_SECONDS=n`: the title ends itself after `n` seconds, with the GPU drained and
     `xcl.log` and `report.json` written, so a run of a fixed length can be attached. A value that
