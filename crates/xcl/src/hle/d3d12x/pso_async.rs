@@ -6332,7 +6332,7 @@ mod used_tests {
         assert!(resolution.clone().is_compute(), "a clone lost the retained pipeline kind");
 
         assert!(matches!(
-            resolution.resolve_for_indirect_with_budget(Some(std::time::Duration::ZERO)),
+            resolution.resolve_for_indirect_with_budget((Some(std::time::Duration::ZERO), None, None)),
             IndirectPipelineChoice::InitialFallback { raw, bound_unbuilt: true } if raw == original
         ));
         assert!(!*replacement.build.done.lock().unwrap());
@@ -6394,7 +6394,7 @@ mod used_tests {
         let pending = structured_pending(build.clone(), true);
         assert!(PENDING.insert(original, pending.clone()).is_none());
         let resolution = begin_pipeline_resolution(original).unwrap();
-        let waiter = std::thread::spawn(move || resolution.resolve_for_indirect_with_budget(None));
+        let waiter = std::thread::spawn(move || resolution.resolve_for_indirect_with_budget((None, None, None)));
         while !started.load(Ordering::Acquire) { std::thread::yield_now(); }
         assert_eq!(released(original), 0);
         assert_eq!(build.owners.load(Ordering::Acquire), 0);
@@ -10528,6 +10528,18 @@ mod used_tests {
         assert_eq!(resolve_pending_budgets(&c, cs2, None, budget, None), 0x6868, "a retained dispatch is waited for");
         released(gfx2);
         released(cs2);
+        // So does a bind or an indirect draw that pins its pipeline (`resolve_and_pin_pending`,
+        // `resolve_for_indirect`), which used to wait by `XCL_PSO_WAIT_MS` alone.
+        let (gfx3, cs3) = (0x7E57_C025usize, 0x7E57_C026usize);
+        submit(gfx3, false, slow(0x6969));
+        submit(cs3, true, slow(0x6A6A));
+        let (p, c) = (entry(gfx3).unwrap(), entry(cs3).unwrap());
+        let t = Instant::now();
+        assert_eq!(resolve_and_pin_pending_budgets(gfx3, &p, ResolveMode::Wait, (None, budget, None)).0, gfx3, "a pinned bind is not waited for past the budget");
+        assert!(t.elapsed() < Duration::from_millis(400), "waited {:?}", t.elapsed());
+        assert_eq!(resolve_and_pin_pending_budgets(cs3, &c, ResolveMode::ForBind, (None, budget, None)).0, 0x6A6A, "a pinned dispatch is waited for");
+        released(gfx3);
+        released(cs3);
         let all = Some(Duration::from_secs(5));
         assert_eq!(budget_for(true, all, budget, None), all, "XCL_PSO_WAIT_MS still holds for compute");
         assert_eq!(budget_for(false, all, None, None), all);
@@ -11226,6 +11238,10 @@ pub(super) fn resolve_and_pin_for_bind(pso: usize) -> (usize, Option<NativeGener
 #[derive(Clone, Copy)]
 enum ResolveMode { Lazy, Wait, ForBind }
 
+/// The waits for a pipeline still being built: of every pipeline (`XCL_PSO_WAIT_MS`), of a
+/// graphics one (`XCL_GFX_PSO_WAIT_MS`) and of a compute one (`XCL_CS_PSO_WAIT_MS`).
+type WaitBudgets = (Option<std::time::Duration>, Option<std::time::Duration>, Option<std::time::Duration>);
+
 /// One retained resolver decision. Bind state snapshots it without waiting; a later emission
 /// stage can consume it without looking up a possibly reused title address.
 #[allow(dead_code)]
@@ -11428,12 +11444,13 @@ impl PipelineResolution {
     }
 
     /// Select a native bind from this retained identity only. Lazy never waits; ForBind keeps
-    /// the existing bounded compute wait while graphics remains lazy.
+    /// the existing bounded compute wait (`XCL_CS_PSO_WAIT_MS`, else `XCL_PSO_WAIT_MS`) while
+    /// graphics remains lazy.
     #[allow(dead_code)] // consumed by the native command-list bind integration stage
     pub(super) fn select_for_native_bind(
         &self, mode: NativePipelineBindMode,
     ) -> NativePipelineChoice {
-        self.select_for_native_bind_with_budget(mode, wait_budget())
+        self.select_for_native_bind_with_budget(mode, budget_for(true, wait_budget(), None, cs_wait_budget()))
     }
 
     #[allow(dead_code)] // testable policy core for the next integration stage
@@ -11499,11 +11516,11 @@ impl PipelineResolution {
 
     #[allow(dead_code)] // consumed by the ExecuteIndirect integration stage
     pub(super) fn resolve_for_indirect(&self) -> IndirectPipelineChoice {
-        self.resolve_for_indirect_with_budget(wait_budget())
+        self.resolve_for_indirect_with_budget((wait_budget(), gfx_wait_budget(), cs_wait_budget()))
     }
 
     fn resolve_for_indirect_with_budget(
-        &self, budget: Option<std::time::Duration>,
+        &self, (all, gfx, cs): WaitBudgets,
     ) -> IndirectPipelineChoice {
         if let StructuredResolve::Initial { original, pending, promoted, .. } = &self.0 {
             if let Some(generation) = promoted.get() {
@@ -11518,7 +11535,7 @@ impl PipelineResolution {
                 return IndirectPipelineChoice::Unavailable;
             }
             pending.note_use();
-            let bound = resolve_wait_pending(pending, *original, budget);
+            let bound = resolve_pending_budgets(pending, *original, all, gfx, cs);
             let bound_unbuilt = pending.bound_unbuilt(*original, bound);
             let (raw, generation, stale_fallback) = pin_resolved(
                 *original, pending, bound, bound_unbuilt,
@@ -12281,17 +12298,24 @@ fn resolve_and_pin_mode(pso: usize, mode: ResolveMode) -> (usize, Option<NativeG
 }
 
 fn resolve_and_pin_pending(pso: usize, p: &Arc<Pending>, mode: ResolveMode) -> (usize, Option<NativeGeneration>) {
+    resolve_and_pin_pending_budgets(pso, p, mode, (wait_budget(), gfx_wait_budget(), cs_wait_budget()))
+}
+
+/// `resolve_and_pin_pending` with the budgets of every, graphics and compute pipeline
+/// (`resolve_pending_budgets`): `XCL_GFX_PSO_WAIT_MS` and `XCL_CS_PSO_WAIT_MS` bound these
+/// waits too, not only `XCL_PSO_WAIT_MS`.
+fn resolve_and_pin_pending_budgets(pso: usize, p: &Arc<Pending>, mode: ResolveMode, (all, gfx, cs): WaitBudgets) -> (usize, Option<NativeGeneration>) {
     // Resolve directly against this retained Pending: a concurrent release/address reuse cannot
     // make selection consult a new registry entry while validation still uses the old recipe.
     let resolved = match mode {
         ResolveMode::Lazy => resolve_pending(p, pso),
         ResolveMode::Wait => {
             p.note_use();
-            resolve_wait_pending(p, pso, wait_budget())
+            resolve_pending_budgets(p, pso, all, gfx, cs)
         }
         ResolveMode::ForBind if p.compute => {
             p.note_use();
-            resolve_wait_pending(p, pso, wait_budget())
+            resolve_pending_budgets(p, pso, all, gfx, cs)
         }
         ResolveMode::ForBind => resolve_pending(p, pso),
     };
@@ -12367,7 +12391,7 @@ pub(super) fn resolve_and_pin_if_enabled_identity(pso: usize) -> (usize, Option<
 fn resolve_wait_bound_and_pin(pso: usize) -> ((usize, bool), Option<NativeGeneration>) {
     let Some(p) = entry(pso) else { return ((pso, false), None) };
     p.note_use();
-    let bound = resolve_wait_pending(&p, pso, wait_budget());
+    let bound = resolve_pending_budgets(&p, pso, wait_budget(), gfx_wait_budget(), cs_wait_budget());
     let choice = (bound, p.bound_unbuilt(pso, bound));
     let (resolved, generation, stale_fallback) = pin_resolved(pso, &p, choice.0, choice.1);
     ((resolved, choice.1 || stale_fallback), generation)
