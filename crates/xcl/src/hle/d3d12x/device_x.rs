@@ -1284,15 +1284,24 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                 super::lut3d::created(if placed_hr.is_some() { "CreatePlacedResourceX (sampled: on shared pages)" } else if small_hr.is_some() { "CreatePlacedResourceX (sampled: 4 KiB placement)" } else { "CreatePlacedResourceX (sampled: committed)" }, *ppv, Some(&x), Some(va as usize), true, state);
                 return hr;
             }
-            Err(e) if once(&M, 4) => {
-                let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
-                crate::xlog_warn!(
-                    "D3D12.X: CreatePlacedResourceX texture at {va:#x} (dimension {} {}x{}x{}, {} mips, format {}, {} samples, layout {:#x}, flags {:#x}): not kept in step with the memory ({e})",
-                    u(0), u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()), u(0x18), u16::from_le_bytes(x[0x1C..0x1E].try_into().unwrap()),
-                    u16::from_le_bytes(x[0x1E..0x20].try_into().unwrap()), u(0x20), u(0x24), u(0x2C), u(0x30)
-                )
+            Err(e) => {
+                // If `vram::place_pages` placed this sampled texture with lazy levels,
+                // `title_textures` will never drive `map_levels` for it; map all levels now
+                // so it is backed by the shared pages at `va` instead of staying at 0 tiles.
+                if placed_hr.is_some() && super::vram::level_pages() {
+                    if let Some(r) = ID3D12Resource::from_raw_borrowed(&*ppv) {
+                        super::vram::map_levels(r, None);
+                    }
+                }
+                if once(&M, 4) {
+                    let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
+                    crate::xlog_warn!(
+                        "D3D12.X: CreatePlacedResourceX texture at {va:#x} (dimension {} {}x{}x{}, {} mips, format {}, {} samples, layout {:#x}, flags {:#x}): not kept in step with the memory ({e})",
+                        u(0), u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()), u(0x18), u16::from_le_bytes(x[0x1C..0x1E].try_into().unwrap()),
+                        u16::from_le_bytes(x[0x1E..0x20].try_into().unwrap()), u(0x20), u(0x24), u(0x2C), u(0x30)
+                    )
+                }
             }
-            Err(_) => {}
         }
     }
     if hr >= 0 && !(*ppv).is_null() {
@@ -2037,5 +2046,83 @@ mod tests {
         assert!(weak_vs.upgrade().is_some(), "shared blob stays alive while second PSO holds it");
         forget_base(pso_key2);
         assert!(weak_vs.upgrade().is_none(), "shared blob drops once all owning PSOs are released");
+    }
+
+    #[test]
+    fn lazy_placed_texture_maps_levels_when_title_textures_register_fails() {
+        const ENV: &str = "XCL_TEST_LAZY_UNTRACKED_CHILD";
+        if std::env::var_os(ENV).is_none() {
+            let exe = std::env::current_exe().expect("current test binary");
+            let out = std::process::Command::new(exe)
+                .env(ENV, "1")
+                .env("XCL_TEXTURE_LEVEL_PAGES", "1")
+                .args(["--exact", "hle::d3d12x::device_x::tests::lazy_placed_texture_maps_levels_when_title_textures_register_fails", "--nocapture"])
+                .output()
+                .expect("spawn child test");
+            assert!(
+                out.status.success(),
+                "child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4, IDXGIAdapter};
+
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+            let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP adapter");
+            let mut dev: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).expect("WARP D3D12 device");
+            let dev = dev.unwrap();
+            real::adopt(dev.as_raw(), real::Kind::Device);
+
+            let make_console_2d = |fmt: u32| -> [u8; 0x38] {
+                let mut x = [0u8; 0x38];
+                x[0..4].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+                x[0x10..0x18].copy_from_slice(&256u64.to_le_bytes());
+                x[0x18..0x1C].copy_from_slice(&256u32.to_le_bytes());
+                x[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes()); // DepthOrArraySize = 1
+                x[0x1E..0x20].copy_from_slice(&1u16.to_le_bytes()); // MipLevels = 1
+                x[0x20..0x24].copy_from_slice(&fmt.to_le_bytes());
+                x[0x24..0x28].copy_from_slice(&1u32.to_le_bytes()); // SampleDesc.Count = 1
+                x
+            };
+
+            let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const GUID;
+
+            // Console format 116 (mapped to R16G16B16A16_FLOAT on PC): rejected by title_textures::register,
+            // so lazy tiles must be mapped immediately instead of remaining stuck at 0 tiles.
+            let desc_116 = make_console_2d(116);
+            let mut raw_116 = std::ptr::null_mut();
+            let hr_116 = create_placed_resource_x(dev.as_raw(), 0x7_3000_0000, desc_116.as_ptr(), 0, std::ptr::null(), riid, &mut raw_116);
+            assert_eq!(hr_116, S_OK, "CreatePlacedResourceX(fmt 116) failed: {hr_116:#x}");
+            assert!(!raw_116.is_null());
+            let res_116 = ID3D12Resource::from_raw(raw_116);
+            let k116 = res_116.as_raw() as usize;
+            assert!(super::super::vram::has_lazy_levels(k116), "expected fmt 116 texture to use reserved lazy placement on WARP");
+            assert!(!super::super::vram::has_unmapped_levels(k116), "untracked lazy texture must not remain with unmapped levels");
+            assert!(super::super::vram::mapped_level_tiles(k116).unwrap_or(0) > 0, "untracked lazy texture must have mapped tiles");
+
+            // Control: normal R8G8B8A8_UNORM (fmt 28) is tracked by title_textures::register and stays lazy (0 tiles).
+            let desc_28 = make_console_2d(28);
+            let mut raw_28 = std::ptr::null_mut();
+            let hr_28 = create_placed_resource_x(dev.as_raw(), 0x7_4000_0000, desc_28.as_ptr(), 0, std::ptr::null(), riid, &mut raw_28);
+            assert_eq!(hr_28, S_OK, "CreatePlacedResourceX(fmt 28) failed: {hr_28:#x}");
+            assert!(!raw_28.is_null());
+            let res_28 = ID3D12Resource::from_raw(raw_28);
+            let k28 = res_28.as_raw() as usize;
+            assert!(super::super::vram::has_lazy_levels(k28), "control fmt 28 texture should use lazy levels");
+            assert!(super::super::vram::has_unmapped_levels(k28), "tracked fmt 28 texture should stay lazy until upload");
+            assert_eq!(super::super::vram::mapped_level_tiles(k28), Some(0));
+
+            drop(res_28);
+            drop(res_116);
+        }
     }
 }
