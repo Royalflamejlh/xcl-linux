@@ -362,10 +362,12 @@ pub(super) unsafe fn resolve_uav(dev: *mut c_void, res: *mut c_void, rd: Option<
     }
     // (its states stay the title's: the twin would never be copied)
     if !stencil && (o.cell.inner.lock().unwrap().made_in.unwrap_or(o.state) | o.state) & UNORDERED_ACCESS != 0 {
+        twin_trace(&key, || format!("a UAV of object {:#x} stays a null view: the buffer was made in UNORDERED_ACCESS", res as usize));
         return Resolve::Null("the buffer was made in UNORDERED_ACCESS");
     }
     // (the Cell holds the twin)
-    let Some((twin, _)) = plane_twin(&o, stencil as usize, dev) else { return Resolve::Null("the twin could not be made") };
+    let Some((twin, n)) = plane_twin(&o, stencil as usize, dev) else { return Resolve::Null("the twin could not be made") };
+    twin_trace(&key, || format!("a UAV of the {} plane of object {:#x} is a view of twin #{n}", if stencil { "stencil" } else { "depth" }, res as usize));
     REDIRECTED.fetch_add(1, Ordering::Relaxed);
     Resolve::Twin(twin.as_raw(), if stencil { twin_view(view, key.array) } else { depth_twin_view(view, key.array, key.format == 53) })
 }
@@ -615,6 +617,7 @@ fn plan_with(barriers: &mut Vec<[u32; 8]>, direct: bool, in_step: &mut Vec<u64>,
                     crate::xlog_info!("D3D12.X: depth UAV twin: the title moves depth buffer {res:#x} out of UNORDERED_ACCESS into state {after:#x} after draws tested against its plane: the twin is not copied into it ({c} such transitions so far)");
                 }
             }
+            twin_trace(&key, || format!("out of UNORDERED_ACCESS into {after:#x} (subresource {sub:#x}, direct {direct}): {}", if t.is_none() { "no twin copy (no twin, or a compute list)" } else if plane_newer { "the plane is newer, not copied" } else if entered.load(Ordering::Relaxed) { "the twin is copied into the plane" } else { "the twin's way in was not copied: not copied back" }));
             if let Some((t, k)) = t.filter(|_| entered.load(Ordering::Relaxed) && !plane_newer) {
                 before = COPY_DEST;
                 let c = TO_PLANE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -668,12 +671,14 @@ fn plan_with(barriers: &mut Vec<[u32; 8]>, direct: bool, in_step: &mut Vec<u64>,
             }
             // all of a buffer whose twin now holds its depth plane, on a DIRECT list: a stretch
             // whose draws that test against the buffer are watched (`before_work`)
-            if whole && entered.load(Ordering::Relaxed) {
+            let watched = whole && entered.load(Ordering::Relaxed) && plane_now();
+            if watched {
                 let stretch = begin_stretch(&o.cell);
                 plan.live.push(Acting { id, stretch, cell: Arc::downgrade(&o.cell), res });
             } else if end_stretch(&o.cell) {
                 plan.settled.push(id);
             }
+            twin_trace(&key, || format!("into UNORDERED_ACCESS from {before:#x} (subresource {sub:#x}, direct {direct}): the twin {}; draws testing against it are {}watched", if entered.load(Ordering::Relaxed) { "holds the plane" } else { "does not hold the plane" }, if watched { "" } else { "not " }));
         }
         (b[5], b[6]) = (before, after);
         if before != after {
@@ -757,7 +762,14 @@ fn twin_if_made(o: &Object) -> Option<(ID3D12Resource, u64)> {
 // views a translated shader reaches). Both are copies of whole planes between resources in
 // states XCL knows (the buffer rests in PARK, the twin in UNORDERED_ACCESS): nothing bound on
 // the list changes. A D24S8 buffer's depth plane has no twin: its stretches are not followed.
+// On unless `XCL_DEPTH_PLANE_NOW=0`.
 // ---------------------------------------------------------------------------------------
+
+/// Whether draws inside a `live` stretch are followed (`XCL_DEPTH_PLANE_NOW`, on unless "0").
+fn plane_now() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on(std::env::var("XCL_DEPTH_PLANE_NOW").ok().as_deref(), true))
+}
 
 /// The stretch of `cell` in UNORDERED_ACCESS begins; its number. The two sides hold the same.
 fn begin_stretch(cell: &Cell) -> u64 {
@@ -875,6 +887,7 @@ pub(super) fn before_work(owed: &mut Owed, dsv: Option<usize>) -> Vec<WorkCopy> 
     if let Some((res, _, cell)) = &tested {
         let stretch = cell.live.load(Ordering::Relaxed);
         if stretch != 0 && !owed.0.iter().any(|a| a.id == cell.id) {
+            twin_trace(&cell.key, || format!("a list follows the stretch begun elsewhere from a draw that tests against object {res:#x}"));
             owed.0.push(Acting { id: cell.id, stretch, cell: Arc::downgrade(cell), res: *res });
         }
     }
@@ -891,7 +904,8 @@ pub(super) fn before_work(owed: &mut Owed, dsv: Option<usize>) -> Vec<WorkCopy> 
             Some((_, flags, c)) if Arc::ptr_eq(c, &cell) => Use::Depth { write: flags & 1 == 0 },
             _ => Use::Shader,
         };
-        let (copy, side) = step(Side::of(&cell), u);
+        let was = Side::of(&cell);
+        let (copy, side) = step(was, u);
         if let Some(to_twin) = copy {
             // (no twin: the side stays as it was)
             let Some((c, k)) = whole_copy(&cell, target) else { return true };
@@ -903,12 +917,62 @@ pub(super) fn before_work(owed: &mut Owed, dsv: Option<usize>) -> Vec<WorkCopy> 
                     crate::xlog_info!("D3D12.X: depth UAV twin #{k}: a draw tests against depth buffer {target:#x}, which the title has in UNORDERED_ACCESS, after shaders may have written its twin: the twin is copied into the depth plane first ({n} such copies so far)");
                 }
             }
+            twin_trace(&cell.key, || format!("{u:?} of object {target:#x}: the {} first", if to_twin { "plane is copied into the twin" } else { "twin is copied into the plane" }));
             out.push(WorkCopy { copy: c, to_twin });
+        } else if was != side && matches!(u, Use::Depth { .. }) {
+            twin_trace(&cell.key, || format!("{u:?} of object {target:#x}: the sides held the same, no copy"));
         }
         cell.side.store(side as u8, Ordering::Relaxed);
         true
     });
     out
+}
+
+/// `XCL_TWIN_TRACE=<height>` (a test aid): what XCL does with the depth buffers of that height
+/// that shaders write – the title's transitions into and out of UNORDERED_ACCESS, the copies of
+/// their twins, the DSVs bound and the draws that test against them – a line each for the first
+/// 600 (a mirror's view is 736 high in a retail title).
+fn twin_trace(key: &Key, what: impl FnOnce() -> String) {
+    let h = trace_height();
+    if h == 0 || key.height != h {
+        return;
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) >= 600 {
+        return;
+    }
+    crate::xlog_info!(
+        "D3D12.X: XCL_TWIN_TRACE: frame {}: depth buffer at {:#x} ({}x{}x{}, PC format {}): {}",
+        super::present::counters().1,
+        key.at,
+        key.width,
+        key.height,
+        key.array,
+        key.format,
+        what()
+    );
+}
+
+fn trace_height() -> u32 {
+    static HEIGHT: OnceLock<u32> = OnceLock::new();
+    *HEIGHT.get_or_init(|| std::env::var("XCL_TWIN_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// `XCL_TWIN_TRACE`: list `list` binds the DSV at `dsv`.
+pub(super) fn trace_dsv_bind(list: usize, dsv: usize) {
+    if trace_height() == 0 || DSV_ENTRIES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(d) = DSVS.get(dsv) else { return };
+    let Some(cell) = d.cell.upgrade() else { return };
+    twin_trace(&cell.key, || {
+        format!(
+            "list {list:#x} binds a DSV of object {:#x} (flags {:#x}); {}",
+            d.res,
+            d.flags,
+            if cell.live.load(Ordering::Relaxed) != 0 { format!("in a followed stretch in UNORDERED_ACCESS, the newer side {:?}", Side::of(&cell)) } else { "not in UNORDERED_ACCESS as far as XCL followed it".to_owned() }
+        )
+    });
 }
 
 /// A UAV of a depth buffer stays a null view (`Resolve::Null`).
