@@ -1734,16 +1734,23 @@ unsafe extern "system" fn heap_gpu_start_x(this: *mut c_void) -> u64 {
     h
 }
 
+fn sanitize_descriptor_heap_node_mask(mask: u32) -> u32 {
+    if mask > 1 { 1 } else { mask }
+}
+
 /// The PC heap behind a console CBV/SRV/UAV or sampler heap of description `d` (PC type): views
 /// an SRV / UAV pair per console slot (in the shared shader-visible heap, the title's own a
 /// CPU-only mirror when `shared` – `console_heap`); samplers one per slot, a shader-visible heap
-/// all a shader can index (`console_heap::pc_samplers`).
+/// all a shader can index (`console_heap::pc_samplers`). Console-only flag bits outside
+/// `D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE` are stripped and single-adapter `NodeMask` values
+/// above 1 are clamped to 1 so PC `CreateDescriptorHeap` accepts the description.
 fn pc_descriptor_heap_desc(d: [u32; 4], shared: bool) -> [u32; 4] {
     let sampler = d[0] == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32;
-    let visible = d[2] & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32 != 0;
+    let visible_bit = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32;
+    let visible = d[2] & visible_bit != 0;
     let pc_n = if sampler { super::console_heap::pc_samplers(d[1], visible) } else { d[1].saturating_mul(2) };
-    let flags = if shared { d[2] & !(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32) } else { d[2] };
-    [d[0], pc_n, flags, d[3]]
+    let flags = if shared { 0 } else { d[2] & visible_bit };
+    [d[0], pc_n, flags, sanitize_descriptor_heap_node_mask(d[3])]
 }
 
 /// Every sampler of the PC sampler heap `heap`, all it holds, made the zero sampler: an S# of
@@ -1763,11 +1770,19 @@ unsafe extern "system" fn dev_create_descriptor_heap_x(this: *mut c_void, desc: 
     let mut d = if desc.is_null() { [u32::MAX; 4] } else { *desc };
     let title = d;
     d[0] = pc_heap_type(d[0]);
-    let desc = if desc.is_null() { desc } else { &d as *const [u32; 4] };
     let sampler = d[0] == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32;
     if d[0] != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32 && !sampler {
+        if !desc.is_null()
+            && (d[0] == D3D12_DESCRIPTOR_HEAP_TYPE_RTV.0 as u32
+                || d[0] == D3D12_DESCRIPTOR_HEAP_TYPE_DSV.0 as u32)
+        {
+            d[2] = 0;
+            d[3] = sanitize_descriptor_heap_node_mask(d[3]);
+        }
+        let desc = if desc.is_null() { desc } else { &d as *const [u32; 4] };
         return dev_create_descriptor_heap(this, desc as usize, riid, ppv);
     }
+    let desc = if desc.is_null() { desc } else { &d as *const [u32; 4] };
     let visible = d[2] & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32 != 0;
     let shared = match ID3D12Device::from_raw_borrowed(&this) {
         Some(dev) if !sampler && !desc.is_null() => super::console_heap::shared_heap(dev),
@@ -12537,6 +12552,79 @@ mod descriptor_heap_tests {
             assert_eq!(names_of(&sb).0, GONE, "recorded as a destroyed resource's null view");
             dev_copy_descriptors_simple_x(dev.as_raw(), 1, c, b, XBOX_EXTRA_CBV_SRV_UAV);
             assert_eq!((bytes(sc.shared_srv), names_of(&sc).0), (null, GONE), "a copy of the copy");
+        }
+    }
+
+    #[test]
+    fn pc_descriptor_heap_desc_sanitizes_flags_and_node_mask() {
+        let cbv = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32;
+        let smp = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32;
+        let vis = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32;
+
+        // Console-only flag bits outside SHADER_VISIBLE are stripped, and NodeMask > 1 clamps to 1.
+        assert_eq!(pc_descriptor_heap_desc([cbv, 16, vis | 0x10002, 2], false), [cbv, 32, vis, 1]);
+        assert_eq!(pc_descriptor_heap_desc([cbv, 16, vis | 0x10002, 2], true), [cbv, 32, 0, 1]);
+        assert_eq!(pc_descriptor_heap_desc([cbv, 16, 0x10, 0], false), [cbv, 32, 0, 0]);
+        assert_eq!(pc_descriptor_heap_desc([smp, 64, vis | 0x20, 0xff], false), [smp, 2048, vis, 1]);
+        assert_eq!(pc_descriptor_heap_desc([smp, 64, vis | 0x20, 1], true), [smp, 2048, 0, 1]);
+        assert_eq!(pc_descriptor_heap_desc([smp, 64, 0x40, 0], false), [smp, 64, 0, 0]);
+    }
+
+    /// Console descriptor heaps with console-only flag bits, non-zero RTV/DSV flags, or NodeMask > 1
+    /// must succeed through device #14 while keeping the title's original desc on GetDesc and still
+    /// rejecting unknown heap types. Runs in a child process with shared heaps off to keep global
+    /// heap state isolated and exercise shader-visible PC creation directly.
+    #[test]
+    fn dev_create_descriptor_heap_x_sanitizes_console_flags_and_node_mask() {
+        const CHILD: &str = "XCL_TEST_DESC_HEAP_SANITIZE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hle::d3d12x::real::descriptor_heap_tests::dev_create_descriptor_heap_x_sanitizes_console_flags_and_node_mask",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("XCL_SHARED_SAMPLER_HEAP", "0")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let Some(dev) = warp_device() else { return crate::gpu::recomp::runner::skip_test("no WARP device") };
+        let riid = &ID3D12DescriptorHeap::IID as *const windows::core::GUID as *const GUID;
+        let vis = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32;
+
+        let cases = [
+            ("CBV_SRV_UAV console flags + NodeMask", [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32, 8, vis | 0x10002, 2], true),
+            ("console extra view heap + NodeMask", [XBOX_EXTRA_CBV_SRV_UAV, 8, 0x40, 3], true),
+            ("SAMPLER console flags + NodeMask", [D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32, 16, vis | 0x20, 4], true),
+            ("RTV shader-visible + console flags + NodeMask", [D3D12_DESCRIPTOR_HEAP_TYPE_RTV.0 as u32, 4, vis | 0x10, 2], false),
+            ("DSV console flags + NodeMask", [D3D12_DESCRIPTOR_HEAP_TYPE_DSV.0 as u32, 4, 0x20, 5], false),
+        ];
+
+        unsafe {
+            for (label, title, tracks_title_desc) in cases {
+                let mut p = std::ptr::null_mut();
+                let hr = dev_create_descriptor_heap_x(dev.as_raw(), &title, riid, &mut p);
+                assert!(hr >= 0 && !p.is_null(), "{label}: CreateDescriptorHeap failed with {hr:#x}");
+                let heap = ID3D12DescriptorHeap::from_raw(p);
+                let pc = heap.GetDesc();
+                assert!(pc.NodeMask <= 1, "{label}: PC NodeMask {}", pc.NodeMask);
+                if tracks_title_desc {
+                    let mut got = [0u32; 4];
+                    heap_get_desc_x(p, got.as_mut_ptr() as *mut c_void);
+                    assert_eq!(got, title, "{label}: GetDesc must preserve title desc");
+                } else {
+                    assert_eq!(pc.Flags, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, "{label}: RTV/DSV PC Flags");
+                }
+                drop(heap);
+            }
+
+            let mut p = std::ptr::null_mut();
+            let invalid = [99u32, 4, 0x10, 2];
+            let hr = dev_create_descriptor_heap_x(dev.as_raw(), &invalid, riid, &mut p);
+            assert!(hr < 0 && p.is_null(), "unknown heap type must not be sanitized: hr={hr:#x}");
         }
     }
 }
