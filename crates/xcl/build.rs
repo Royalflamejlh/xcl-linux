@@ -4,7 +4,7 @@ use std::process::Command;
 // `pso.rs` also contains cache storage and pipeline setup. Keep it out of the source hash so
 // those changes do not discard translations; bump this only when its container parsing,
 // translation options, profiles, or post-translation HLSL changes.
-const TRANSLATION_GLUE_REVISION: &str = "pso-glue-v4-linux-multidimensional-direct";
+const TRANSLATION_GLUE_REVISION: &str = "pso-glue-v5-linux-multidimensional-direct";
 
 const TRANSLATOR_SOURCES: &[&str] = &[
     "src/gpu/dxbc.rs",
@@ -13,7 +13,6 @@ const TRANSLATOR_SOURCES: &[&str] = &[
     "src/gpu/rdna2_xbox.rs",
     "src/gpu/recomp/cfg.rs",
     "src/gpu/recomp/code_loads.rs",
-    "src/gpu/recomp/dxc.rs",
     "src/gpu/recomp/emit.rs",
     "src/gpu/recomp/mesh_wave.rs",
     "src/gpu/recomp/mod.rs",
@@ -22,6 +21,8 @@ const TRANSLATOR_SOURCES: &[&str] = &[
     "src/gpu/shader.rs",
     "src/gpu/xbox.rs",
 ];
+
+const LEGACY_TRANSLATOR_SOURCE_ID: &str = "35a3ab2f5e487481";
 
 /// The per-lane form's sources (`XCL_PER_LANE`): part of only its own cache entries' identity,
 /// so editing them does not invalidate the HLSL path's.
@@ -56,9 +57,9 @@ use source_hash::{add, add_source};
 // Bump when the native builder (including the D3D12.X glue in real.rs) changes the
 // mapping from a journal recipe to driver descriptors or blob acceptance. Shader
 // translator/toolchain, driver, adapter, settings and per-file stamps are keyed separately.
-const NATIVE_PREPARATION_ABI: &[u8] = b"xcl-native-preparation-v1";
+const NATIVE_PREPARATION_ABI: &[u8] = b"xcl-native-preparation-v2";
+const LEGACY_PIPELINE_LAYOUT_ID: &str = "8aeabcb8e2578671";
 const PREPARATION_LAYOUT_SOURCES: &[&str] = &[
-    "src/gpu/recomp/pso.rs",          // root signatures, translation glue, split pipeline layout
     "src/hle/d3d12x/real/two_pass_identity.rs", // driver-blob identities for both mesh passes
     "src/hle/d3d12x/gfx_records.rs",  // normalized recipe fields and reconstruction
 ];
@@ -115,6 +116,7 @@ fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let layout = preparation_layout_id(root);
     println!("cargo:rustc-env=XCL_PIPELINE_LAYOUT_ID={layout:016x}");
+    println!("cargo:rustc-env=XCL_LEGACY_PIPELINE_LAYOUT_ID={LEGACY_PIPELINE_LAYOUT_ID}");
     println!("cargo:rustc-env=XCL_NATIVE_PREPARATION_ID={:016x}", preparation_source_id(layout));
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     add(&mut h, b"xcl-translator-source-v1\0");
@@ -128,6 +130,7 @@ fn main() {
         add(&mut h, &[0]);
     }
     println!("cargo:rustc-env=XCL_TRANSLATOR_SOURCE_ID={h:016x}");
+    println!("cargo:rustc-env=XCL_LEGACY_TRANSLATOR_SOURCE_ID={LEGACY_TRANSLATOR_SOURCE_ID}");
     let mut p = 0xcbf2_9ce4_8422_2325u64;
     for relative in PER_LANE_SOURCES {
         println!("cargo:rerun-if-changed={relative}");

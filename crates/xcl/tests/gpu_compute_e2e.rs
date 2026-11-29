@@ -160,8 +160,10 @@ fn split_compute_prefers_the_offline_whole_pipeline() {
     assert!(files.next().is_none() && blob.metadata().unwrap().len() > 0);
     for case in ["hit","stale","miss"] {
         if case == "stale" { fs::write(&blob, b"rejected driver cache fixture").unwrap(); }
+        // (16: the entry block, with its thread limit test, is about 50 instructions, and a block
+        // over 4 x the limit keeps the program whole)
         run(Command::new(std::env::current_exe().unwrap()).args(["--exact","split_compute_prefers_the_offline_whole_pipeline","--nocapture"])
-            .env("XCL_DIRECT_SPLIT_INSTRUCTIONS","12").env("XCL_TEST_WHOLE_CASE",case));
+            .env("XCL_DIRECT_SPLIT_INSTRUCTIONS","16").env("XCL_TEST_WHOLE_CASE",case));
         assert_eq!(blob.exists(), case == "hit");
     }
     fs::remove_dir_all(dir).unwrap();
@@ -386,6 +388,57 @@ fn a_title_pipeline_with_a_node_mask_takes_the_offline_blob() {
     assert_eq!(fs::read(&after[0]).unwrap(), kept, "the offline blob was replaced: the driver refused it");
 }
 
+/// A title's preparation worker (`XCL_PRECOMPILE_PARENT`) leaves the whole form of a split
+/// program in the driver cache besides its pieces: the title needs it at a split program's first
+/// ExecuteIndirect, and builds it there itself when it is missing.
+#[test]
+fn a_preparation_worker_also_builds_a_split_programs_whole_form() {
+    use std::{fs, process::Command};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if xcl::gpu::recomp::dxc::location().is_err() {
+        runner::skip_test("no DXC");
+        return;
+    }
+    if !runner::wave32_supported().unwrap_or(false) {
+        runner::skip_test("no wave32 GPU");
+        return;
+    }
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("xcl-worker-whole-{}-{nonce}", std::process::id()));
+    let input = dir.join("input");
+    let cache = dir.join("cache");
+    fs::create_dir_all(&input).unwrap();
+    fs::write(input.join("split.bin"), console_cs(&split_program(), 2 << 1 | 1 << 7, [32, 1, 1])).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_xcl"))
+        .arg("shaders")
+        .arg(&input)
+        .args(["--precompile", "--pipelines", "--windows", "1"])
+        .env("XCL_DXIL_CACHE", &cache)
+        .env("XCL_DIRECT_DXIL", "1")
+        .env("XCL_DIRECT_SPLIT_INSTRUCTIONS", "12")
+        .env("XCL_PSO_DISK_CACHE", "1")
+        // as `pipelines_in_workers` starts it: this test is its parent
+        .env("XCL_PRECOMPILE_PARENT", std::process::id().to_string())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{text}
+{}", String::from_utf8_lossy(&out.stderr));
+    let files: Vec<_> = fs::read_dir(cache.join("driver")).unwrap().flatten().map(|e| e.path()).collect();
+    let is_piece = |p: &std::path::Path| {
+        p.extension().is_some_and(|e| e == "pso") && p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".chain.pso"))
+    };
+    let pieces = files.iter().filter(|p| is_piece(p)).count();
+    let whole = files.iter().filter(|p| p.extension().is_some_and(|e| e == "pso") && !is_piece(p)).count();
+    assert!(pieces >= 2, "a blob for each split piece: {files:?}\n{text}");
+    assert_eq!(whole, 1, "one blob for the whole form: {files:?}\n{text}");
+    assert!(text.contains(&format!("pipelines made on the GPU {}, refused 0", pieces + whole)), "the whole form was not built: {text}");
+    assert_eq!(files.len(), pieces + whole, "only a blob for each piece and the whole form: {files:?}
+{text}");
+    assert!(files.iter().all(|p| p.metadata().unwrap().len() > 0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// 16×8 threads per group (two wave64s), s[0:1] = output base and row width, TGID_X/Y in
 /// s2/s3, thread ids in v0/v1: each thread writes its global (x, y), and through LDS +
 /// s_barrier the (x, y) of the thread at the mirrored index, which is in the other wave.
@@ -472,7 +525,7 @@ fn synchronous_compute_manifest_records_first_bind() {
     let events: Vec<_> = manifest.lines().skip(1).collect();
     assert_eq!(events.len(), 2, "{manifest}");
     assert!(events[0].contains("\tbuild\tcompute\t"), "{manifest}");
-    assert!(events[1].ends_with("\tuse\tb3b2fd750cde2d8d\tcompute\tready"), "{manifest}");
+    assert!(events[1].ends_with("\tuse\tb3b2fd750cde2d8d\tcompute\tready\t-"), "{manifest}");
 }
 
 /// Hand the wave64 mirror program to the CreateComputePipelineState hook, dispatch the
@@ -660,8 +713,13 @@ fn async_compute_pso_registers_real_pso_and_not_standin() {
     assert!(!real::is_translated_compute(standin_raw), "stand-in must remain unregistered after background build");
     assert!(real::pso_root_signature(real_raw).is_some(), "real compute PSO must have an ABI root signature");
 
-    // Releasing the stand-in must release and forget the background-built real PSO too.
+    // Releasing the stand-in must release and forget the background-built real PSO too: once the
+    // queues are past it (late release since eb49926b; `XCL_LATE_RELEASE=0`: in the call).
     drop(pso);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while real::is_translated_compute(real_raw) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     assert!(!real::is_translated_compute(real_raw), "forgetting released async compute PSO must clean up TRANSLATED_COMPUTE");
 }
 

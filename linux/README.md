@@ -5,7 +5,7 @@ The aim is to run on stock vkd3d-proton: `master` `71cae091` (2026-11-25) with i
 patch, and the next release once it ships. Every fix goes in XCL, nothing in the layers. It moves as pull requests merge or new ones help. Measured on NVIDIA (RTX 4060 Ti 16 GB, driver
 615.71.09); AMD / RADV not tested.
 
-Updated 2026-11-27.
+Updated 2026-11-29.
 
 ## What it is
 
@@ -17,16 +17,18 @@ so its merge brings `main` up to `f9a0cb80`.
 program's `ExecuteIndirect` now runs its pieces only once its indirect set (pieces and whole form on the CBV root, built on
 one background thread) is ready; until then it runs the whole form, built on the title's thread (#2404 ran the pieces
 without it). #751's commit has been in `main` since #2844 (`fa671a2f`), so it leaves the table too.
+`main` `1bd9cee1` (2026-11-29, with #3203: `nvidia-dev` merged into `main`) is merged on top of that. `main` now has
+#1599, #2082, #1803 and #3090, and its own forms of #688 (`3842807a`), #3091 (`7e242379`) and the stack's
+multidimensional-groups commit (`daae0330`, the change of #3189), so those leave the table. It has #684's
+`CopyFromSubresource` argument fix in its own form (`adccb7d8`); #684's destination guard stays. It has an earlier
+copy of #2229 (`41f1a85a`); the stack keeps #2229's head over it. #1520 (test only) is merged after it.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
 | #684 | `e56dbc3f` | fixes the #662 crash in `xg::copy_from` |
-| #1599 | `5b1518fc` | DirectStorage requests failing at the world load |
 | #1860 | `bb2165b9` | dxil-spirv crashing on XCL's direct DXIL |
-| #2082 | `cab89ed5` | dxil-spirv writing SPIR-V `spirv-val` rejects |
-| #1803 | `cb007514` | heap addresses the world's shaders read |
 | #2229 | `98a629a3` | the constant data that left the world flat grey |
-| #1975 | `72960386` | (with the two above) the world in place of grey (its mesh barrier guard is left out: `main`'s wider one, 2ca91276, covers it) |
+| #1975 | `72960386` | (with #2229 and #1803, now in `main`) the world in place of grey (its mesh barrier guard is left out: `main`'s wider one, 2ca91276, covers it) |
 | #2753 | `e07d03bf` | 3-D LUT pages: no white overexposure |
 | #2551 | `3567b2ef` | XCL's pipeline blob cache (the precompile builds every split program's whole form; `main` builds it only for those an earlier run used through `ExecuteIndirect`) |
 | #2070 | `d6bd4170` | 64 MB stacks for offline pipeline builds (a dxil-spirv stack overflow) |
@@ -34,7 +36,6 @@ without it). #751's commit has been in `main` since #2844 (`fa671a2f`), so it le
 | #2762 | `496ef578` | one texture per view-by-address, not one per padding pattern (#2743) |
 | #2864 | `68cce725` | `XCL_DSTORAGE_CACHE`, an opt-in cache for DirectStorage reads |
 | #1479 | `70364190` | under Wine the final `report.json` is written at the title's exit (#1461) |
-| #688 | `760f742b` | a private heap per DXC compiler: the launch pass under Wine is no longer held on one shared heap |
 | (ours) `arch/window-title-commit` | `ad88ffc6` | the build's commit in XCL's window title, log and `report.json`; not a pull request yet |
 | #867 | `021b2c33` | keeps vkd3d-proton's native vtables and wraps the title's fences (#175) |
 | #2477 | `5225ddcb` | patches the assert-checked vtables in place under Wine (#175) |
@@ -42,10 +43,8 @@ without it). #751's commit has been in `main` since #2844 (`fa671a2f`), so it le
 | #1462 | `813615c9` | the e2e title's cloak check accepts that hidden window |
 | #3154 | `bacb6f04` | compute programs with a static sampler get direct DXIL again: `main`'s DispatchX prologue (`d9403543`) sent 567 of the title's 1,636 to HLSL |
 | (ours) | `c49ab7c9` | the same for a compute program's scratch (offered on #3154) |
-| (ours, stack only; #3189) | `b7f0f86f` | multidimensional compute groups take direct DXIL again (the direct path has the console-linear reorder, `lanes.rs`); their HLSL builds reached 43.8 and 45.9 GB in single launch-pass workers under Wine. #3189 is the same change for `main` |
-| #3090 | `b3e67617` | keeps barriers carrying console hint flags (cherry-picked from its `nvidia-dev` branch, with `nvidia-dev`'s `runner::device` for its test) |
-| #3091 | `64aa28f0` | derived pipelines keep the shared bytecode (cherry-picked from its `nvidia-dev` branch) |
 | #3092 | `d40a1540` | a 2 MiB grain for allocator page size two (cherry-picked from its `nvidia-dev` branch, with `nvidia-dev`'s `Uma::block_len` for its test) |
+| #1520 | `6159773d` | test only: four list_x barrier tests stop leaking imported heap resource references (a RADV suite poison) |
 
 Merge conflicts were resolved by keeping both sides, except where `main` already does what the pull request did; see each merge commit.
 

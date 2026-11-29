@@ -367,6 +367,9 @@ fn create2_fn() -> Result<Option<CreateInstance2>, String> {
 
 /// A serialized process heap for one DXC compiler. DXC allocates heavily through `IMalloc`;
 /// one private heap per compiler keeps its workers off the process heap's global lock.
+/// The heap is never destroyed: a block DXC keeps after its compiler and allocator are gone
+/// (lazily made global state, freed later through another compiler) must stay valid.
+/// Pool workers never exit, so their heaps live until the process ends anyway.
 #[windows::core::implement(IMalloc)]
 struct DxcMalloc {
     heap: windows_sys::Win32::Foundation::HANDLE,
@@ -433,12 +436,6 @@ impl IMalloc_Impl for DxcMalloc_Impl {
     }
 }
 
-impl Drop for DxcMalloc {
-    fn drop(&mut self) {
-        let _ = unsafe { windows_sys::Win32::System::Memory::HeapDestroy(self.heap) };
-    }
-}
-
 thread_local! {
     static COMPILER: RefCell<Option<IDxcCompiler3>> = const { RefCell::new(None) };
 }
@@ -448,37 +445,48 @@ fn compiler() -> Result<IDxcCompiler3, String> {
         if let Some(x) = c.borrow().as_ref() {
             return Ok(x.clone());
         }
-        let mut p = std::ptr::null_mut();
-        let mut hr = HRESULT(crate::util::E_NOTIMPL);
-        if let Some(create2) = create2_fn()? {
-            let malloc: IMalloc = DxcMalloc::new()?.into();
-            hr = unsafe { create2(malloc.as_raw(), &CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut p) };
+        let (x, _) = new_compiler(create2_fn()?, create_fn()?)?;
+        *c.borrow_mut() = Some(x.clone());
+        Ok(x)
+    })
+}
+
+/// A compiler on a private heap through `create2` (true), or, when that path fails in any way
+/// (no heap, an error HRESULT, no object), through `create` on the process heap (false).
+fn new_compiler(create2: Option<CreateInstance2>, create: CreateInstance) -> Result<(IDxcCompiler3, bool), String> {
+    let mut p = std::ptr::null_mut();
+    if let Some(create2) = create2 {
+        let private = DxcMalloc::new().and_then(|m| {
+            let malloc: IMalloc = m.into();
+            let hr = unsafe { create2(malloc.as_raw(), &CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut p) };
             if hr.is_ok() && !p.is_null() {
+                Ok(())
+            } else {
+                Err(format!("DxcCreateInstance2: {hr:?}"))
+            }
+        });
+        match private {
+            Ok(()) => {
                 static LOGGED: AtomicBool = AtomicBool::new(false);
                 if !LOGGED.swap(true, Ordering::Relaxed) {
                     crate::xlog_info!("DXC: compiler workers use private heaps");
                 }
-            } else if hr.0 == crate::util::E_INVALIDARG {
+                return Ok((unsafe { IDxcCompiler3::from_raw(p) }, true));
+            }
+            Err(e) => {
                 static WARNED: AtomicBool = AtomicBool::new(false);
                 if !WARNED.swap(true, Ordering::Relaxed) {
-                    crate::xlog_warn!("DXC: DxcCreateInstance2 rejected a private allocator; using DxcCreateInstance");
+                    crate::xlog_warn!("DXC: no compiler on a private heap ({e}); using DxcCreateInstance");
                 }
                 p = std::ptr::null_mut();
-            } else {
-                return Err(format!("DxcCreateInstance2: {hr:?}"));
             }
         }
-        if p.is_null() {
-            let create = create_fn()?;
-            hr = unsafe { create(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut p) };
-        }
-        if hr.is_err() || p.is_null() {
-            return Err(format!("DxcCreateInstance: {hr:?}"));
-        }
-        let x = unsafe { IDxcCompiler3::from_raw(p) };
-        *c.borrow_mut() = Some(x.clone());
-        Ok(x)
-    })
+    }
+    let hr = unsafe { create(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut p) };
+    if hr.is_err() || p.is_null() {
+        return Err(format!("DxcCreateInstance: {hr:?}"));
+    }
+    Ok((unsafe { IDxcCompiler3::from_raw(p) }, false))
 }
 
 #[cfg(test)]
@@ -545,6 +553,81 @@ mod private_heap_tests {
                 assert!(valid_dxil_container(&dxil));
             }
         });
+    }
+
+    #[test]
+    fn private_dxc_heap_outlives_its_allocator() {
+        // a block DXC keeps after the compiler and its allocator are released (e.g. lazily made
+        // global state) is still memory: the heap is not destroyed with the allocator
+        let malloc: IMalloc = DxcMalloc::new().unwrap().into();
+        let p = unsafe { malloc.Alloc(4096) }.cast::<u8>();
+        assert!(!p.is_null());
+        unsafe { std::ptr::write_bytes(p, 0x5a, 4096) };
+        drop(malloc);
+        assert!((0..4096).all(|i| unsafe { p.add(i).read() } == 0x5a));
+    }
+
+    unsafe extern "system" fn no_interface(_: *mut c_void, _: *const GUID, _: *const GUID, p: *mut *mut c_void) -> HRESULT {
+        unsafe { *p = std::ptr::null_mut() };
+        HRESULT(0x8000_4002u32 as i32) // E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn class_not_registered(_: *mut c_void, _: *const GUID, _: *const GUID, p: *mut *mut c_void) -> HRESULT {
+        unsafe { *p = std::ptr::null_mut() };
+        HRESULT(0x8004_0154u32 as i32) // REGDB_E_CLASSNOTREG
+    }
+
+    unsafe extern "system" fn ok_without_object(_: *mut c_void, _: *const GUID, _: *const GUID, p: *mut *mut c_void) -> HRESULT {
+        unsafe { *p = std::ptr::null_mut() };
+        HRESULT(0)
+    }
+
+    #[test]
+    fn failed_private_heap_compiler_falls_back_to_dxc_create_instance() {
+        if location().is_err() {
+            crate::gpu::recomp::runner::skip_test("no DXC");
+            return;
+        }
+        let create = create_fn().unwrap();
+        for create2 in [no_interface as CreateInstance2, class_not_registered, ok_without_object] {
+            let (c, private) = new_compiler(Some(create2), create).unwrap();
+            assert!(!private);
+            let dxil = compile_with(&c, "[numthreads(4, 1, 1)] void main() {}", "main", "cs_6_6", &[]).unwrap();
+            assert!(valid_dxil_container(&dxil));
+        }
+    }
+
+    #[test]
+    fn private_heap_compiler_gives_the_same_dxil_as_the_process_heap() {
+        if location().is_err() {
+            crate::gpu::recomp::runner::skip_test("no DXC");
+            return;
+        }
+        let Some(create2) = create2_fn().unwrap() else {
+            crate::gpu::recomp::runner::skip_test("DXC has no DxcCreateInstance2");
+            return;
+        };
+        let create = create_fn().unwrap();
+        let (private, on_private) = new_compiler(Some(create2), create).unwrap();
+        let (plain, on_plain) = new_compiler(None, create).unwrap();
+        assert!(on_private && !on_plain);
+        let src = r#"
+            Texture2D<float4> t : register(t0);
+            SamplerState s : register(s0);
+            cbuffer c : register(b0) { float4 k[8]; uint n; };
+            float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+                float4 acc = 0;
+                [loop] for (uint i = 0; i < n; i++) {
+                    float4 x = t.Sample(s, uv + k[i & 7].xy);
+                    acc = x.a > 0.5 ? acc + x * k[i & 7] : max(acc, x.zyxw);
+                }
+                return acc * rsqrt(dot(acc, acc) + 1e-6);
+            }
+        "#;
+        let a = compile_with(&private, src, "main", "ps_6_6", &[]).unwrap();
+        let b = compile_with(&plain, src, "main", "ps_6_6", &[]).unwrap();
+        assert!(valid_dxil_container(&a));
+        assert_eq!(a, b);
     }
 }
 
@@ -974,7 +1057,11 @@ unsafe fn output(status: windows::core::Result<HRESULT>, errors: windows::core::
 }
 
 fn compile_whole(src: &str, entry: &str, profile: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
-    let c = compiler()?;
+    compile_with(&compiler()?, src, entry, profile, extra)
+}
+
+/// `compile_whole` through the compiler `c`.
+fn compile_with(c: &IDxcCompiler3, src: &str, entry: &str, profile: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
     let mut args: Vec<Vec<u16>> = ["-E", entry, "-T", profile, "-HV", "2021"].iter().map(|a| crate::util::wide(a)).collect();
     // DXC's optimiser was superlinear on translated programs full of short-circuit `?:` /
     // `&&` / `if` per instruction (a 1589-instruction console CS: ~6 min and > 30 GB at -O3).
@@ -1030,19 +1117,119 @@ pub(super) fn toolchain_identity() -> &'static str {
     })
 }
 
-/// FNV-1a 64 of the inputs that determine the DXIL.
+/// Generated sources shorter than this are keyed without comments and indentation. Above this
+/// threshold source length also selects DXC optimization flags, so the exact text stays in the key.
+const KEY_CODE_LINES_BELOW: usize = 1024 * 1024 - 64 * 1024;
+
 fn cache_key_for_toolchain(src: &str, entry: &str, profile: &str, toolchain: &str) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for part in [env!("CARGO_PKG_VERSION"), toolchain, profile, entry, src] {
-        for b in part.bytes().chain([0u8]) {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
+    key_for_toolchain(src, entry, profile, toolchain, src.len() < KEY_CODE_LINES_BELOW && code_lines_keyable(src))
+}
+
+fn exact_key_for_toolchain(src: &str, entry: &str, profile: &str, toolchain: &str) -> u64 {
+    key_for_toolchain(src, entry, profile, toolchain, false)
+}
+
+fn code_lines_keyable(src: &str) -> bool {
+    if src.contains("__LINE__") || src.contains("??/") {
+        return false;
+    }
+    if src.lines().any(|line| line.trim_start().strip_prefix('#').is_some_and(|rest| rest.trim_start().starts_with("line"))) {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    !bytes.iter().enumerate().any(|(i, &byte)| {
+        byte == b'\\' && {
+            let next = bytes[i + 1..].iter().position(|&n| !matches!(n, b' ' | b'\t' | 0x0b | 0x0c));
+            next.is_none_or(|n| matches!(bytes[i + 1 + n], b'\n' | b'\r'))
         }
+    })
+}
+
+fn key_for_toolchain(src: &str, entry: &str, profile: &str, toolchain: &str, code_lines: bool) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for part in [env!("CARGO_PKG_VERSION"), toolchain, profile, entry] {
+        h = fnv_bytes(h, part.bytes().chain([0]));
+    }
+    if code_lines {
+        h = fnv_bytes(h, b"code lines\0".iter().copied());
+        hash_code_lines(h, src)
+    } else {
+        fnv_bytes(h, src.bytes().chain([0]))
+    }
+}
+
+fn fnv_bytes(mut h: u64, bytes: impl Iterator<Item = u8>) -> u64 {
+    for byte in bytes {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
     }
     h
 }
 
+fn hash_code_lines(mut h: u64, src: &str) -> u64 {
+    let mut line = Vec::with_capacity(256);
+    let (mut block, mut string) = (false, false);
+    let flush = |h: &mut u64, line: &mut Vec<u8>| {
+        if let (Some(start), Some(end)) = (
+            line.iter().position(|b| !b.is_ascii_whitespace()),
+            line.iter().rposition(|b| !b.is_ascii_whitespace()),
+        ) {
+            *h = fnv_bytes(*h, line[start..=end].iter().copied().chain([b'\n']));
+        }
+        line.clear();
+    };
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if block {
+            if byte == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                block = false;
+                line.push(b' ');
+                i += 2;
+                continue;
+            }
+            if byte == b'\n' { flush(&mut h, &mut line); }
+            i += 1;
+            continue;
+        }
+        if string {
+            line.push(byte);
+            if byte == b'\\' {
+                if let Some(&next) = bytes.get(i + 1) {
+                    line.push(next);
+                    i += 2;
+                    continue;
+                }
+            } else if byte == b'"' || byte == b'\n' {
+                string = false;
+                if byte == b'\n' { line.pop(); flush(&mut h, &mut line); }
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+                line.push(b' ');
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => { block = true; i += 2; continue; }
+            b'"' => { string = true; line.push(byte); }
+            b'\n' => flush(&mut h, &mut line),
+            _ => line.push(byte),
+        }
+        i += 1;
+    }
+    flush(&mut h, &mut line);
+    h
+}
+
 pub(crate) fn cache_key(src: &str, entry: &str, profile: &str) -> u64 {
+    exact_key_for_toolchain(src, entry, profile, toolchain_identity())
+}
+
+pub(crate) fn generated_cache_key(src: &str, entry: &str, profile: &str) -> u64 {
     cache_key_for_toolchain(src, entry, profile, toolchain_identity())
 }
 
@@ -1258,7 +1445,7 @@ fn compile_cached_in_with<F>(dir: &Path, src: &str, entry: &str, profile: &str, 
 where
     F: FnOnce() -> Result<Vec<u8>, String>,
 {
-    compile_cached_in_observed(dir, src, entry, profile, cache_counters(), compile_one)
+    compile_cached_keyed(dir, src, cache_key(src, entry, profile), entry, profile, cache_counters(), compile_one)
 }
 
 const ERR_MAGIC: &[u8; 8] = b"XCLDXCE1";
@@ -1318,6 +1505,7 @@ fn store_error_file(file: &Path, key: u64, src_len: usize, reason: &str) {
     }
 }
 
+#[cfg(test)]
 fn compile_cached_in_observed<F>(
     dir: &Path,
     src: &str,
@@ -1329,7 +1517,21 @@ fn compile_cached_in_observed<F>(
 where
     F: FnOnce() -> Result<Vec<u8>, String>,
 {
-    let key = cache_key(src, entry, profile);
+    compile_cached_keyed(dir, src, cache_key(src, entry, profile), entry, profile, counters, compile_one)
+}
+
+fn compile_cached_keyed<F>(
+    dir: &Path,
+    src: &str,
+    key: u64,
+    entry: &str,
+    profile: &str,
+    counters: &CacheCounters,
+    compile_one: F,
+) -> Result<(Vec<u8>, bool), String>
+where
+    F: FnOnce() -> Result<Vec<u8>, String>,
+{
     let dir = normalized_cache_dir(dir);
     let file = dir.join(format!("{key:016x}.dxil"));
     let err_file = dir.join(format!("{key:016x}.err"));
@@ -1476,7 +1678,43 @@ pub fn in_cached_only() -> bool {
 }
 
 pub fn compile_cached(src: &str, entry: &str, profile: &str) -> Result<(Vec<u8>, bool), String> {
-    compile_cached_in(&cache_dir(), src, entry, profile)
+    compile_generated_in(&cache_dir(), src, entry, profile)
+}
+
+fn compile_generated_in(dir: &Path, src: &str, entry: &str, profile: &str) -> Result<(Vec<u8>, bool), String> {
+    compile_generated_in_with(dir, src, entry, profile, || compile(src, entry, profile, &[]))
+}
+
+fn compile_generated_in_with<F>(dir: &Path, src: &str, entry: &str, profile: &str, compile_one: F) -> Result<(Vec<u8>, bool), String>
+where
+    F: FnOnce() -> Result<Vec<u8>, String>,
+{
+    let key = generated_cache_key(src, entry, profile);
+    let legacy = cache_key(src, entry, profile);
+    if key != legacy {
+        let dir = normalized_cache_dir(dir);
+        let file = dir.join(format!("{key:016x}.dxil"));
+        let legacy_file = dir.join(format!("{legacy:016x}.dxil"));
+        let flight = cache_flight((dir.clone(), key));
+        let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(_process_guard) = process_cache_lock(&file) {
+            if let Some(bytes) = cached_file(&file).or_else(|| {
+                let bytes = cached_file(&legacy_file)?;
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let temporary = file.with_extension(format!("promote.tmp{}", std::process::id()));
+                    if std::fs::write(&temporary, &bytes).is_ok() {
+                        let _ = std::fs::rename(&temporary, &file);
+                    }
+                    let _ = std::fs::remove_file(temporary);
+                }
+                Some(bytes)
+            }) {
+                cache_counters().hits.fetch_add(1, Ordering::Relaxed);
+                return Ok((bytes, true));
+            }
+        }
+    }
+    compile_cached_keyed(dir, src, key, entry, profile, cache_counters(), compile_one)
 }
 
 #[cfg(test)]
@@ -1599,6 +1837,52 @@ mod cache_tests {
         assert_eq!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-a/signer-a"));
         assert_ne!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-b/signer-a"));
         assert_ne!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-a/signer-b"));
+    }
+
+    #[test]
+    fn generated_cache_keys_ignore_only_comments_and_outer_indentation() {
+        let key = |src: &str| cache_key_for_toolchain(src, "main", "cs_6_6", "tc");
+        let a = "// generated\n[numthreads(1,1,1)]\nvoid main() {\n    // pc: 0000\n    uint x = 1; /* note */\n}\n";
+        let b = "// another header\n[numthreads(1,1,1)]\nvoid main() {\n  uint x = 1;\n}\n";
+        assert_eq!(key(a), key(b));
+        assert_ne!(key(a), key(&a.replace("uint x = 1", "uint x = 2")));
+        assert_ne!(key(a), key(&a.replace("uint x", "uint  x")), "spaces inside a code line remain semantic");
+        assert_ne!(exact_key_for_toolchain(a, "main", "cs_6_6", "tc"), exact_key_for_toolchain(b, "main", "cs_6_6", "tc"));
+    }
+
+    #[test]
+    fn generated_cache_keys_keep_line_sensitive_sources_exact() {
+        for source in [
+            "uint x = __LINE__;\n",
+            "#line 40\nuint x = 1;\n",
+            "uint x = 1; // continued \\\nuint y = 2;\n",
+            "uint x = 1; // trigraph ??/\nuint y = 2;\n",
+        ] {
+            assert!(!code_lines_keyable(source));
+            assert_ne!(cache_key_for_toolchain(source, "main", "cs_6_6", "tc"), cache_key_for_toolchain(&format!("// other\n{source}"), "main", "cs_6_6", "tc"));
+        }
+    }
+
+    #[test]
+    fn generated_cache_promotes_an_exact_legacy_entry_without_compiling() {
+        let dir = std::env::temp_dir().join(format!("xcl-dxil-key-promotion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source = "[numthreads(1,1,1)] void main() { /* old key */ }";
+        let expected = synthetic_dxil(31);
+        let (_, old_hit) = compile_cached_in_with(&dir, source, "main", "cs_6_6", || Ok(expected.clone())).unwrap();
+        assert!(!old_hit);
+        let calls = AtomicUsize::new(0);
+        let (promoted, hit) = compile_generated_in_with(&dir, source, "main", "cs_6_6", || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(synthetic_dxil(32))
+        }).unwrap();
+        assert!(hit);
+        assert_eq!(promoted, expected);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let twin = source.replace("old key", "different comment");
+        let (shared, hit) = compile_generated_in_with(&dir, &twin, "main", "cs_6_6", || panic!("comment twin recompiled")).unwrap();
+        assert!(hit && shared == expected);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

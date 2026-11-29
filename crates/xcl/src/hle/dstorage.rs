@@ -39,6 +39,7 @@ mod parallel;
 #[path = "dstorage/unpack_cache.rs"]
 mod unpack_cache;
 
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -68,6 +69,7 @@ const E_ACCESS_VIOLATION: HRESULT = 0x8924_0009u32 as i32;
 const E_DESTINATION_SIZE: HRESULT = 0x8924_000Fu32 as i32;
 const E_QUEUE_CLOSED: HRESULT = 0x8924_0010u32 as i32;
 const E_QUEUE_PRIORITY: HRESULT = 0x8924_0013u32 as i32;
+const E_MEMORY_QUEUE_PRIORITY: HRESULT = 0x8924_0024u32 as i32;
 const E_FILE_HANDLE: HRESULT = 0x8924_0017u32 as i32;
 const E_SOURCE_TYPE: HRESULT = 0x8924_001Bu32 as i32;
 const E_DECOMPRESSION: HRESULT = 0x8924_0030u32 as i32;
@@ -369,11 +371,9 @@ unsafe fn bcpack_fill(r: &Request, target: &FillTarget) -> bool {
     let ok = match target {
         FillTarget::Pages(pages) => crate::hle::kernelx::write_physical_pages(pages, r.destination_page_offset as usize, &bytes),
         FillTarget::Virtual => {
-            if !writable(r.destination as usize, n) {
-                return false;
-            }
+            let Some(dest) = cpu_range(r.destination as usize, n).filter(|&d| writable(d, n)) else { return false };
             if n > 0 {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), r.destination as *mut u8, n);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, n);
             }
             true
         }
@@ -838,11 +838,52 @@ unsafe fn snapshot_page_array(ptr: u64, offset: u16, byte_len: u32) -> Result<Ve
     Ok(pages)
 }
 
+/// `len` bytes of this process at `at` into `out`, false when any cannot be read (a page not
+/// committed, or decommitted meanwhile: the kernel's copy fails, nothing faults)
 pub(crate) unsafe fn read_own(at: usize, out: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0usize;
     at != 0 && ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out as *mut c_void, len, &mut done) != 0 && done == len
+}
+
+/// Whether `[p, p + n)` lies in XCL's sparse windows: memory the title's GPU heaps are in. XCL
+/// commits their allocations whole; a part of one that the title gave back is found by the write
+/// (`write_title`), not by a query of the pages (a VirtualQuery there walks to the end of the
+/// committed run: 3-5 ms each for a 1-2 GB heap).
+fn in_sparse_memory(p: usize, n: usize) -> bool {
+    let Some(u) = crate::gpu::uma::get() else { return false };
+    n > 0 && u.is_sparse(p) && p.checked_add(n - 1).is_some_and(|e| u.is_sparse(e))
+}
+
+/// The bytes into the title's memory; false when the memory is not there (a write that faults).
+unsafe fn write_title(p: usize, bytes: &[u8]) -> bool {
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    extern "system" {
+        fn NtWriteVirtualMemory(process: HANDLE, at: *mut c_void, data: *const c_void, len: usize, done: *mut usize) -> i32;
+    }
+    let mut done = 0usize;
+    let st = NtWriteVirtualMemory(windows_sys::Win32::System::Threading::GetCurrentProcess(), p as *mut c_void, bytes.as_ptr().cast(), bytes.len(), &mut done);
+    st >= 0 && done == bytes.len()
+}
+
+/// Where the CPU reads or writes `[p, p + n)` of the title's memory for a request: a GPU view of
+/// its memory in a view window (`d3d12x::view_want`; the CPU cannot touch it) at the CPU view
+/// behind it, whose pages the view's tiles show – a retail title gives DirectStorage the GPU
+/// view's addresses; any other address as it is. None: the range runs past its GPU view, or its
+/// pages are kept apart (the queue's page mappings: written there, it would land in another
+/// page's bytes).
+fn cpu_range(p: usize, n: usize) -> Option<usize> {
+    cpu_range_in(p, n, |a| crate::hle::d3d12x::view_want::is_view(a as u64))
+}
+
+/// `cpu_range`, with `in_view` saying which addresses lie in a view window.
+fn cpu_range_in(p: usize, n: usize, in_view: impl Fn(usize) -> bool) -> Option<usize> {
+    if p == 0 || !in_view(p) {
+        return Some(p);
+    }
+    // (every page of the range, not only its first and last byte)
+    crate::hle::d3d12x::view_want::cpu_run(p as u64, n as u64).map(|c| c as usize)
 }
 
 /// Whether `n` bytes at `p` are committed, writable memory.
@@ -912,6 +953,16 @@ fn note_request(r: &Request) {
             r.intermediate_size
         );
     }
+    // destinations in a GPU view (written at its CPU view, `cpu_range`)
+    if !r.dest_physical_pages() && crate::hle::d3d12x::view_want::is_view(r.destination) {
+        static VIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static VIEW_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let k = VIEW.fetch_add(1, Ordering::Relaxed) + 1;
+        let b = VIEW_BYTES.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+        if k.is_power_of_two() {
+            crate::xlog_info!("DirectStorage: {k} requests so far into a GPU view of the title's memory ({} MB), written at its CPU view", b >> 20);
+        }
+    }
 }
 
 /// The unpack cache (`XCL_DSTORAGE_CACHE`) with `file`'s entries and the key of `r`, for a file
@@ -952,39 +1003,66 @@ fn unpack_cache_entry<'a>(c: &'a unpack_cache::Cache, r: &Request, file: Option<
     Some((c, store, key))
 }
 
+/// Maximum file input retained by a sequential queue worker between requests.
+const MAX_CACHED_FILE_INPUT: usize = 64 * 1024;
+
 /// Run a request; the destination gets the bytes or nothing.
-unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&[usize]>, dest_on_stack: bool, src_pages: Option<&[usize]>) -> Result<(), HRESULT> {
+unsafe fn execute(
+    r: &Request, file: Option<&FileInner>, dest_pages: Option<&[usize]>,
+    dest_on_stack: bool, src_pages: Option<&[usize]>, file_input: Option<&mut Vec<u8>>,
+) -> Result<(), HRESULT> {
     let n = r.destination_size as usize;
     note_request(r);
-    if !r.dest_physical_pages() && !writable(r.destination as usize, n) {
+    // (a page list is read where it is: only a destination of bytes can be a GPU view)
+    let dest = if r.dest_physical_pages() { r.destination as usize } else { cpu_range(r.destination as usize, n).ok_or(E_ACCESS_VIOLATION)? };
+    let sparse_dest = !r.dest_physical_pages() && in_sparse_memory(dest, n);
+    if !r.dest_physical_pages() && !sparse_dest && !writable(dest, n) {
         return Err(E_ACCESS_VIOLATION);
     }
     // a decoded file request whose bytes the unpack cache keeps is neither read nor decoded
     let cache = unpack_cache_for(r, file);
     let cached = cache.as_ref().and_then(|(c, s, k)| c.get(s, k));
-    let src: Vec<u8> = if cached.is_some() {
-        Vec::new()
+    let source_len = r.source_size as usize;
+    let src: Cow<'_, [u8]> = if cached.is_some() {
+        Cow::Borrowed(&[])
     } else if r.memory_source() {
-        let mut b = vec![0u8; r.source_size as usize];
+        let mut b = vec![0u8; source_len];
         if r.source_physical_pages() {
             let pages = src_pages.ok_or(E_ACCESS_VIOLATION)?;
             if !crate::hle::kernelx::read_physical_pages(pages, r.source_page_offset as usize, &mut b) {
                 return Err(E_ACCESS_VIOLATION);
             }
         } else {
-            if !crate::gpu::shader::readable(r.source as usize, r.source_size as usize) {
+            let at = cpu_range(r.source as usize, b.len()).ok_or(E_ACCESS_VIOLATION)?;
+            if !crate::gpu::shader::readable(at, r.source_size as usize) {
                 return Err(E_ACCESS_VIOLATION);
             }
             if !b.is_empty() {
-                std::ptr::copy_nonoverlapping(r.source as *const u8, b.as_mut_ptr(), b.len());
+                std::ptr::copy_nonoverlapping(at as *const u8, b.as_mut_ptr(), b.len());
             }
         }
-        b
+        Cow::Owned(b)
     } else {
         let f = file.and_then(|f| f.handle()).ok_or(E_FILE_HANDLE)?;
-        let mut b = vec![0u8; r.source_size as usize];
-        read_exact_at(&f, r.offset, &mut b)?;
-        b
+        match file_input {
+            Some(cached) if source_len <= MAX_CACHED_FILE_INPUT => {
+                if cached.len() < source_len {
+                    let len = source_len.next_power_of_two();
+                    cached.reserve_exact(len - cached.len());
+                    cached.resize(len, 0);
+                }
+                // Keep the initialized tail for future requests but expose only bytes
+                // read by this one. A partial read fails before decode or delivery.
+                let bytes = &mut cached[..source_len];
+                read_exact_at(&f, r.offset, bytes)?;
+                Cow::Borrowed(bytes)
+            }
+            _ => {
+                let mut bytes = vec![0u8; source_len];
+                read_exact_at(&f, r.offset, &mut bytes)?;
+                Cow::Owned(bytes)
+            }
+        }
     };
 
     let bc = r.bcpack();
@@ -993,7 +1071,7 @@ unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&[us
     }
 
     // the stages in the console's order: zlib, then BCPack
-    let stage1: Vec<u8> = if cached.is_none() && r.zlib() {
+    let stage1 = if cached.is_none() && r.zlib() {
         let stage1_len = if r.intermediate_size != 0 { r.intermediate_size as usize } else { n };
         let mut d = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&src, stage1_len).map_err(|_| E_ZLIB_DATA)?;
         // zlib yields `intermediate_size` bytes; when the title names none, the destination's
@@ -1007,14 +1085,14 @@ unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&[us
         if bc == 0 && d.len() < n {
             d.resize(n, 0);
         }
-        d
+        Cow::Owned(d)
     } else {
         src
     };
     let payload = match cached {
-        Some(p) => p,
+        Some(p) => Cow::Owned(p),
         None => {
-            let p = if bc != 0 { bcpack_unpack(r, &stage1, n)? } else { stage1 };
+            let p = if bc != 0 { Cow::Owned(bcpack_unpack(r, &stage1, n)?) } else { stage1 };
             if let Some((c, s, k)) = &cache {
                 c.put(s, k, &p);
             }
@@ -1049,11 +1127,10 @@ unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&[us
         // A page number of 0 in the snapshot taken at enqueue (no page has it): the entry is
         // read again now. A retail title keeps its page arrays in its own tables and fills an
         // entry after EnqueueRequest – its streaming requests were refused by the thousand
-        // with page 0. An array that had its pages at enqueue stays as it was snapshotted
-        // (titles also pass arrays on the stack). The title keeps an array with such an entry
-        // until the request is done: one it has freed or reused meanwhile cannot be told from
-        // a late fill. Read like the snapshot (`read_own`): an array unmapped since then fails
-        // the request instead of faulting in this worker (#476).
+        // with page 0. The title keeps an array with such an entry until the request is done: one
+        // it has freed or reused meanwhile cannot be told from a late fill. Read like the snapshot
+        // (`read_own`): an array unmapped since then fails the request instead of faulting in this
+        // worker (#476).
         let late: Vec<usize>;
         let pages = if pages.contains(&0) {
             let mut now = vec![0usize; pages.len()];
@@ -1070,7 +1147,16 @@ unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&[us
             return Err(E_ACCESS_VIOLATION);
         }
     } else if n > 0 {
-        std::ptr::copy_nonoverlapping(payload.as_ptr(), r.destination as *mut u8, n);
+        crate::hle::kernelx::pagelog::note("DirectStorage write", dest, 0, n);
+        if sparse_dest {
+            if !write_title(dest, &payload[..n]) {
+                return Err(E_ACCESS_VIOLATION);
+            }
+        } else {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), dest as *mut u8, n);
+        }
+        // (where the bytes are: the CPU view's pages are watched and shown, a GPU view's are not)
+        crate::hle::d3d12x::title_textures::note_known_write(dest, n);
     }
     Ok(())
 }
@@ -1240,9 +1326,10 @@ impl QueueInner {
         }
         // the first failure of the requests since the last status entry
         let mut since_status = S_OK;
+        let mut file_input = Vec::new();
         for batch in rx {
             for entry in batch {
-                self.run_entry(entry, &mut since_status);
+                self.run_entry(entry, &mut since_status, Some(&mut file_input));
             }
         }
     }
@@ -1255,7 +1342,7 @@ impl QueueInner {
     }
 
     #[inline]
-    fn run_entry(&self, e: Entry, since_status: &mut HRESULT) {
+    fn run_entry(&self, e: Entry, since_status: &mut HRESULT, file_input: Option<&mut Vec<u8>>) {
         if self.closed.load(Ordering::Acquire) {
             if let Entry::Status(s, i) = e {
                 if let Some(slot) = s.slots.get(i as usize) {
@@ -1270,7 +1357,7 @@ impl QueueInner {
                     // Cancelled requests are skipped without affecting status or error record.
                     return;
                 }
-                if let Err(hr) = unsafe { execute(&req, file.as_deref(), dest_pages.as_deref(), dest_on_stack, src_pages.as_deref()) } {
+                if let Err(hr) = unsafe { execute(&req, file.as_deref(), dest_pages.as_deref(), dest_on_stack, src_pages.as_deref(), file_input) } {
                     self.update_error(hr, req, file.as_deref(), since_status);
                 }
             }
@@ -1411,8 +1498,11 @@ unsafe fn create_queue(desc: *const u8, riid: *const GUID, out: *mut *mut c_void
     if source > 1 {
         return E_QUEUE_TYPE;
     }
-    if !(-1..=2).contains(&priority) || (source == 1 && priority != 2) {
+    if !(-1..=2).contains(&priority) {
         return E_QUEUE_PRIORITY;
+    }
+    if source == 1 && priority != 2 {
+        return E_MEMORY_QUEUE_PRIORITY;
     }
     if capacity < 2 {
         return E_QUEUE_CAPACITY;
@@ -1908,6 +1998,70 @@ mod tests {
         assert_eq!(Request::parse(&request(0, 0, 64, 0x2000, 0, 64)).check(false), Err(E_ACCESS_VIOLATION));
     }
 
+    /// A destination (or memory source) in a GPU view of the title's memory is reached at the CPU
+    /// view behind it – the CPU cannot touch the GPU view, and such a request failed with
+    /// E_ACCESS_VIOLATION; a range that runs past the view is refused, and every other address,
+    /// every one without view windows too, is used as it is.
+    #[test]
+    fn a_range_in_a_gpu_view_is_reached_at_its_cpu_view() {
+        use crate::hle::kernelx::mirrors;
+        const SIZE: usize = 67 << 16;
+        // (addresses far above anything Windows hands out: only the pairing is used)
+        let (c, g) = (0x7250_0000_0000usize, 0x7258_0000_0000usize);
+        mirrors::reserved(c, SIZE, 0x2040_2000, 0x04);
+        assert!(mirrors::reserved(g, SIZE, 0x2040_2000, 0x801));
+        let view = |a: usize| (g..g + SIZE).contains(&a);
+        assert_eq!(cpu_range_in(g + 0x1_2340, 0x800, view), Some(c + 0x1_2340));
+        assert_eq!(cpu_range_in(g + SIZE - 0x100, 0x100, view), Some(c + SIZE - 0x100));
+        assert_eq!(cpu_range_in(g + SIZE - 0x100, 0x101, view), None, "past the view's end");
+        assert_eq!(cpu_range_in(g, 0, view), Some(c));
+        assert_eq!(cpu_range_in(c + 0x40, 0x100, view), Some(c + 0x40), "the CPU view itself");
+        assert_eq!(cpu_range_in(g + 0x40, 0x100, |_| false), Some(g + 0x40), "no view windows: as it was");
+        mirrors::released(c);
+        assert_eq!(cpu_range_in(g + 0x40, 0x100, view), Some(g + 0x40), "unpaired: as it was (and refused where it is written)");
+    }
+
+    /// A range over GPU-view pages the queue's page mappings keep apart is refused (it would be
+    /// written into another page's bytes); one inside a single page is reached where that page is
+    /// kept, and one over pages never named at the CPU view, as before.
+    #[test]
+    fn a_range_over_gpu_view_pages_kept_apart_is_refused() {
+        use crate::hle::d3d12x::view_want::cpu_run;
+        use crate::hle::kernelx::{self, mirrors::{self, PAGE}};
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        unsafe {
+            if crate::gpu::uma::get().is_none() {
+                return crate::gpu::recomp::runner::skip_test("no unified memory");
+            }
+            // a pair of views of a size of the test's own, and two physical pages at their home:
+            // the pool
+            let size = 229 * PAGE;
+            let c = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) as usize;
+            let g = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(c != 0 && g != 0);
+            mirrors::reserved(c, size, 0x2040_2000, 0x04);
+            assert!(mirrors::reserved(g, size, 0x2040_2000, 0x801));
+            let (mut n, mut pages) = (2usize, [0usize; 2]);
+            assert_eq!(kernelx::AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let home = kernelx::MapTitlePhysicalPages(std::ptr::null_mut(), 2, 0, 4, pages.as_mut_ptr()) as usize;
+            assert_ne!(home, 0);
+            // pool page 1 at view page 0, pool page 0 at view page 1: kept apart
+            let ranges: [[u32; 3]; 2] = [[0, 1, 1], [0, 0, 1]];
+            let batch = [g as u64, 2, ranges.as_ptr() as u64];
+            assert!(mirrors::apply_batches(1, batch.as_ptr() as usize, home, 2).is_some());
+            let view = |a: usize| (g..g + size).contains(&a);
+            assert_eq!(cpu_run(g as u64, 2 * PAGE as u64), None);
+            assert_eq!(cpu_range_in(g + PAGE - 8, 16, view), None, "over two pages kept apart");
+            assert_eq!(cpu_range_in(g + 8, 16, view), Some(home + PAGE + 8), "inside one: where it is kept");
+            assert_eq!(cpu_range_in(g + PAGE + 8, 16, view), Some(home + 8));
+            assert_eq!(cpu_range_in(g + 2 * PAGE, 2 * PAGE, view), Some(c + 2 * PAGE), "pages never named: the CPU view");
+            kernelx::FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr());
+            mirrors::released(c);
+            VirtualFree(c as *mut c_void, 0, MEM_RELEASE);
+            VirtualFree(g as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+
     #[test]
     fn a_memory_queue_inflates_zlib_and_reports_through_status_and_errors() {
         unsafe {
@@ -1924,7 +2078,9 @@ mod tests {
             assert_eq!(create_queue(f, desc.as_ptr(), &IID_QUEUE, &mut q), S_OK);
             desc[10] = 0;
             let mut bad = std::ptr::null_mut();
-            assert_eq!(create_queue(f, desc.as_ptr(), &IID_QUEUE, &mut bad), E_QUEUE_PRIORITY, "a memory queue is realtime");
+            assert_eq!(create_queue(f, desc.as_ptr(), &IID_QUEUE, &mut bad), E_MEMORY_QUEUE_PRIORITY, "a memory queue is realtime");
+            desc[10] = 3;
+            assert_eq!(create_queue(f, desc.as_ptr(), &IID_QUEUE, &mut bad), E_QUEUE_PRIORITY, "no such priority");
             let create_status: unsafe extern "system" fn(*mut c_void, u32, *const u8, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(call(5));
             let mut s = std::ptr::null_mut();
             assert_eq!(create_status(f, 2, std::ptr::null(), &IID_STATUS_ARRAY, &mut s), S_OK);

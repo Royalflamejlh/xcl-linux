@@ -943,6 +943,7 @@ fn double_unary_legality_matches_dxil_tables() {
 
 #[test]
 fn int64_bit_ops_match_cpu() {
+    const MAX_INPUT: u64 = 0x8000_0000_8000_0000;
     let mut k = kernel();
     let lo = k.input(0);
     let hi = k.input(1);
@@ -959,23 +960,47 @@ fn int64_bit_ops_match_cpu() {
     }
     let rev = k.s.bfrev(v);
     outs.push(k.s.m.cast(CastOp::Trunc, rev, i32));
-    let mx = k.s.binary(Binary::UMax, v, h64);
-    let mx = { let c = k.s.m.const_int(i64, 32); k.s.m.bin(BinOp::LShr, mx, c) };
-    outs.push(k.s.m.cast(CastOp::Trunc, mx, i32));
+    let signed_bound = k.s.m.const_int(i64, (-7_i64) as u64);
+    let unsigned_bound = k.s.m.const_int(i64, MAX_INPUT);
+    for (op, bound) in [
+        (Binary::IMax, signed_bound),
+        (Binary::IMin, signed_bound),
+        (Binary::UMax, unsigned_bound),
+        (Binary::UMin, unsigned_bound),
+    ] {
+        let result = k.s.binary(op, v, bound);
+        outs.push(k.s.m.cast(CastOp::Trunc, result, i32));
+        let high = k.s.m.bin(BinOp::LShr, result, sh);
+        outs.push(k.s.m.cast(CastOp::Trunc, high, i32));
+    }
     for (i, &o) in outs.iter().enumerate() {
         k.out(i as u32, o);
     }
     let c = k.finish([32, 1, 1]);
-    let his: Vec<u32> = UVALS.iter().map(|v| v.rotate_right(9) & 0x00ff_ffff).collect();
+    let mut his: Vec<u32> = UVALS.iter().map(|v| v.rotate_right(9)).collect();
+    // Exercise both low-word orderings for equal high words (lanes 4 and 12).
+    his[4] = (MAX_INPUT >> 32) as u32;
     let Some(r) = gpu(&c, &mem_of(&[UVALS.to_vec(), his.clone()]), &[], &[]) else { return };
     for l in 0..32 {
         let v = UVALS[l] as u64 | (his[l] as u64) << 32;
+        let signed = v as i64;
+        let signed_max = signed.max(-7) as u64;
+        let signed_min = signed.min(-7) as u64;
+        let unsigned_max = v.max(MAX_INPUT);
+        let unsigned_min = v.min(MAX_INPUT);
         let want = [
             v.count_ones(),
             if v == 0 { u32::MAX } else { v.trailing_zeros() },
             if v == 0 { u32::MAX } else { v.leading_zeros() },
             v.reverse_bits() as u32,
-            his[l],
+            signed_max as u32,
+            (signed_max >> 32) as u32,
+            signed_min as u32,
+            (signed_min >> 32) as u32,
+            unsigned_max as u32,
+            (unsigned_max >> 32) as u32,
+            unsigned_min as u32,
+            (unsigned_min >> 32) as u32,
         ];
         for (i, &w) in want.iter().enumerate() {
             assert_eq!(outv(&r, i)[l], w, "i64 op #{i} of {v:#x}");
@@ -1281,4 +1306,63 @@ fn direct_image_atomic_64bit_validates() {
     let dis32 = super::validate::disassemble(&dxil32).expect("disassemble 32-bit");
     assert!(dis32.contains("@dx.op.atomicCompareExchange.i32("), "32-bit cmpswap must emit i32:\n{dis32}");
     assert!(!dis32.contains("@dx.op.atomicCompareExchange.i64("), "32-bit cmpswap must not emit i64:\n{dis32}");
+}
+
+fn sfi0(c: &[u8]) -> u64 {
+    let n = u32::from_le_bytes(c[28..32].try_into().unwrap()) as usize;
+    for i in 0..n {
+        let off = u32::from_le_bytes(c[32 + 4 * i..36 + 4 * i].try_into().unwrap()) as usize;
+        if &c[off..off + 4] == b"SFI0" { return u64::from_le_bytes(c[off + 8..off + 16].try_into().unwrap()); }
+    }
+    panic!("no SFI0 part");
+}
+
+#[test]
+fn ops_feature_flags_heap_structured_buffer() {
+    let mut s = Shader::new(Stage::Compute, (6, 6));
+    let (x, i0, i1) = (s.thread_id_in_group(0), s.m.i32c(0), s.m.i32c(1));
+    let srv = s.heap_structured_buffer(i0, false, 16, false);
+    let uav = s.heap_structured_buffer(i1, true, 16, false);
+    let v = s.structured_load(srv, x, 0, 1);
+    s.structured_store(uav, x, 0, &v);
+    assert_eq!(s.feature_flags(), (1 << 30, 0x200_0000));
+    let c = s.finish([32, 1, 1], None);
+    check(&c);
+    assert_eq!(sfi0(&c), 0x200_0000);
+}
+
+#[test]
+fn ops_feature_flags_typed_uav_texture_load() {
+    for (comp, ncomp, low_prec, want) in [
+        (CompType::F32, 4, false, 0x200_0800u64), (CompType::I32, 4, false, 0x200_0800), (CompType::U32, 4, false, 0x200_0800),
+        (CompType::F32, 1, false, 0x200_0000), (CompType::UNormF32, 1, false, 0x200_0000), (CompType::SNormF32, 1, false, 0x200_0000),
+        (CompType::F16, 1, true, 0x204_0000), (CompType::F16, 4, true, 0x204_0800),
+    ] {
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        if low_prec { s.require(super::shader::Feature::NativeLowPrecision); }
+        let (x, i0) = (s.thread_id_in_group(0), s.m.i32c(0));
+        let u = s.heap_texture(i0, TexKind::D2, true, comp, ncomp, false);
+        let v = s.texture_load(u, None, &[x, x], &[]);
+        s.texture_store(u, &[x, x], v);
+        let c = s.finish([32, 1, 1], None);
+        check(&c);
+        assert_eq!(sfi0(&c), want, "typed UAV load {comp:?} x{ncomp}");
+    }
+}
+
+#[test]
+fn ops_feature_flags_wave_all_equal_64bit() {
+    for (is_f64, want_bit) in [(false, 0x8000u64), (true, 0x1u64)] {
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let (x, i0, i32) = (s.thread_id_in_group(0), s.m.i32c(0), s.m.i32());
+        let uav = s.heap_structured_buffer(i0, true, 4, false);
+        let v = if is_f64 { let f64 = s.m.f64(); s.m.const_float(f64, 1.0f64.to_bits()) } else { let i64 = s.m.i64(); s.m.const_int(i64, 7) };
+        let eq = s.wave_all_equal(v);
+        assert_eq!(s.feature_flags().1 & (0x4000 | want_bit), 0x4000 | want_bit, "wave_all_equal is_f64={is_f64}");
+        let out = s.m.cast(CastOp::ZExt, eq, i32);
+        s.structured_store(uav, x, 0, &[out]);
+        let c = s.finish([32, 1, 1], Some(32));
+        check(&c);
+        assert_eq!(sfi0(&c), 0x200_4000 | want_bit, "wave_all_equal SFI0 is_f64={is_f64}");
+    }
 }

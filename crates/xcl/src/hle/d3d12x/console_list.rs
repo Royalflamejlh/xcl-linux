@@ -78,18 +78,61 @@ pub struct Layout {
     /// CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED / SAMPLER_HEAP_DIRECTLY_INDEXED): they take the 32-bit
     /// address of each from a user SGPR after the arguments, the view heap's first
     pub heaps: [bool; 2],
+    pub inline_ms: u32,
 }
 
 const CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED: u32 = 0x400;
 const SAMPLER_HEAP_DIRECTLY_INDEXED: u32 = 0x800;
+/// Xbox-only root signature flags rejected by PC `CreateRootSignature`:
+/// `FORCE_MEMORY_BASED_ABI` / `RAYTRACING` (`0x0100_0000`) spills all root parameters into the
+/// memory argument table; `FORCE_COMPUTE_2_SPILL_AREA` (`0x0200_0000`) reserves a second compute
+/// spill area on console hardware.
+const FORCE_MEMORY_BASED_ABI: u32 = 0x0100_0000;
+const XBOX_ROOT_SIGNATURE_FLAGS: u32 = 0x0300_0000;
+
+/// Locate the `RTS0` payload byte range inside a DXBC container or bare `RTS0` blob.
+fn rts0_range(blob: &[u8]) -> Option<(usize, usize)> {
+    match crate::gpu::shader::container_parts(blob) {
+        Some(parts) => {
+            let p = parts.into_iter().find(|p| p.fourcc == "RTS0")?;
+            let end = p.offset.checked_add(p.size)?;
+            (end <= blob.len()).then_some((p.offset, end))
+        }
+        None => Some((0, blob.len())),
+    }
+}
+
+/// Strip Xbox-only high-bit root signature flags (`0x0300_0000`) from `RTS0` and recompute the
+/// DXBC container digest so PC `CreateRootSignature` accepts the real root signature instead of
+/// falling back to an empty one. Returns `None` when no Xbox-only flags are set.
+pub fn pc_root_signature_blob(blob: &[u8]) -> Option<Vec<u8>> {
+    let (start, end) = rts0_range(blob)?;
+    let flags_off = start.checked_add(20)?;
+    if flags_off + 4 > end {
+        return None;
+    }
+    let flags = u32::from_le_bytes(blob[flags_off..flags_off + 4].try_into().ok()?);
+    if flags & XBOX_ROOT_SIGNATURE_FLAGS == 0 {
+        return None;
+    }
+    let mut out = blob.to_vec();
+    out[flags_off..flags_off + 4].copy_from_slice(&(flags & !XBOX_ROOT_SIGNATURE_FLAGS).to_le_bytes());
+    if out.len() >= 32 && &out[..4] == b"DXBC" {
+        let digest = crate::gpu::dxil::container::hash(&out[20..]);
+        out[4..20].copy_from_slice(&digest);
+    }
+    Some(out)
+}
 
 /// User SGPRs the console's compiler gives root arguments: compute s4…s15 (s0…s3 are the
 /// driver's), graphics stages (VS, PS) s8…s31 (s0…s7: the driver's, s[4:5] of a VS the
 /// fetch shader) – both measured on its output (`tests/console_shaders.rs`).
 const INLINE_SGPRS: u32 = 12;
 const INLINE_SGPRS_GFX: u32 = 24;
+const INLINE_SGPRS_MS: u32 = 16;
 const FIRST_SGPR: usize = 4;
 const FIRST_SGPR_GFX: usize = 8;
+const FIRST_SGPR_MS: usize = 16;
 /// Most bytes of root arguments a layout has. The PC's limit is 64 DWORDs (256 bytes: a
 /// constant or a table 1, a root descriptor 2, D3D12 "Root Signature Limits"); the console's
 /// is not known, so 16 times that. A malformed blob (a count of 0x3FFF_FFFF constants) gets no
@@ -111,8 +154,10 @@ pub fn layout_from_blob(blob: &[u8]) -> Option<Layout> {
     let mut l = Layout { heaps: [CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, SAMPLER_HEAP_DIRECTLY_INDEXED].map(|f| flags & f != 0), ..Default::default() };
     // the parameters go into user SGPRs in order while each fits whole; from the first one
     // that does not, the rest go to the table (packed from its start) – as the console's
-    // compiler expects them (HANDOFF: root argument binding)
-    let (mut spilled, mut spilled_gfx) = (false, false);
+    // compiler expects them (HANDOFF: root argument binding). Under FORCE_MEMORY_BASED_ABI every
+    // parameter starts spilled in the memory table.
+    let force_mem = flags & FORCE_MEMORY_BASED_ABI != 0;
+    let (mut spilled, mut spilled_gfx, mut spilled_ms) = (force_mem, force_mem, force_mem);
     for k in 0..n {
         let (ty, pay) = (r(poff + 12 * k)?, r(poff + 12 * k + 8)? as usize);
         let p = match ty {
@@ -135,10 +180,22 @@ pub fn layout_from_blob(blob: &[u8]) -> Option<Layout> {
         if !spilled_gfx {
             l.inline_gfx += bytes;
         }
+        spilled_ms |= l.inline_ms + bytes > 4 * INLINE_SGPRS_MS;
+        if !spilled_ms {
+            l.inline_ms += bytes;
+        }
         l.size = size;
         l.params.push(p);
     }
     Some(l)
+}
+
+/// The addresses of the root views (root CBV / SRV / UAV) among `args`, packed by `l`.
+pub(super) fn root_views<'a>(l: &'a Layout, args: &'a [u8]) -> impl Iterator<Item = u64> + 'a {
+    l.params.iter().filter_map(move |p| match *p {
+        Param::Descriptor { at } => args.get(at as usize..at as usize + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+        _ => None,
+    })
 }
 
 /// The user SGPRs of a dispatch: s[0:1] = `table_at` (where the bytes of `args` past the
@@ -191,6 +248,19 @@ pub fn with_heaps(l: &Layout, user_sgprs: Option<u32>, mut sgprs: Vec<u32>, heap
     sgprs
 }
 
+pub fn user_data_ms(l: &Layout, args: &[u8], table_at: u64) -> Vec<u32> {
+    let mut s = vec![0u32; FIRST_SGPR_MS];
+    s[8] = table_at as u32;
+    s[9] = (table_at >> 32) as u32;
+    let inline = &args[..(l.inline_ms as usize).min(args.len())];
+    s.extend(inline.chunks(4).map(|c| {
+        let mut w = [0u8; 4];
+        w[..c.len()].copy_from_slice(c);
+        u32::from_le_bytes(w)
+    }));
+    s
+}
+
 fn sgprs(first: usize, inline: u32, args: &[u8], table_at: u64) -> Vec<u32> {
     let mut s = vec![0u32; first];
     s[0] = table_at as u32;
@@ -215,6 +285,16 @@ pub fn note_root_signature(rs: usize, blob: &[u8]) {
 
 pub(super) fn layout_of(rs: usize) -> Option<Arc<Layout>> {
     LAYOUTS.lock().unwrap().as_ref()?.get(&rs).cloned()
+}
+
+/// Both are the layout of the same root signature object (not merely of one at the same
+/// address: a signature made at a freed one's address has a layout of its own).
+pub(super) fn same_layout(a: &Option<Arc<Layout>>, b: &Option<Arc<Layout>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -325,11 +405,12 @@ struct ListState {
 }
 
 static LISTS: Mutex<Option<HashMap<usize, ListState>>> = Mutex::new(None);
-/// unified-memory blocks of finished recordings, freed when their allocator is reset
+/// unified-memory blocks of finished recordings by the PC allocator they were on, freed when the
+/// GPU is done with it (it is reset, or `alloc_pool` sees it pass their submits)
 static PENDING: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
 
-/// Unified-memory blocks a recording on `allocator` uses: freed when it is reset (no
-/// allocator known: kept until the next reset of any – never freed early).
+/// Unified-memory blocks a recording on the PC allocator `allocator` uses: freed when the GPU is
+/// done with it (no allocator known: kept until the next reset of any – never freed early).
 pub(super) fn hold_until_reset(allocator: usize, blocks: Vec<usize>) {
     if !blocks.is_empty() {
         PENDING.lock().unwrap().get_or_insert_with(HashMap::new).entry(allocator).or_default().extend(blocks);
@@ -346,12 +427,14 @@ pub(crate) fn take_pending_for_test(allocator: usize) -> Vec<usize> {
     PENDING.lock().unwrap().as_mut().and_then(|m| m.remove(&allocator)).unwrap_or_default()
 }
 
-/// An allocator was reset: the GPU no longer uses what its recordings put in unified memory.
+/// The GPU no longer uses what recordings on the PC allocator `allocator` put in unified memory:
+/// it was reset, or `alloc_pool` saw the GPU pass their submits.
 pub fn allocator_reset(allocator: *mut c_void) {
     let blocks = PENDING.lock().unwrap().as_mut().and_then(|m| m.remove(&(allocator as usize)));
     if let Some(b) = blocks {
         unsafe { free_uma(&b) };
     }
+    super::bind::release_allocator_res(allocator as usize);
 }
 
 fn with_list<R>(obj: usize, f: impl FnOnce(&mut ListState) -> R) -> Option<R> {
@@ -410,6 +493,7 @@ unsafe extern "system" fn cl_release(this: *mut c_void) -> u32 {
     })
     .unwrap_or(0);
     if left == 0 {
+        super::title_textures::forget_list_closed(obj);
         if let Some(st) = LISTS.lock().unwrap().as_mut().and_then(|m| m.remove(&obj)) {
             free_uma(&st.uma);
             let release: unsafe extern "system" fn(usize) -> u32 = std::mem::transmute(pc_vtable_call(st.pc, 2));
@@ -450,6 +534,7 @@ unsafe extern "system" fn cl_reset(this: *mut c_void, allocator: *mut c_void, ps
     }) else {
         return crate::util::E_FAIL;
     };
+    super::title_textures::forget_list_closed(obj);
     // what the previous recording left in unified memory lives until its allocator resets
     if !blocks.is_empty() {
         PENDING.lock().unwrap().get_or_insert_with(HashMap::new).entry(old_alloc).or_default().extend(blocks);
@@ -652,6 +737,15 @@ pub fn pc_list(obj: *mut c_void) -> Option<*mut c_void> {
     with_list(obj as usize, |st| st.pc as *mut c_void)
 }
 
+/// Whether `pc` is the internal PC command list behind an active `console_list` wrapper.
+pub(super) fn is_backing(pc: *mut c_void) -> bool {
+    if !enabled() || pc.is_null() {
+        return false;
+    }
+    let p = pc as usize;
+    LISTS.lock().unwrap().as_ref().is_some_and(|m| m.values().any(|st| st.pc == p))
+}
+
 /// The PC pipeline state behind a console-shaped one (others unchanged).
 pub fn pc_pso(pso: *mut c_void) -> *mut c_void {
     if pso.is_null() || unsafe { *(pso as *const usize) } != pso_vtable() {
@@ -809,8 +903,11 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                 at += 7;
             } else if w0 == RS_MARKER {
                 let r = get(2) as usize | (get(3) as usize) << 32;
-                layout = layout_of(r);
-                table = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
+                let new = layout_of(r);
+                if !same_layout(&layout, &new) {
+                    table = vec![0u8; new.as_ref().map_or(0, |l| l.size as usize)];
+                }
+                layout = new;
                 at += 4;
             } else if w0 == HEAPS_MARKER {
                 let n = get(1) as usize;
@@ -837,18 +934,30 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
             } else if w0 == TRANSITIONS_MARKER {
                 let n = get(1) as usize;
                 let words = &words[(at + 2).min(words.len())..(at + 2 + 8 * n).min(words.len())];
-                if words.len() == 8 * n && n > 0 {
+                // (a depth buffer whose depth plane can have a twin rests in `depth_uav::PARK`
+                // where the title has it in UNORDERED_ACCESS, here as on every list; a compute
+                // list copies nothing)
+                let parked = (words.len() == 8 * n && super::depth_uav::any_kept()).then(|| {
+                    let mut v: Vec<[u32; 8]> = words.chunks_exact(8).map(|c| c.try_into().unwrap()).collect();
+                    let _ = super::depth_uav::plan_barriers(&mut v, false, &mut Vec::new());
+                    v
+                });
+                let (sent, m) = parked.as_ref().map_or((words, n), |v| (v.as_flattened(), v.len()));
+                if words.len() == 8 * n && m > 0 {
                     // 4-byte aligned in the stream: copy out; the resource pointers are
                     // borrowed (ManuallyDrop fields, nothing released)
-                    let mut b: Vec<u64> = vec![0; 4 * n];
-                    std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, b.as_mut_ptr() as *mut u8, 32 * n);
-                    if super::title_textures::any() {
+                    let mut b: Vec<u64> = vec![0; 4 * m];
+                    std::ptr::copy_nonoverlapping(sent.as_ptr() as *const u8, b.as_mut_ptr() as *mut u8, 32 * m);
+                    if super::title_textures::any() || super::lut3d::on() {
                         // each barrier: type | flags, resource, subresource | before, after
                         let t: Vec<(usize, u32, D3D12_RESOURCE_STATES)> =
                             b.chunks_exact(4).filter(|c| c[0] as u32 == 0).map(|c| (c[1] as usize, c[2] as u32, D3D12_RESOURCE_STATES(c[3] as u32 as i32))).collect();
                         super::list_x::note_texture_transitions(st.pc, &t);
                     }
-                    list.ResourceBarrier(std::slice::from_raw_parts(b.as_ptr() as *const D3D12_RESOURCE_BARRIER, n));
+                    for c in b.chunks_exact(4).filter(|c| c[0] as u32 == 0) {
+                        super::placements::note_use(c[1] as usize);
+                    }
+                    list.ResourceBarrier(std::slice::from_raw_parts(b.as_ptr() as *const D3D12_RESOURCE_BARRIER, m));
                 }
                 out.barriers += n as u32;
                 at += 2 + 8 * n;
@@ -868,15 +977,22 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                 let res = q(2) as *mut c_void;
                 let (gpu, cpu) = (super::console_heap::slot(q(0)), super::console_heap::slot(q(1)));
                 match (gpu, cpu, ID3D12Resource::from_raw_borrowed(&res)) {
-                    (Some(g), Some(c), Some(r)) if g.pc_gpu_uav != 0 => {
-                        let (gh, ch) = (D3D12_GPU_DESCRIPTOR_HANDLE { ptr: g.pc_gpu_uav }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.pc_uav as usize });
-                        if get(1) != 0 {
-                            let f = values.map(f32::from_bits);
-                            list.ClearUnorderedAccessViewFloat(gh, ch, r, &f, &[]);
+                    (Some(g), Some(c), Some(_)) if g.pc_gpu_uav != 0 => {
+                        // a view of a depth buffer's twin is cleared through the twin (as a direct
+                        // list's clear: `list_x::clear_uav`); None: not done
+                        let target = super::list_x::uav_clear_resource(res as usize, Some(g)).map(|t| t as *mut c_void);
+                        if let Some(r) = target.as_ref().and_then(|t| ID3D12Resource::from_raw_borrowed(t)) {
+                            let (gh, ch) = (D3D12_GPU_DESCRIPTOR_HANDLE { ptr: g.pc_gpu_uav }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.pc_uav as usize });
+                            if get(1) != 0 {
+                                let f = values.map(f32::from_bits);
+                                list.ClearUnorderedAccessViewFloat(gh, ch, r, &f, &[]);
+                            } else {
+                                list.ClearUnorderedAccessViewUint(gh, ch, r, &values, &[]);
+                            }
+                            out.clears += 1;
                         } else {
-                            list.ClearUnorderedAccessViewUint(gh, ch, r, &values, &[]);
+                            out.skipped += 1;
                         }
-                        out.clears += 1;
                     }
                     _ => out.skipped += 1,
                 }
@@ -928,6 +1044,8 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                             continue;
                         }
                         let user_sgprs = super::real::pso_user_sgprs_exact(real);
+                        // (the list is submitted after this: its root views in a GPU view get their tiles there)
+                        super::bind::want_root_views(layout.as_deref(), &table, super::view_want::Path::RootView);
                         let inline = layout.as_ref().map_or(0, |l| inline_for(l, user_sgprs) as usize).min(table.len());
                         let table_at = uma_copy(st, &table[inline..]).ok_or("UMA: argument table")?;
                         let mut io = match layout.as_ref() {
@@ -936,6 +1054,13 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                         };
                         io.resize(crate::gpu::recomp::KERNEL_SGPRS, 0);
                         io[crate::gpu::recomp::IO_UMA_BASE_HI] = (u.base() >> 32) as u32;
+                        // (the console's counts: the groups that run, also when folded below)
+                        if super::bind::dispatch_loop_budget_wanted() {
+                            io[crate::gpu::recomp::IO_LOOP_BUDGET] = crate::gpu::recomp::dispatch_loop_budget([x, y, z]);
+                        }
+                        // more groups in X than D3D12 takes: folded (`recomp::IO_GROUP_LIMIT`)
+                        let (limit, folded) = super::bind::fold(x, y, z);
+                        io[crate::gpu::recomp::IO_GROUP_LIMIT] = limit;
                         let io_at = uma_copy(st, bytemuck_u32(&io)).ok_or("UMA: io")?;
                         let res_at = uma_copy(st, &[0u8; 256]).ok_or("UMA: res")?;
                         // the pipeline's own root signature when it has static samplers
@@ -947,11 +1072,16 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                         shared_view_bound = ensure_dispatch_heaps(&list, &mut bound_heaps, &mut has_sampler_heap, shared_view_bound);
                         list.SetComputeRootUnorderedAccessView(0, va(io_at));
                         list.SetComputeRootUnorderedAccessView(1, va(res_at));
+                        // (every window slot gets a buffer: direct DXIL compute reads all four, as in `bind`)
                         for k in 0..4 {
-                            list.SetComputeRootUnorderedAccessView(2 + k as u32, windows.get(k).copied().unwrap_or(uma_va));
+                            list.SetComputeRootUnorderedAccessView(2 + k as u32, windows.get(k).copied().filter(|&v| v != 0).unwrap_or(uma_va));
                         }
                         super::real::bind_pipeline_exact(list.as_raw(), (*p).pc, real);
-                        super::real::dispatch_chain::dispatch(&list, (*p).pc, real, st.allocator, [x, y, z])?;
+                        // (the span names the console's groups, the chain dispatches the folded ones)
+                        let t = super::gpu_profile::begin(list.as_raw(), real, super::gpu_profile::Kind::Dispatch, [x, y, z]);
+                        let ran = super::real::dispatch_chain::dispatch(&list, (*p).pc, real, st.allocator, folded);
+                        super::gpu_profile::end(list.as_raw(), t);
+                        ran?;
                         recording_uses_shared_view |= track_shared_view && shared_view_bound;
                         out.dispatches += 1;
                     }
@@ -1016,6 +1146,7 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
         crate::xlog_warn!("console list: unknown record {w:#010x} (word {at}) – rest skipped");
     }
     list.Close().map_err(|e| format!("Close: {e}"))?;
+    super::title_textures::note_list_closed(obj);
     Ok(out)
 }
 
@@ -1158,6 +1289,43 @@ mod tests {
         let l = layout_from_blob(&rts0(&[(1, 2), (2, 0), (0, 0)])).unwrap();
         let args: Vec<u8> = [1u32, 2, 0x5000, 4, 0x80].iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(user_data_gfx(&l, &args, 0x200), vec![0x200, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0x5000, 4, 0x80]);
+    }
+
+    #[test]
+    fn mesh_arguments_go_in_user_sgprs_from_s16() {
+        let inline = |p: &[(u32, u32)]| layout_from_blob(&rts0(p)).unwrap().inline_ms;
+        assert_eq!(inline(&[(1, 2), (2, 0), (0, 0)]), 20);
+        assert_eq!(inline(&[(1, 14), (2, 0)]), 64);
+        assert_eq!(inline(&[(1, 15), (2, 0)]), 60);
+        assert_eq!(inline(&[(1, 17), (2, 0)]), 0);
+        let l = layout_from_blob(&rts0(&[(1, 2), (2, 0), (0, 0)])).unwrap();
+        let args: Vec<u8> = [1u32, 2, 0x5000, 4, 0x80].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let got = user_data_ms(&l, &args, 0x7_0000_0200);
+        assert_eq!(got[8], 0x200);
+        assert_eq!(got[9], 7);
+        assert_eq!(&got[16..], &[1, 2, 0x5000, 4, 0x80]);
+    }
+
+    #[test]
+    fn force_memory_based_abi_spills_all_parameters_and_strips_xbox_flags() {
+        let mut blob = rts0(&[(1, 2), (2, 0), (0, 0)]);
+        assert!(pc_root_signature_blob(&blob).is_none());
+        let flags = CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | FORCE_MEMORY_BASED_ABI | 0x0200_0000;
+        blob[20..24].copy_from_slice(&flags.to_le_bytes());
+        let l = layout_from_blob(&blob).expect("layout");
+        assert_eq!((l.size, l.inline, l.inline_gfx, l.inline_ms), (20, 0, 0, 0));
+        assert_eq!(l.heaps, [true, false]);
+        let pc = pc_root_signature_blob(&blob).expect("sanitized blob");
+        assert_eq!(u32::from_le_bytes(pc[20..24].try_into().unwrap()), CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED);
+        assert!(pc_root_signature_blob(&pc).is_none());
+
+        // FORCE_COMPUTE_2_SPILL_AREA alone is stripped for PC without forcing memory-based ABI.
+        let mut spill2 = rts0(&[(1, 2), (2, 0)]);
+        spill2[20..24].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+        let l2 = layout_from_blob(&spill2).expect("layout2");
+        assert_eq!((l2.inline, l2.inline_gfx, l2.inline_ms), (16, 16, 16));
+        let pc2 = pc_root_signature_blob(&spill2).expect("sanitized spill2");
+        assert_eq!(u32::from_le_bytes(pc2[20..24].try_into().unwrap()), 0);
     }
 
     #[test]

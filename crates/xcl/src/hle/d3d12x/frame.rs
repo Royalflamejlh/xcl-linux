@@ -84,7 +84,7 @@ pub fn interval_valid(len_us: u32, high_refresh: bool) -> bool {
     if near(8333, 9) || near(25000, 25) {
         return high_refresh;
     }
-    near(16667, 16) || near(33333, 34) || near(50000, 49) || near(66667, 67)
+    near(16667, 16) || near(33333, 34) || near(41667, 42) || near(50000, 49) || near(66667, 67)
 }
 
 /// The first deadline `base + offset + k·interval` after `after`.
@@ -452,6 +452,8 @@ fn trace_calls(what: std::fmt::Arguments) {
 }
 
 pub unsafe extern "system" fn wait_frame_event_x(_this: *mut std::ffi::c_void, ty: u32, timeout_ms: u32, block: *const u8, flags: u32, token: *mut u64) -> HRESULT {
+    // (`XCL_LOOK_STATS=2`: a frame's time on the thread that submits, added up)
+    let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::WaitFrameEvent));
     trace_calls(format_args!("WaitFrameEventX(type {ty}, timeout {timeout_ms} ms, block {block:p}, flags {flags:#x}, token in {:#x})", if token.is_null() { 0 } else { *token }));
     let scheduled = with(|c| {
         ((ty as usize) < TYPES && c.kinds[ty as usize].scheduled)
@@ -880,6 +882,15 @@ mod tests {
             assert_eq!(wait_frame_event_x(dev, 0, 200, std::ptr::null(), 0, &mut t), S_OK);
             assert_eq!(set_frame_interval_x(dev, std::ptr::null_mut(), 0, 0, 0), S_FALSE, "stops the clock");
         }
+    }
+
+    #[test]
+    fn interval_valid_accepts_24hz() {
+        assert!(interval_valid(41667, false));
+        assert!(interval_valid(41666, false));
+        assert!(interval_valid(16667, false));
+        assert!(!interval_valid(8333, false));
+        assert!(interval_valid(8333, true));
     }
 }
 

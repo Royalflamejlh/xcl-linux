@@ -724,18 +724,245 @@ pub(super) fn forget_tracked_after_resource_release(
     }
 }
 
-pub(super) fn forget_resource_backing_after_release(resource: usize) {
-    forget_resource_backing(resource);
+fn forget_resource_backing(resource: usize) {
+    let _ = forget_for_recycle(resource, false);
 }
 
-fn forget_resource_backing(resource: usize) {
-    let placed = PLACED_TEXTURES.lock().unwrap().as_mut().is_some_and(|textures| textures.remove(&resource));
-    if placed {
-        forget_pages(resource);
-        if let Some(id) = ARENA_OF.lock().unwrap().as_mut().and_then(|m| m.remove(&resource)) {
-            ARENAS.lock().unwrap().release(id, std::time::Instant::now());
+/// Maximum idle reserved sampled textures kept per device for reuse (#1268).
+/// Reserved resources hold no backing memory of their own (tiles are unmapped when parked).
+const RESERVED_POOL_MAX: usize = 512;
+
+fn reserved_pool_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_RESERVED_POOL").ok().as_deref() != Some("0"))
+}
+
+/// Exact description and uniform D3D12 resource state of a recyclable reserved sampled texture.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct ReservedKey {
+    dimension: i32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mip_levels: u16,
+    format: i32,
+    sample_count: u32,
+    sample_quality: u32,
+    flags: i32,
+    state: u32,
+}
+
+impl ReservedKey {
+    fn from_desc(desc: &D3D12_RESOURCE_DESC, state: u32) -> Self {
+        Self {
+            dimension: desc.Dimension.0,
+            alignment: desc.Alignment,
+            width: desc.Width,
+            height: desc.Height,
+            depth_or_array: desc.DepthOrArraySize,
+            mip_levels: desc.MipLevels,
+            format: desc.Format.0,
+            sample_count: desc.SampleDesc.Count,
+            sample_quality: desc.SampleDesc.Quality,
+            flags: desc.Flags.0,
+            state,
         }
     }
+}
+
+/// Bounded per-device pool of idle reserved sampled textures keyed by `(desc, state)`.
+/// FIFO eviction caps the number of idle `ID3D12Resource` wrappers; evicted raw pointers are
+/// returned to the caller so COM `Release` runs outside `PAGES.lock()`.
+struct ReservedPool {
+    by_key: std::collections::HashMap<ReservedKey, Vec<(usize, u32, u64)>>,
+    order: std::collections::VecDeque<(ReservedKey, usize, u64)>,
+    live_gen: std::collections::HashMap<usize, u64>,
+    next_gen: u64,
+    cap: usize,
+}
+
+impl ReservedPool {
+    fn new(cap: usize) -> Self {
+        Self {
+            by_key: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            live_gen: std::collections::HashMap::new(),
+            next_gen: 0,
+            cap,
+        }
+    }
+
+    fn compact_order(&mut self) {
+        if self.live_gen.is_empty() {
+            self.order.clear();
+            return;
+        }
+        while let Some(&(_, raw, gen)) = self.order.front() {
+            if self.live_gen.get(&raw) == Some(&gen) {
+                break;
+            }
+            self.order.pop_front();
+        }
+        if self.order.len() > self.live_gen.len().saturating_mul(2).max(16) {
+            self.order.retain(|&(_, raw, gen)| self.live_gen.get(&raw) == Some(&gen));
+        }
+    }
+
+    fn take(&mut self, key: &ReservedKey) -> Option<(usize, u32)> {
+        let bucket = self.by_key.get_mut(key)?;
+        let (raw, total, _gen) = bucket.pop()?;
+        if bucket.is_empty() {
+            self.by_key.remove(key);
+        }
+        self.live_gen.remove(&raw);
+        self.compact_order();
+        Some((raw, total))
+    }
+
+    fn push(&mut self, key: ReservedKey, raw: usize, total: u32) -> Option<usize> {
+        if self.cap == 0 {
+            return Some(raw);
+        }
+        let mut evicted = None;
+        while self.live_gen.len() >= self.cap {
+            let Some((old_key, old_raw, old_gen)) = self.order.pop_front() else { break };
+            if self.live_gen.get(&old_raw) != Some(&old_gen) {
+                continue;
+            }
+            self.live_gen.remove(&old_raw);
+            if let Some(bucket) = self.by_key.get_mut(&old_key) {
+                if let Some(pos) = bucket.iter().position(|&(r, _, g)| r == old_raw && g == old_gen) {
+                    bucket.swap_remove(pos);
+                    if bucket.is_empty() {
+                        self.by_key.remove(&old_key);
+                    }
+                }
+            }
+            evicted = Some(old_raw);
+            break;
+        }
+        let gen = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.live_gen.insert(raw, gen);
+        self.by_key.entry(key).or_default().push((raw, total, gen));
+        self.order.push_back((key, raw, gen));
+        self.compact_order();
+        evicted
+    }
+}
+
+/// Owns a retired reserved texture until the tile-mapping queue passes its last update mark.
+struct PendingRecycle {
+    key: ReservedKey,
+    raw: usize,
+    total: u32,
+    mark: u64,
+}
+
+fn promote_pending(
+    pool: &mut ReservedPool,
+    pending: &mut std::collections::VecDeque<PendingRecycle>,
+    completed: u64,
+) -> Vec<usize> {
+    let mut evicted = Vec::new();
+    while pending.front().is_some_and(|item| item.mark <= completed) {
+        let item = pending.pop_front().unwrap();
+        if let Some(old) = pool.push(item.key, item.raw, item.total) {
+            evicted.push(old);
+        }
+    }
+    evicted
+}
+
+/// Metadata for a released reserved sampled texture awaiting GPU completion in `late_release`.
+#[derive(Clone, Copy)]
+pub(super) struct RecycleInfo {
+    dev_key: usize,
+    key: ReservedKey,
+    total: u32,
+    was_mapped: bool,
+}
+
+static PARKING: Mutex<Option<std::collections::HashMap<usize, RecycleInfo>>> = Mutex::new(None);
+static PENDING_RECYCLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn pending_recycles() -> bool {
+    PENDING_RECYCLES.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// Promotes retired textures whose tile-mapping fence mark has completed into `ReservedPool`.
+/// COM `Release` of any evicted pool entries runs outside `PAGES.lock()`.
+pub(super) unsafe fn drain_recycled() {
+    if !pending_recycles() {
+        return;
+    }
+    let mut evicted = Vec::new();
+    {
+        let mut g = PAGES.lock().unwrap();
+        for pages in g.values_mut().flatten() {
+            let before = pages.pending_recycles.len();
+            evicted.extend(promote_pending(
+                &mut pages.reserved_pool,
+                &mut pages.pending_recycles,
+                pages.fence.GetCompletedValue(),
+            ));
+            PENDING_RECYCLES.fetch_sub(before - pages.pending_recycles.len(), std::sync::atomic::Ordering::Release);
+        }
+    }
+    for old in evicted {
+        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(super::real::orig_fn(old as *mut c_void, 2));
+        f(old as *mut c_void);
+    }
+}
+
+pub(super) fn forget_for_recycle(resource: usize, held: bool) -> Option<RecycleInfo> {
+    let placed = PLACED_TEXTURES.lock().unwrap().as_mut().is_some_and(|textures| textures.remove(&resource));
+    if !placed {
+        return None;
+    }
+    let info = forget_pages(resource, held);
+    if let Some(id) = ARENA_OF.lock().unwrap().as_mut().and_then(|m| m.remove(&resource)) {
+        ARENAS.lock().unwrap().release(id, std::time::Instant::now());
+    }
+    super::placements::released(resource);
+    info
+}
+
+pub(super) fn park_recyclable(resource: usize, mut info: RecycleInfo, final_state: u32) {
+    info.key.state = final_state;
+    PARKING.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(resource, info);
+}
+
+/// Called by `late_release` once every live GPU queue is past the batch containing `resource`.
+/// Returns `true` when `resource` was retained for later reuse after its tile-mapping queue mark
+/// completes (so `late_release` must not call `Release` on it).
+pub(super) unsafe fn recycle_ready(resource: usize) -> bool {
+    let Some(info) = PARKING.lock().unwrap().as_mut().and_then(|m| m.remove(&resource)) else {
+        return false;
+    };
+    if !reserved_pool_enabled() {
+        return false;
+    }
+    {
+        let mut g = PAGES.lock().unwrap();
+        let Some(Some(pages)) = g.get_mut(&info.dev_key) else {
+            return false;
+        };
+        if info.was_mapped {
+            if let Some(res) = ID3D12Resource::from_raw_borrowed(&(resource as *mut c_void)) {
+                pages.unmap(res, info.total);
+            }
+        }
+        pages.pending_recycles.push_back(PendingRecycle {
+            key: info.key,
+            raw: resource,
+            total: info.total,
+            mark: pages.value,
+        });
+        PENDING_RECYCLES.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    true
 }
 
 /// Whether a console texture with these D3D12_RESOURCE_FLAGS is the GPU's (render target,
@@ -833,6 +1060,7 @@ struct Target {
     levels: Option<Levels>,
     /// virtual, resident, and SRV-sampled texel accounting for sampled placed textures (`None` for GPU-owned targets)
     texels: Option<TexelMeta>,
+    recycle: Option<ReservedKey>,
 }
 
 /// The tiles of a texture whose levels get video memory when an upload first has texels for
@@ -1179,6 +1407,9 @@ struct TilePool {
     free_total: usize,
     /// Tiles given back, reusable after `COOL`.
     cooling: std::collections::VecDeque<(Tile, std::time::Instant)>,
+    /// Whether heap index h has a heap (false: reclaimed by `reclaim_empty_heaps`, its slot free
+    /// for the next `add_heap_at`).
+    live: Vec<bool>,
 }
 
 impl TilePool {
@@ -1189,6 +1420,7 @@ impl TilePool {
             heap_evictable: Vec::new(),
             free_total: 0,
             cooling: std::collections::VecDeque::new(),
+            live: Vec::new(),
         }
     }
 
@@ -1197,11 +1429,13 @@ impl TilePool {
         if idx >= self.free_by_heap.len() {
             self.free_by_heap.resize_with(idx + 1, Vec::new);
             self.dirty_sort.resize(idx + 1, false);
+            self.live.resize(idx + 1, false);
             self.heap_evictable.resize(idx + 1, false);
         }
         debug_assert!(self.free_by_heap[idx].is_empty());
         self.free_by_heap[idx] = (0..pool_pages).rev().collect();
         self.dirty_sort[idx] = false;
+        self.live[idx] = true;
         self.heap_evictable[idx] = evictable;
         self.free_total += pool_pages as usize;
     }
@@ -1209,12 +1443,14 @@ impl TilePool {
     /// Reclaim completely empty cooled heaps (`free_by_heap[h].len() == pool_pages`), keeping up
     /// to `keep_spare` empty heaps of each class warm so steady-state streaming never thrashes `CreateHeap`.
     /// Returns the reclaimed heap indices so the caller can drop their `ID3D12Heap`s.
+    /// No tile of a reclaimed heap is handed out after this (`live`): a page still mapped onto
+    /// one would be a page of whatever heap takes its slot next.
     fn reclaim_empty_heaps(&mut self, keep_spare: usize, pool_pages: u32) -> Vec<u32> {
         let full = pool_pages as usize;
         let mut kept = [0usize; 2];
         let mut reclaimed = Vec::new();
         for h in 0..self.free_by_heap.len() {
-            if self.free_by_heap[h].len() != full {
+            if !self.live[h] || self.free_by_heap[h].len() != full {
                 continue;
             }
             let class = self.heap_evictable[h] as usize;
@@ -1225,6 +1461,7 @@ impl TilePool {
             self.free_by_heap[h].clear();
             self.free_by_heap[h].shrink_to_fit();
             self.dirty_sort[h] = false;
+            self.live[h] = false;
             self.heap_evictable[h] = false;
             self.free_total -= full;
             reclaimed.push(h as u32);
@@ -1242,7 +1479,7 @@ impl TilePool {
         while self.cooling.front().is_some_and(|&(_, at)| now.duration_since(at) >= COOL) {
             let Some(((h, t), _)) = self.cooling.pop_front() else { break };
             let idx = h as usize;
-            if idx < self.free_by_heap.len() {
+            if idx < self.free_by_heap.len() && self.live[idx] {
                 self.free_by_heap[idx].push(t);
                 self.dirty_sort[idx] = true;
                 self.free_total += 1;
@@ -1253,7 +1490,7 @@ impl TilePool {
     fn return_tiles(&mut self, tiles: &[Tile]) {
         for &(h, t) in tiles {
             let idx = h as usize;
-            if idx < self.free_by_heap.len() {
+            if idx < self.free_by_heap.len() && self.live[idx] {
                 self.free_by_heap[idx].push(t);
                 self.dirty_sort[idx] = true;
                 self.free_total += 1;
@@ -1398,6 +1635,11 @@ impl PoolHeaps {
         self.free_slots.push(idx);
         Some(h)
     }
+
+    /// The live heap at `idx` (None: reclaimed or never made).
+    fn get(&self, idx: usize) -> Option<&ID3D12Heap> {
+        self.slots.get(idx).and_then(Option::as_ref)
+    }
 }
 
 impl std::ops::Index<usize> for PoolHeaps {
@@ -1426,6 +1668,9 @@ struct HeldUnmap {
     level_tiles: Vec<(Vec<usize>, Vec<(usize, usize)>)>,
     /// Completion marks for every relevant title or upload queue.
     marks: Vec<(ID3D12Fence, u64)>,
+    /// Its pages cool at once (`unmap_superseded`), or stay for `IDLE` with what they hold
+    /// (`unmap_superseded_target`).
+    immediate_cool: bool,
 }
 
 fn all_marks_complete<F>(marks: &[(F, u64)], mut completed: impl FnMut(&F) -> u64) -> bool {
@@ -1440,6 +1685,7 @@ struct Pages {
     value: u64,
     /// per-device timestamp of the last periodic reclaim check
     last_reclaim: std::time::Instant,
+    /// pool heaps by `Tile` index (a reclaimed one's slot is empty, as `TilePool::live` has it)
     pools: PoolHeaps,
     pool: TilePool,
     /// title page address → its video memory
@@ -1459,6 +1705,10 @@ struct Pages {
     held_unmaps: Vec<HeldUnmap>,
     /// cached `reservable()` answers for `(DXGI_FORMAT, SampleCount)` on this device
     reservable_cache: std::collections::HashMap<(i32, u32), bool>,
+    /// idle reserved sampled textures kept for reuse by `(desc, state)` (#1268)
+    reserved_pool: ReservedPool,
+    /// retired reserved textures held until the tile-mapping queue passes their unmap fence mark
+    pending_recycles: std::collections::VecDeque<PendingRecycle>,
     /// reusable scratch buffers for `map()`
     scratch_heaps: Vec<u32>,
     scratch_flags: Vec<D3D12_TILE_RANGE_FLAGS>,
@@ -1604,6 +1854,8 @@ impl Pages {
             unmap_fences: std::collections::HashMap::new(),
             held_unmaps: Vec::new(),
             reservable_cache: std::collections::HashMap::new(),
+            reserved_pool: ReservedPool::new(RESERVED_POOL_MAX),
+            pending_recycles: std::collections::VecDeque::new(),
             scratch_heaps: Vec::new(),
             scratch_flags: Vec::new(),
             scratch_offsets: Vec::new(),
@@ -1652,6 +1904,8 @@ impl Pages {
         self.scratch_heaps.dedup();
         for i in 0..self.scratch_heaps.len() {
             let h = self.scratch_heaps[i];
+            // (a tile is only ever of a heap the pool has: `TilePool::reclaim_empty_heaps`)
+            let Some(heap) = self.pools.get(h as usize) else { continue };
             let ranges = heap_ranges_trimmed(h, tiles);
             if ranges.is_empty() {
                 continue;
@@ -1673,7 +1927,7 @@ impl Pages {
                 1,
                 Some(&coord),
                 Some(&region),
-                &self.pools[h as usize],
+                heap,
                 ranges.len() as u32,
                 Some(self.scratch_flags.as_ptr()),
                 Some(self.scratch_offsets.as_ptr()),
@@ -1688,10 +1942,16 @@ impl Pages {
     /// Unmap every tile of `res` (`D3D12_TILE_RANGE_FLAG_NULL`) so its unshared tiles can return
     /// to the pool even while the title keeps the COM object alive.
     unsafe fn unmap(&mut self, res: &ID3D12Resource, total: u32) {
+        self.unmap_range(res, 0, total);
+    }
+
+    /// `unmap` for the `n` tiles of `res` from the first one of subresource `sub` on.
+    unsafe fn unmap_range(&mut self, res: &ID3D12Resource, sub: u32, n: u32) {
+        let total = n;
         if total == 0 {
             return;
         }
-        let coord = D3D12_TILED_RESOURCE_COORDINATE::default();
+        let coord = D3D12_TILED_RESOURCE_COORDINATE { Subresource: sub, ..Default::default() };
         let region = D3D12_TILE_REGION_SIZE { NumTiles: total, UseBox: false.into(), ..Default::default() };
         let flag = D3D12_TILE_RANGE_FLAG_NULL;
         self.queue.UpdateTileMappings(
@@ -1782,9 +2042,9 @@ impl Pages {
                     }
                 }
                 self.unmap(&held.res, held.total);
-                self.release_tiles(held.used, held.used_extra, now, true);
+                self.release_tiles(held.used, held.used_extra, now, held.immediate_cool);
                 for (used, used_extra) in held.level_tiles {
-                    self.release_tiles(used, used_extra, now, true);
+                    self.release_tiles(used, used_extra, now, held.immediate_cool);
                 }
                 done.push(held.res);
             } else {
@@ -1918,7 +2178,8 @@ unsafe fn held_unmap_completions(dev_key: usize) -> Vec<(ID3D12Fence, u64)> {
     fences.sort_unstable_by_key(|fence| fence.as_raw() as usize);
     fences.dedup_by_key(|fence| fence.as_raw() as usize);
     fences.into_iter().map(|fence| {
-        let value = fence.GetCompletedValue();
+        // (XCL's own fences, without the title's hook)
+        let value = super::real::fence_completed(&fence);
         (fence, value)
     }).collect()
 }
@@ -1996,7 +2257,7 @@ unsafe fn reservable(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> bool {
 /// shared 64 KiB VRAM pages and arenas alias instead of duplicating video memory. If distinct
 /// physical or committed pages are mapped directly at `va`, keep `va` unaliased (matching
 /// `title_textures::mirror_source`).
-fn canonical_va(va: usize) -> usize {
+pub(super) fn canonical_va(va: usize) -> usize {
     let Some(src) = crate::hle::kernelx::mirrors::source(va) else { return va };
     if crate::hle::kernelx::physical_page_at(va) {
         return va;
@@ -2040,22 +2301,57 @@ unsafe fn place_on_pages(
         }
     };
     let dev_key = dev.as_raw() as usize;
+    let recycle_key = (!require_aligned && clear.is_null() && tiled.Flags.0 == 0 && reserved_pool_enabled())
+        .then(|| ReservedKey::from_desc(&tiled, state));
+    let mut pooled = None;
     let is_reservable = {
         let mut g = PAGES.lock().unwrap();
         let pages = g.entry(dev_key).or_insert_with(|| Pages::new(dev)).as_mut()?;
-        *pages.reservable_cache.entry((tiled.Format.0, tiled.SampleDesc.Count)).or_insert_with(|| reservable(dev, &tiled))
+        let ok = *pages.reservable_cache.entry((tiled.Format.0, tiled.SampleDesc.Count)).or_insert_with(|| reservable(dev, &tiled));
+        if ok {
+            if let Some(key) = recycle_key {
+                pooled = pages.reserved_pool.take(&key);
+            }
+        }
+        ok
     };
     if !is_reservable {
         log("no tiled support for its format or sample count");
         return None;
     }
-    // CreateReservedResource and GetResourceTiling do not touch `PAGES`; keep them outside the
-    // lock so concurrent streaming threads, `before_execute`, and `page_bytes` do not serialize.
-    let hr = super::real::dev_create_reserved_resource(this, &tiled as *const _ as usize, state as usize, clear as usize, riid, ppv);
-    if hr < 0 || (*ppv).is_null() {
-        log(&format!("{hr:#x}"));
-        return None;
-    }
+    let (hr, cached_total) = if let Some((pooled_raw, cached_total)) = pooled {
+        type QiFn = unsafe extern "system" fn(*mut c_void, *const windows_sys::core::GUID, *mut *mut c_void) -> HRESULT;
+        type RelFn = unsafe extern "system" fn(*mut c_void) -> u32;
+        let qi: QiFn = std::mem::transmute(super::real::orig_fn(pooled_raw as *mut c_void, 0));
+        let rel: RelFn = std::mem::transmute(super::real::orig_fn(pooled_raw as *mut c_void, 2));
+        let hr = qi(pooled_raw as *mut c_void, riid, ppv);
+        rel(pooled_raw as *mut c_void);
+        if hr >= 0 && !(*ppv).is_null() {
+            super::real::note_reserved(hr, ppv);
+            static REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let h = REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if h.is_power_of_two() && h >= 16 {
+                crate::xlog_info!("D3D12.X: reserved texture pool: {h} reused (skipped CreateReservedResource)");
+            }
+            (hr, Some(cached_total))
+        } else {
+            let hr = super::real::dev_create_reserved_resource(this, &tiled as *const _ as usize, state as usize, clear as usize, riid, ppv);
+            if hr < 0 || (*ppv).is_null() {
+                log(&format!("{hr:#x}"));
+                return None;
+            }
+            (hr, None)
+        }
+    } else {
+        // CreateReservedResource and GetResourceTiling do not touch `PAGES`; keep them outside the
+        // lock so concurrent streaming threads, `before_execute`, and `page_bytes` do not serialize.
+        let hr = super::real::dev_create_reserved_resource(this, &tiled as *const _ as usize, state as usize, clear as usize, riid, ppv);
+        if hr < 0 || (*ppv).is_null() {
+            log(&format!("{hr:#x}"));
+            return None;
+        }
+        (hr, None)
+    };
     let raw = *ppv;
     let res = ID3D12Resource::from_raw_borrowed(&raw)?;
     let mut total = 0u32;
@@ -2063,6 +2359,9 @@ unsafe fn place_on_pages(
         let (levels, n) = level_tiling(dev, res, desc.MipLevels as u32);
         total = n;
         levels.filter(|_| total > 0 && owned_pages(va, console_bytes, total as usize).is_some())
+    } else if let Some(n) = cached_total {
+        total = n;
+        None
     } else {
         dev.GetResourceTiling(res, Some(&mut total), None, None, None, 0, std::ptr::null_mut());
         None
@@ -2076,11 +2375,11 @@ unsafe fn place_on_pages(
                 LEVEL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 LEVEL_STATS[1].fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
                 record_texel_insert(&texels);
-                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels });
+                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels, recycle: recycle_key });
                 true
             } else if let Some((used, used_extra)) = pages.bind(dev, res, va, console_bytes, total) {
                 record_texel_insert(&texels);
-                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels });
+                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels, recycle: recycle_key });
                 true
             } else {
                 false
@@ -2095,6 +2394,12 @@ unsafe fn place_on_pages(
         return None;
     }
     PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(raw as usize);
+    let (first, own) = owned_pages(va, console_bytes, total as usize).unwrap_or((va, 0));
+    let kind = if gpu_owned(desc.Flags.0 as u32) { super::placements::Kind::Target } else { super::placements::Kind::Sampled };
+    // (the older targets it supersedes leave the shared pages once the work before is done)
+    for r in super::placements::placed(raw as usize, va, (first, first + own * PAGE), super::placements::Backing::Pages(dev_key), kind, desc) {
+        super::late_release::hold_unmap(r);
+    }
     Some(hr)
 }
 
@@ -2102,6 +2407,17 @@ unsafe fn place_on_pages(
 /// Polling completion on the CPU avoids a dependency from the mapping queue back to a title queue,
 /// which may itself already be waiting for later mapping work.
 pub(super) unsafe fn unmap_superseded(res: &ID3D12Resource) {
+    unmap_placed(res, true);
+}
+
+/// `unmap_superseded` for a target superseded by a newer placement over other pages of it
+/// (`placements`): its pages no other texture uses stay for `IDLE` with what they hold, as a
+/// released target's do – the title may use it again, and it then gets them back.
+pub(super) unsafe fn unmap_superseded_target(res: &ID3D12Resource) {
+    unmap_placed(res, false);
+}
+
+unsafe fn unmap_placed(res: &ID3D12Resource, immediate_cool: bool) {
     let mut dev: Option<ID3D12Device> = None;
     if res.GetDevice(&mut dev).is_err() {
         return;
@@ -2130,6 +2446,7 @@ pub(super) unsafe fn unmap_superseded(res: &ID3D12Resource) {
             used_extra: std::mem::take(&mut target.used_extra),
             level_tiles: take_level_tiles(target.levels.as_mut()),
             marks,
+            immediate_cool,
         };
         target.mapped = false;
         pages.held_unmaps.push(held);
@@ -2205,10 +2522,11 @@ pub(super) unsafe fn remap_if_unmapped(res: &ID3D12Resource) -> bool {
 }
 
 /// A resource released: its pages are no longer its.
-fn forget_pages(resource: usize) {
+fn forget_pages(resource: usize, held: bool) -> Option<RecycleInfo> {
     let mut g = PAGES.lock().unwrap();
     let now = std::time::Instant::now();
-    for pages in g.values_mut().flatten() {
+    for (&dev_key, slot) in g.iter_mut() {
+        let Some(pages) = slot.as_mut() else { continue };
         let Some(mut t) = pages.targets.remove(&resource) else { continue };
         if let Some(l) = &t.levels {
             LEVEL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -2234,8 +2552,11 @@ fn forget_pages(resource: usize) {
                 pages.release_tiles(used, used_extra, now, false);
             }
         }
-        return;
+        return (held && reserved_pool_enabled())
+            .then(|| t.recycle.map(|key| RecycleInfo { dev_key, key, total: t.total, was_mapped: t.mapped }))
+            .flatten();
     }
+    None
 }
 
 /// Reclaimed heaps waiting for `unmap_mark` (if any) and every live queue's fence mark on one device.
@@ -2356,7 +2677,10 @@ unsafe fn collect_device_queues(dev_key: usize, extra: Option<&ID3D12CommandQueu
 }
 
 /// Retire `newly_reclaimed` across all live queues on `dev_key`, sweep completed batches, and prune
-/// dead-queue fences; drops every finished `ID3D12Heap` and `ID3D12Fence` outside all locks.
+/// dead-queue fences; drops every finished `ID3D12Fence` outside all locks. The finished heaps
+/// go as a resource the title released does (`late_release::hold_heap`), outside all locks too:
+/// a texture the title released may still map pages of one, and is held there until the work
+/// queued before its release is done – a heap gone under that work is a page fault of the GPU.
 unsafe fn retire_heaps_and_sweep(dev: &ID3D12Device, dev_key: usize, newly_reclaimed: Vec<ID3D12Heap>, unmap_mark: Option<(ID3D12Fence, u64)>, extra_queue: Option<&ID3D12CommandQueue>) {
     let queues = collect_device_queues(dev_key, extra_queue);
     let live_keys: HashSet<usize> = queues.iter().map(|&(k, _)| k).collect();
@@ -2379,7 +2703,8 @@ unsafe fn retire_heaps_and_sweep(dev: &ID3D12Device, dev_key: usize, newly_recla
     probes.sort_unstable_by_key(|fence| fence.as_raw() as usize);
     probes.dedup_by_key(|fence| fence.as_raw() as usize);
     let observed: Vec<_> = probes.into_iter().map(|fence| {
-        let completed = fence.GetCompletedValue();
+        // (XCL's own fences, without the title's hook)
+        let completed = super::real::fence_completed(&fence);
         (fence, completed)
     }).collect();
     let (done, pruned) = {
@@ -2389,7 +2714,12 @@ unsafe fn retire_heaps_and_sweep(dev: &ID3D12Device, dev_key: usize, newly_recla
         })
     };
     RETIRING_BATCHES.fetch_sub(done.len(), std::sync::atomic::Ordering::AcqRel);
-    drop((immediate, done, pruned, observed));
+    // (the finished heaps go as a resource the title released does: a texture the title released
+    // may still map pages of one until the work queued before its release is done)
+    for heap in immediate.into_iter().chain(done.into_iter().flat_map(|b| b.heaps)) {
+        super::late_release::hold_heap(heap);
+    }
+    drop((pruned, observed));
 }
 
 /// Before GPU work on `queue`: have it wait for every tile mapping made so far on its device,
@@ -2508,6 +2838,13 @@ pub(super) unsafe fn note_mapping_for_test(dev: &ID3D12Device) -> Option<u64> {
     Some(pages.value)
 }
 
+/// The page mapping value of `dev` now: every mapping and unmapping on the device raises it.
+#[cfg(test)]
+pub(super) fn mapping_value_for_test(dev: usize) -> u64 {
+    let g = PAGES.lock().unwrap();
+    g.get(&dev).and_then(|p| p.as_ref()).map_or(0, |p| p.value)
+}
+
 /// The page mapping value `queue` was last made to wait for on `dev` (`before_execute`).
 #[cfg(test)]
 pub(super) fn waited_for_test(dev: usize, queue: usize) -> u64 {
@@ -2581,6 +2918,30 @@ pub(super) fn tile_mappings_for(device: usize, resource: usize) -> Option<(Vec<(
 }
 
 /// (bytes of pages in use by tiled textures, bytes of pool heaps) – `XCL_ACTIVITY`
+/// Who holds the target pages, for the activity log: the textures on them by kind, the pages
+/// they stand for (shared pages count once for each texture on them) and the pages no texture
+/// uses any more that wait to go back to the pools (`sweep_idle`).
+pub fn page_owners() -> String {
+    let g = PAGES.lock().unwrap();
+    // (with every page, with pages by level): textures, pages held
+    let mut kinds = [(0usize, 0usize); 2];
+    let (mut pages, mut idle) = (0usize, 0usize);
+    for p in g.values().flatten() {
+        pages += p.pages.len() + p.extra_pages.len();
+        idle += p.idle.len();
+        for t in p.targets.values() {
+            let k = if t.levels.is_none() { 0 } else { 1 };
+            kinds[k].0 += 1;
+            kinds[k].1 += t.used.len() + t.used_extra.len();
+        }
+    }
+    let mb = |n: usize| n * PAGE >> 20;
+    format!(
+        "target pages by owner: {} textures with all their pages hold {} MB, {} sampled textures with pages by level hold {} MB (a shared page counts for each); {} MB of pages in all, {} MB of them idle",
+        kinds[0].0, mb(kinds[0].1), kinds[1].0, mb(kinds[1].1), mb(pages), mb(idle)
+    )
+}
+
 pub fn page_bytes() -> (usize, usize) {
     let g = PAGES.lock().unwrap();
     g.values().flatten().fold((0, 0), |(used, pools), p| {
@@ -2617,6 +2978,12 @@ pub unsafe fn place_pages(
     }
     // (one slice: the tiles of an array's packed levels are not asked about here)
     let lazy = level_pages() && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1 && desc.Flags == D3D12_RESOURCE_FLAG_NONE;
+    // (as `place`: without a size every PC tile went on the title's pages from `va` on)
+    let console_bytes = console_bytes.or_else(|| {
+        let least = least_texture_bytes(desc);
+        note_unknown_size(desc, least);
+        least
+    });
     place_on_pages(dev, this, va, desc, state, clear, console_bytes, false, lazy, riid, ppv)
 }
 
@@ -2675,6 +3042,61 @@ pub(super) unsafe fn map_levels(res: &ID3D12Resource, levels: Option<&[u32]>) ->
     Vec::new()
 }
 
+/// The levels `zero` of `res` hold no texels now: the title took the memory from under them, as
+/// a streaming title does with the levels of a texture it no longer shows at that size. A
+/// texture placed with lazy levels gives back the pages of each group of levels that has pages
+/// and whose levels are all in `zero`, as it had none before their first texels (`map_levels`
+/// gives them pages again with their next ones): tiles without memory read as zeros, as those
+/// levels would with it (tiled resources tier 2). Its pages go back to the pools when no other
+/// texture uses them (`release_tiles`, `IDLE`). Returns the tiles that lost their pages.
+pub(super) unsafe fn unmap_levels(res: &ID3D12Resource, zero: &[u32]) -> u64 {
+    let key = res.as_raw() as usize;
+    let mut g = PAGES.lock().unwrap();
+    for pages in g.values_mut().flatten() {
+        let Some(t) = pages.targets.get_mut(&key) else { continue };
+        let Some(lv) = t.levels.as_mut().filter(|_| t.mapped) else { return 0 };
+        let mut ranges = Vec::new();
+        let (mut gone, mut gone_extra) = (Vec::new(), Vec::new());
+        for k in 0..lv.groups.len() {
+            if !lv.groups[k].3 || !lv.levels_of(k).all(|l| zero.contains(&l)) {
+                continue;
+            }
+            let (sub, _, n, _) = lv.groups[k];
+            lv.groups[k].3 = false;
+            ranges.push((sub, n));
+            // (the pages the group owns)
+            let (used, used_extra) = std::mem::take(&mut lv.group_tiles[k]);
+            gone.extend(used);
+            gone_extra.extend(used_extra);
+        }
+        if ranges.is_empty() {
+            return 0;
+        }
+        let freed: u64 = ranges.iter().map(|&(_, n)| n as u64).sum();
+        for (sub, n) in ranges {
+            pages.unmap_range(res, sub, n);
+        }
+        pages.release_tiles(gone, gone_extra, std::time::Instant::now(), false);
+        LEVEL_STATS[2].fetch_sub(freed, std::sync::atomic::Ordering::Relaxed);
+        let n = LEVELS_GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() && n >= 64 {
+            let (textures, stand, mapped, _) = level_stats();
+            crate::xlog_info!("D3D12.X: level pages: {n} times a texture's levels lost their texels and gave their pages back; {textures} textures standing for {} MB have pages for {} MB", stand >> 4, mapped >> 4);
+        }
+        return freed;
+    }
+    0
+}
+
+/// The times `unmap_levels` gave pages back.
+static LEVELS_GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The tiles of texture `resource` (lazy levels) that have pages: for a test.
+#[cfg(test)]
+pub(super) fn mapped_level_tiles(resource: usize) -> Option<u64> {
+    PAGES.lock().unwrap().values().flatten().find_map(|p| p.targets.get(&resource).and_then(|t| t.levels.as_ref()).map(|l| l.mapped_tiles()))
+}
+
 /// Record which mip levels of placed sampled texture `resource` an SRV can sample.
 pub(super) fn note_srv(resource: usize, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) {
     if !super::memory_report::enabled() || resource == 0 || !is_placed_texture(resource) {
@@ -2700,6 +3122,11 @@ pub(super) fn has_lazy_levels(resource: usize) -> bool {
     PAGES.lock().unwrap().values().flatten().any(|p| p.targets.get(&resource).is_some_and(|t| t.levels.is_some()))
 }
 
+/// Whether `resource` is a texture with lazy levels of which some have no pages yet.
+pub(super) fn has_unmapped_levels(resource: usize) -> bool {
+    PAGES.lock().unwrap().values().flatten().any(|p| p.targets.get(&resource).and_then(|t| t.levels.as_ref()).is_some_and(|l| l.groups.iter().any(|g| !g.3)))
+}
+
 /// XG and the PC driver pack volume mip tails differently. Keep these textures on the
 /// detile/upload path rather than mapping title pages directly onto the driver's packed tail.
 fn console_has_packed_3d_mips(desc: &D3D12_RESOURCE_DESC) -> bool {
@@ -2720,6 +3147,45 @@ fn console_has_packed_3d_mips(desc: &D3D12_RESOURCE_DESC) -> bool {
         .unwrap_or(false)
 }
 
+/// The least a texture of `desc` takes on the console – the texels of its first level, one
+/// after the other (a block-compressed format's by its blocks, a multisampled one's once) – for
+/// a texture whose size there is not known: the pages it has to itself at its address. The PC's
+/// tiles past those pages are its own (`owned_pages`), not the pages of what the title placed
+/// behind it. None: a buffer, or a 1D texture.
+fn least_texture_bytes(desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        return None;
+    }
+    let (w, h, d) = (desc.Width, desc.Height as u64, desc.DepthOrArraySize as u64);
+    let bytes = match desc.Format.0 {
+        // BC1 and BC4: 8 bytes a 4x4 block; BC2, BC3, BC5, BC6H and BC7: 16
+        f @ (70..=84 | 94..=99) => w.div_ceil(4) * h.div_ceil(4) * if matches!(f, 70..=72 | 79..=81) { 8 } else { 16 } * d,
+        _ => w * h * d * super::targets::texel_bytes(desc.Format) as u64,
+    };
+    Some(bytes).filter(|&b| b != 0)
+}
+
+/// A texture placed without a known console size, once for each kind: what `least_texture_bytes`
+/// stands in for.
+fn note_unknown_size(desc: &D3D12_RESOURCE_DESC, least: Option<u64>) {
+    static SEEN: Mutex<Option<HashSet<(i32, i32, i32, u32)>>> = Mutex::new(None);
+    let kind = (desc.Dimension.0, desc.Format.0, desc.Flags.0, desc.SampleDesc.Count);
+    if SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert(kind) {
+        crate::xlog_info!(
+            "D3D12.X: a texture's size on the console is not known (dimension {}, {}x{}x{}, {} mips, format {}, flags {:#x}, {} samples): it keeps {} of the title's pages to itself",
+            desc.Dimension.0,
+            desc.Width,
+            desc.Height,
+            desc.DepthOrArraySize,
+            desc.MipLevels,
+            desc.Format.0,
+            desc.Flags.0,
+            desc.SampleDesc.Count,
+            least.map_or("none".to_string(), |b| format!("{} KiB", b >> 10))
+        );
+    }
+}
+
 /// A GPU-owned texture of the title at `va` (`desc`: the PC description, `console_bytes` its
 /// size on the console): on the title's pages there, else in the arena for that address (None:
 /// neither – the caller makes a resource of its own).
@@ -2730,6 +3196,14 @@ pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, st
     if !tier2(dev) {
         return None;
     }
+    // (a 3D render target's size on the console is not modelled: without one, every PC tile of
+    // it went on the title's pages from `va` on – more of them than the console's texture takes,
+    // so the last ones were the first pages of the title's next texture)
+    let console_bytes = console_bytes.or_else(|| {
+        let least = least_texture_bytes(desc);
+        note_unknown_size(desc, least);
+        least
+    });
     if std::env::var_os("XCL_VRAM_ARENAS").is_none() {
         if let Some(hr) = place_on_pages(dev, this, va, desc, state, clear, console_bytes, true, false, riid, ppv) {
             return Some(hr);
@@ -2754,6 +3228,8 @@ pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, st
     }
     PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(*ppv as usize);
     ARENA_OF.lock().unwrap().get_or_insert_with(std::collections::HashMap::new).insert(*ppv as usize, id);
+    // (an arena has no tiles to unmap: nothing is superseded)
+    drop(super::placements::placed(*ppv as usize, va, (va, va + info.SizeInBytes as usize), super::placements::Backing::Arena(id), super::placements::Kind::Target, desc));
     Some(hr)
 }
 
@@ -3653,6 +4129,7 @@ mod tests {
             used_extra: Vec::new(),
             levels: Some(levels),
             texels: None,
+            recycle: None,
         };
 
         assert_eq!(target_page_keys(&target), (vec![0x1000], vec![(0x2000, 1)]));
@@ -3782,6 +4259,61 @@ mod tests {
         let fail = pool.take_batch(16, None, false, t2, P, || None);
         assert!(fail.is_none());
         assert_eq!(pool.free_total, 8, "OOM rollback must return all popped tiles");
+    }
+
+    /// A pool heap is reclaimed once every tile of it is free and cooled – not while one is in
+    /// use or cooling – and no tile of it is handed out after that until a new heap takes its
+    /// slot: not as `preferred`, not for a tile of it that comes back to the pool.
+    #[test]
+    fn tile_pool_never_hands_out_tiles_of_reclaimed_heaps() {
+        let t0 = Instant::now();
+        const P: u32 = 4;
+        let mut pool = TilePool::new();
+        let free_slots = std::cell::RefCell::new(Vec::new());
+        let made = std::cell::RefCell::new(Vec::new());
+        let mut make = || {
+            let h = free_slots.borrow_mut().pop().unwrap_or(made.borrow().iter().max().map_or(0, |m| m + 1));
+            made.borrow_mut().push(h);
+            Some(h)
+        };
+        let a = pool.take_batch(P as usize, None, false, t0, P, &mut make).unwrap();
+        let b = pool.take_batch(P as usize, None, false, t0, P, &mut make).unwrap();
+        let c = pool.take_batch(2, None, false, t0, P, &mut make).unwrap();
+        assert_eq!(*made.borrow(), [0, 1, 2]);
+        assert!(a.iter().all(|t| t.0 == 0) && b.iter().all(|t| t.0 == 1) && c.iter().all(|t| t.0 == 2));
+        assert!(pool.reclaim_empty_heaps(0, P).is_empty(), "heap 2 has 2 tiles in use");
+
+        // heap 0 given back whole, heap 1 but one tile
+        for &t in &a {
+            pool.push_cooling(t, t0);
+        }
+        for &t in &b[1..] {
+            pool.push_cooling(t, t0);
+        }
+        pool.drain_cooling(t0 + COOL / 2);
+        assert!(pool.reclaim_empty_heaps(0, P).is_empty(), "heap 0's tiles are still cooling");
+        pool.drain_cooling(t0 + COOL);
+        assert_eq!(pool.reclaim_empty_heaps(0, P), [0], "heap 1 has a tile in use");
+        assert_eq!(pool.free_total, 3 + 2, "heap 1's 3 and heap 2's 2 free tiles, heap 0's gone");
+        assert!(pool.reclaim_empty_heaps(0, P).is_empty(), "reclaimed once");
+        free_slots.borrow_mut().push(0);
+
+        // a tile of heap 0 that came back (none should) is not handed out
+        pool.push_cooling((0, 1), t0);
+        pool.drain_cooling(t0 + COOL);
+        pool.return_tiles(&[(0, 2)]);
+        assert_eq!(pool.free_total, 5);
+
+        // heap 0 is never picked, also as the heap the texture's other pages are on
+        let t1 = t0 + COOL;
+        let d = pool.take_batch(5, Some(0), false, t1, P, &mut make).unwrap();
+        assert!(d.iter().all(|t| t.0 == 1 || t.0 == 2), "{d:?}");
+        assert_eq!(made.borrow().len(), 3, "no heap made while the pool had tiles");
+        // the next heap takes the slot given back, with all its tiles free
+        let e = pool.take_batch(2, None, false, t1, P, &mut make).unwrap();
+        assert_eq!(*made.borrow(), [0, 1, 2, 0]);
+        assert_eq!(e, [(0, 0), (0, 1)]);
+        assert_eq!(pool.free_total, P as usize - 2);
     }
 
     #[test]
@@ -4281,6 +4813,40 @@ mod tests {
         }
     }
 
+    /// Title textures placed one behind the other, 512 KiB apart: 3D render targets of 33 texels
+    /// a side with 8-byte texels, whose size on the console XCL does not model. Each has the pages
+    /// of its own texels and no page of the next one, however many tiles the PC's texture has
+    /// (18 here: with all of them on the title's pages, the tenth to the eighteenth were the
+    /// next texture's first pages, and two such textures wrote over each other).
+    #[test]
+    fn a_3d_texture_of_unknown_console_size_keeps_off_the_next_textures_pages() {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: 33,
+            Height: 33,
+            DepthOrArraySize: 33,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ..Default::default()
+        };
+        let bytes = least_texture_bytes(&desc);
+        assert_eq!(bytes, Some(33 * 33 * 33 * 8));
+        let (a, b, pc_tiles) = (0x12_31f1_0000usize, 0x12_31f9_0000usize, 18);
+        let (first_a, n_a) = owned_pages(a, bytes, pc_tiles).unwrap();
+        let (first_b, _) = owned_pages(b, bytes, pc_tiles).unwrap();
+        assert_eq!((first_a, n_a), (a, 5));
+        assert!(first_a + n_a * PAGE <= first_b, "the first texture's pages end before the second's");
+        // as it was: every tile on the title's pages
+        let (_, all) = owned_pages(a, None, pc_tiles).unwrap();
+        assert!(a + all * PAGE > b);
+        // a 2D target of unknown size the same way; a block-compressed texture by its blocks
+        let d2 = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 2560, Height: 1440, DepthOrArraySize: 1, ..desc };
+        assert_eq!(least_texture_bytes(&d2), Some(2560 * 1440 * 8));
+        let bc1 = D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC1_UNORM, Width: 1024, Height: 1024, ..d2 };
+        assert_eq!(least_texture_bytes(&bc1), Some(256 * 256 * 8));
+        assert_eq!(least_texture_bytes(&D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..desc }), None);
+    }
+
     /// Reserved only with TILED support, and for MSAA a tiled sample count (#940: the driver
     /// refused R32G8X24_TYPELESS reserved, at 1 and 4 samples, and the debug layer said so).
     #[test]
@@ -4732,5 +5298,322 @@ mod tests {
         };
         assert_eq!(tm.record_srv(Some(&ms)), (false, 4096));
         assert_eq!(tm.srv_sampled_texels, 3 * 4096);
+    }
+
+    #[test]
+    fn reserved_pool_reuses_matching_key_isolates_state_and_evicts_fifo() {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 9,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC1_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let k_common = ReservedKey::from_desc(&desc, D3D12_RESOURCE_STATE_COMMON.0 as u32);
+        let k_srv = ReservedKey::from_desc(&desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32);
+        let mut desc2 = desc;
+        desc2.Width = 512;
+        let k_512 = ReservedKey::from_desc(&desc2, D3D12_RESOURCE_STATE_COMMON.0 as u32);
+
+        let mut pool = ReservedPool::new(2);
+        assert_eq!(pool.push(k_common, 0x1000, 1), None);
+        assert_eq!(pool.push(k_srv, 0x2000, 1), None);
+        // State mismatch does not cross-hit.
+        assert_eq!(pool.take(&k_512), None);
+        // Third push evicts oldest (0x1000) FIFO.
+        assert_eq!(pool.push(k_512, 0x3000, 4), Some(0x1000));
+        assert_eq!(pool.take(&k_common), None);
+        assert_eq!(pool.take(&k_srv), Some((0x2000, 1)));
+        assert_eq!(pool.take(&k_512), Some((0x3000, 4)));
+        assert_eq!(pool.live_gen.len(), 0);
+        assert_eq!(pool.order.len(), 0);
+
+        // Zero-cap pool immediately returns pushed objects for release.
+        let mut disabled = ReservedPool::new(0);
+        assert_eq!(disabled.push(k_common, 0x4000, 1), Some(0x4000));
+    }
+
+    #[test]
+    fn recycled_texture_stays_owned_until_its_mapping_mark_completes() {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC1_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let key = ReservedKey::from_desc(&desc, D3D12_RESOURCE_STATE_COMMON.0 as u32);
+        let mut pool = ReservedPool::new(1);
+        let mut pending = std::collections::VecDeque::from([PendingRecycle { key, raw: 0x1000, total: 1, mark: 2 }]);
+        assert!(promote_pending(&mut pool, &mut pending, 1).is_empty());
+        assert_eq!(pool.take(&key), None, "the pending resource cannot be reused before its mark");
+        assert_eq!(pool.push(key, 0x2000, 1), None);
+        assert_eq!(pool.push(key, 0x3000, 1), Some(0x2000));
+        assert_eq!(pending.len(), 1, "pool pressure cannot evict the pending resource");
+        assert_eq!(promote_pending(&mut pool, &mut pending, 2), vec![0x3000]);
+        assert!(pending.is_empty());
+        assert_eq!(pool.take(&key), Some((0x1000, 1)));
+    }
+
+    #[test]
+    fn reserved_pool_repark_tombstones_stale_order_and_preserves_fifo() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM, DXGI_SAMPLE_DESC};
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 9,
+            Format: DXGI_FORMAT_BC1_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let k_a = ReservedKey::from_desc(&desc, D3D12_RESOURCE_STATE_COMMON.0 as u32);
+        let k_b = ReservedKey::from_desc(&desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32);
+        let mut desc_c = desc;
+        desc_c.Width = 512;
+        let k_c = ReservedKey::from_desc(&desc_c, D3D12_RESOURCE_STATE_COMMON.0 as u32);
+
+        // Repeated take -> repark below cap must not accumulate unbounded stale order entries,
+        // even when an older entry stays parked at the front of the queue.
+        let mut pool = ReservedPool::new(4);
+        assert_eq!(pool.push(k_a, 0x1000, 1), None);
+        assert_eq!(pool.push(k_b, 0x2000, 1), None);
+        for _ in 0..100 {
+            assert_eq!(pool.take(&k_b), Some((0x2000, 1)));
+            assert_eq!(pool.push(k_b, 0x2000, 1), None);
+        }
+        assert_eq!(pool.live_gen.len(), 2);
+        assert!(pool.order.len() <= 16, "stale order entries accumulated: {}", pool.order.len());
+
+        // At cap, a reparked pointer must be ordered by its current parking time, not its original one.
+        let mut cap2 = ReservedPool::new(2);
+        assert_eq!(cap2.push(k_a, 0x1000, 1), None); // gen 0
+        assert_eq!(cap2.push(k_b, 0x2000, 1), None); // gen 1
+        assert_eq!(cap2.take(&k_a), Some((0x1000, 1))); // tombstones gen 0
+        assert_eq!(cap2.push(k_a, 0x1000, 1), None); // gen 2 (newer than 0x2000)
+        // Third entry at cap=2 must evict 0x2000 (gen 1), NOT reparked 0x1000 (gen 2).
+        assert_eq!(cap2.push(k_c, 0x3000, 4), Some(0x2000));
+        assert_eq!(cap2.take(&k_b), None);
+        assert_eq!(cap2.take(&k_a), Some((0x1000, 1)));
+        assert_eq!(cap2.take(&k_c), Some((0x3000, 4)));
+        assert_eq!(cap2.live_gen.len(), 0);
+        assert_eq!(cap2.order.len(), 0);
+
+        // Non-front stale entry at cap: push A, B, C; take+repark B so stale B(1) remains
+        // behind A(0); pushing D evicts A(0), then pushing E must skip stale B(1) and evict C(2).
+        let mut cap3 = ReservedPool::new(3);
+        assert_eq!(cap3.push(k_a, 0x1000, 1), None);
+        assert_eq!(cap3.push(k_b, 0x2000, 1), None);
+        assert_eq!(cap3.push(k_c, 0x3000, 4), None);
+        assert_eq!(cap3.take(&k_b), Some((0x2000, 1)));
+        assert_eq!(cap3.push(k_b, 0x2000, 1), None);
+        assert_eq!(cap3.push(k_a, 0x4000, 1), Some(0x1000));
+        assert_eq!(cap3.push(k_a, 0x5000, 1), Some(0x3000));
+        assert_eq!(cap3.take(&k_b), Some((0x2000, 1)));
+    }
+
+    #[test]
+    fn reserved_resource_recycle_unmaps_reuses_and_remaps_on_gpu() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM, DXGI_SAMPLE_DESC};
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            let Some(mut pages) = Pages::new(&dev) else {
+                return crate::gpu::recomp::runner::skip_test("tiled tier < 2");
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: 256,
+                Height: 256,
+                DepthOrArraySize: 1,
+                MipLevels: 9,
+                Format: DXGI_FORMAT_BC1_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+            let res = r.unwrap();
+            let raw = res.into_raw() as usize;
+            let raw_ptr = raw as *mut c_void;
+            let borrowed = ID3D12Resource::from_raw_borrowed(&raw_ptr).unwrap();
+            let mut total = 0u32;
+            dev.GetResourceTiling(borrowed, Some(&mut total), None, None, None, 0, std::ptr::null_mut());
+            assert!(total >= 1);
+
+            let key = ReservedKey::from_desc(&desc, D3D12_RESOURCE_STATE_COMMON.0 as u32);
+            let (used1, extra1) = pages.bind(&dev, borrowed, 0x2000_0000, Some(total as u64 * PAGE as u64), total).expect("initial bind");
+            let gate: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            pages.queue.Wait(&gate, 1).unwrap();
+            pages.unmap(borrowed, total);
+            pages.release_tiles(used1, extra1, std::time::Instant::now(), false);
+            let mark = pages.value;
+            pages.pending_recycles.push_back(PendingRecycle { key, raw, total, mark });
+            let before_completion = pages.fence.GetCompletedValue();
+            let early = promote_pending(&mut pages.reserved_pool, &mut pages.pending_recycles, before_completion);
+            let early_hit = pages.reserved_pool.take(&key);
+            gate.Signal(1).unwrap();
+            let _ = pages.fence.SetEventOnCompletion(mark, windows::Win32::Foundation::HANDLE::default());
+            assert!(before_completion < mark, "the mapping queue was held behind the gate");
+            assert!(early.is_empty() && early_hit.is_none(), "a pending unmap must not publish the texture");
+            assert_eq!(pages.pending_recycles.len(), 1);
+            assert!(promote_pending(&mut pages.reserved_pool, &mut pages.pending_recycles, pages.fence.GetCompletedValue()).is_empty());
+            assert!(pages.pending_recycles.is_empty());
+
+            // Mismatched state does not reuse it.
+            let wrong_state = ReservedKey::from_desc(&desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32);
+            assert_eq!(pages.reserved_pool.take(&wrong_state), None);
+
+            // Matching desc + state pops the exact same resource and rebinds cleanly to a new VA.
+            let (reused_raw, reused_total) = pages.reserved_pool.take(&key).expect("recycle hit");
+            assert_eq!(reused_raw, raw);
+            assert_eq!(reused_total, total);
+            let reused_ptr = reused_raw as *mut c_void;
+            let reused = ID3D12Resource::from_raw_borrowed(&reused_ptr).unwrap();
+            let (used2, extra2) = pages.bind(&dev, reused, 0x2010_0000, Some(total as u64 * PAGE as u64), reused_total).expect("rebind after recycle");
+            pages.unmap(reused, reused_total);
+            pages.release_tiles(used2, extra2, std::time::Instant::now(), false);
+            // Wait for unmap on the tile-mapping queue before dropping the resource and heaps.
+            let _ = pages.fence.SetEventOnCompletion(pages.value, windows::Win32::Foundation::HANDLE::default());
+            drop(ID3D12Resource::from_raw(reused_raw as *mut c_void));
+        }
+    }
+
+    #[test]
+    fn reserved_resource_with_private_data_is_excluded_from_recycle() {
+        use crate::hle::d3d12x::{late_release, real, title_textures};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM, DXGI_SAMPLE_DESC};
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            real::adopt(dev.as_raw(), real::Kind::Device);
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: 256,
+                Height: 256,
+                DepthOrArraySize: 1,
+                MipLevels: 9,
+                Format: DXGI_FORMAT_BC1_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+            };
+            let desc_bytes: [u8; 0x38] = std::mem::transmute(desc);
+            let backing = vec![0u8; 256 * 1024];
+            let va = ((backing.as_ptr() as usize) + PAGE - 1) & !(PAGE - 1);
+            let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+
+            let place = |slot_va: usize| -> Option<*mut c_void> {
+                let mut ppv: *mut c_void = std::ptr::null_mut();
+                let hr = place_on_pages(
+                    &dev,
+                    dev.as_raw(),
+                    slot_va,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                    std::ptr::null(),
+                    Some(64 * 1024),
+                    false,
+                    false,
+                    riid,
+                    &mut ppv,
+                )?;
+                assert!(hr >= 0 && !ppv.is_null());
+                let _ = title_textures::register(dev.as_raw(), ppv, slot_va, &desc_bytes, D3D12_RESOURCE_STATE_COMMON);
+                Some(ppv)
+            };
+
+            let Some(raw_a) = place(va) else {
+                return crate::gpu::recomp::runner::skip_test("tiled tier < 2");
+            };
+            let custom_guid = windows::core::GUID::from_u128(0x11223344_5566_7788_99aa_bbccddeeff01);
+            let iface_guid = windows::core::GUID::from_u128(0x11223344_5566_7788_99aa_bbccddeeff02);
+            let payload: u32 = 0xDEAD_BEEF;
+            {
+                let a = ID3D12Resource::from_raw_borrowed(&raw_a).unwrap();
+                a.SetPrivateData(&custom_guid, 4, Some(&payload as *const u32 as *const c_void)).unwrap();
+                let mut got = 0u32;
+                let mut sz = 4u32;
+                a.GetPrivateData(&custom_guid, &mut sz, Some(&mut got as *mut u32 as *mut c_void)).unwrap();
+                assert_eq!(got, payload);
+            }
+            // Release A through its adopted vtable; private data excludes it from the recycle pool.
+            drop(ID3D12Resource::from_raw(raw_a));
+            late_release::drain_known(true);
+
+            // Matching texture B must behave like a fresh resource (no stale private data).
+            let raw_b = place(va).expect("place B");
+            {
+                let b = ID3D12Resource::from_raw_borrowed(&raw_b).unwrap();
+                let mut got = 0u32;
+                let mut sz = 4u32;
+                assert!(
+                    b.GetPrivateData(&custom_guid, &mut sz, Some(&mut got as *mut u32 as *mut c_void)).is_err(),
+                    "private data leaked from released texture A into fresh texture B"
+                );
+                // Also verify SetPrivateDataInterface excludes B from reuse.
+                let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                b.SetPrivateDataInterface(&iface_guid, &fence).unwrap();
+                drop(fence);
+            }
+            drop(ID3D12Resource::from_raw(raw_b));
+            late_release::drain_known(true);
+
+            // Matching texture C must have no leaked interface data; untagged C then recycles into D.
+            let raw_c = place(va).expect("place C");
+            {
+                let c = ID3D12Resource::from_raw_borrowed(&raw_c).unwrap();
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                let mut sz = std::mem::size_of::<*mut c_void>() as u32;
+                assert!(
+                    c.GetPrivateData(&iface_guid, &mut sz, Some(&mut ptr as *mut *mut c_void as *mut c_void)).is_err(),
+                    "SetPrivateDataInterface leaked from released texture B into fresh texture C"
+                );
+            }
+            drop(ID3D12Resource::from_raw(raw_c));
+            late_release::drain_known(true);
+
+            // C may still be held by the mapping queue after its title-side Release.
+            let start = std::time::Instant::now();
+            let pending_mark = loop {
+                late_release::drain_known(true);
+                let g = PAGES.lock().unwrap();
+                let pages = g.get(&(dev.as_raw() as usize)).and_then(Option::as_ref).unwrap();
+                if pages.reserved_pool.live_gen.contains_key(&(raw_c as usize)) {
+                    break None;
+                }
+                if let Some(item) = pages.pending_recycles.iter().find(|p| p.raw == raw_c as usize) {
+                    break Some((pages.fence.clone(), item.mark));
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(5), "C did not reach the recycle queue");
+                drop(g);
+                std::thread::yield_now();
+            };
+            if let Some((fence, mark)) = pending_mark {
+                let _ = fence.SetEventOnCompletion(mark, windows::Win32::Foundation::HANDLE::default());
+                drain_recycled();
+            }
+
+            let raw_d = place(va).expect("place D");
+            assert_eq!(raw_d, raw_c, "untagged texture C should still recycle into D");
+            drop(ID3D12Resource::from_raw(raw_d));
+            late_release::drain_known(true);
+        }
     }
 }
