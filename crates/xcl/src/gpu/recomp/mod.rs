@@ -409,9 +409,9 @@ pub struct PsAttr {
 
 /// The PS input table of an FSSM: SPI_PS_INPUT_ENA and, per `v_interp attrN`, the register it
 /// reads. 32 records of 8 bytes at +0x130 (+ the sub-version shift): kind, register, component
-/// mask, attribute number, 0, 0, register again, 1 flat / 2 interpolated; then the record count
-/// (+0x100) and SPI_PS_INPUT_ENA (+0x110). Checked on every cached PS of three titles (472, 34,
-/// 1): consistent, and covering every attribute the code reads.
+/// mask, attribute number, default value (0..=3), 0, register again, 1 flat / 2 interpolated;
+/// then the record count (+0x100) and SPI_PS_INPUT_ENA (+0x110). Checked on every cached PS of
+/// three titles (472, 34, 1): consistent, and covering every attribute the code reads.
 pub fn ps_input_table(fssm: &[u8]) -> Option<(u32, Vec<PsAttr>)> {
     let base = 0x130 + fssm_shift(fssm)?;
     let rd = |o: usize| fssm.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
@@ -422,7 +422,7 @@ pub fn ps_input_table(fssm: &[u8]) -> Option<(u32, Vec<PsAttr>)> {
     let mut out = Vec::with_capacity(n);
     for k in 0..n {
         let r = fssm.get(base + 8 * k..base + 8 * k + 8)?;
-        if r[3] as usize != k || r[4] != 0 || r[5] != 0 || r[6] != r[1] {
+        if r[3] as usize != k || r[4] > 3 || r[5] != 0 || r[6] != r[1] {
             return None;
         }
         out.push(PsAttr { kind: r[0], register: r[1], mask: r[2], flat: r[7] == 1 });
@@ -507,7 +507,10 @@ pub fn interface(blob: &[u8], sh: &super::xbox::XboxShader, f: &super::xbox::Fss
         ("PS", 5) => {
             let (ena, attrs) = match ps_input_table(&f.data) {
                 Some((ena, t)) => (ena, Some(t)),
-                None => (f.data.get(0x248..0x24C).map(|b| u32::from_le_bytes(b.try_into().unwrap()))?, None),
+                None => {
+                    let off = fssm_shift(&f.data).map(|s| 0x240 + s).unwrap_or(0x248);
+                    (f.data.get(off..off + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))?, None)
+                }
             };
             Some(Mode::Pixel(PsInterface { inputs, outputs, input_ena: ena, attrs }))
         }
@@ -1975,5 +1978,31 @@ mod attribute_tests {
         assert_eq!(vs_output_table(&f), Some(vec![0, 1, 2]));
         f[0x1D4 + 8] = 7;
         assert_eq!(vs_output_table(&f), None);
+    }
+
+    #[test]
+    fn ps_input_table_accepts_default_val_and_shifted_fallback() {
+        for (sub, base) in [(5u32, 0x130usize), (6, 0x138)] {
+            for default_val in 0u8..=3 {
+                let mut f = vec![0u8; 0x400];
+                f[0x10..0x14].copy_from_slice(&sub.to_le_bytes());
+                f[base..base + 8].copy_from_slice(&[6, 1, 0xF, 0, default_val, 0, 1, 2]);
+                f[base + 0x100] = 1;
+                f[base + 0x110..base + 0x114].copy_from_slice(&0x302u32.to_le_bytes());
+                let (ena, attrs) = ps_input_table(&f).expect("default_val 0..=3 is valid");
+                assert_eq!((ena, attrs.len(), attrs[0].register), (0x302, 1, 1));
+            }
+            // default_val > 3 is outside the 2-bit encoding and still rejected
+            let mut bad = vec![0u8; 0x400];
+            bad[0x10..0x14].copy_from_slice(&sub.to_le_bytes());
+            bad[base..base + 8].copy_from_slice(&[6, 1, 0xF, 0, 4, 0, 1, 2]);
+            bad[base + 0x100] = 1;
+            bad[base + 0x110..base + 0x114].copy_from_slice(&0x502u32.to_le_bytes());
+            assert_eq!(ps_input_table(&bad), None);
+            // fallback SPI_PS_INPUT_ENA offset tracks sub-version shift (0x240 for v5, 0x248 for v6)
+            let off = fssm_shift(&bad).map(|s| 0x240 + s).unwrap_or(0x248);
+            assert_eq!(off, base + 0x110);
+            assert_eq!(u32::from_le_bytes(bad[off..off + 4].try_into().unwrap()), 0x502);
+        }
     }
 }
