@@ -1177,27 +1177,35 @@ impl Lw {
                 let tex = lw.s.heap_texture(idx, kind, false, CompType::F32, 4, true);
                 let smp: Sampler = lw.mimg_sampler(d.pc, has_c, s3);
                 if let Some(o) = ovgpr {
-                    // texel offset / size of the sampled mip (0 for lz / gather; else the LOD given, else 0)
-                    let level = match (&lod, has_lz || gather) {
-                        (_, true) => lw.c(0),
-                        (Some(l), _) => {
-                            let r = lw.un(op::ROUND_NE, *l);
-                            let z = lw.fc(0.0);
-                            let r = lw.fmax(r, z);
-                            lw.ftoui(r)
-                        }
-                        // the implicit LOD of a pixel shader's sample, rounded
+                    // texel offset / size of the sampled mip (0 for lz / gather; else the LOD given
+                    // or PS implicit LOD clamped to [0, num_mips - 1] so out-of-range mips never
+                    // return 0 dimensions and divide offsets by 0 -> NaN/Inf)
+                    let one = lw.c(1);
+                    let z0 = lw.c(0);
+                    let clamped_dims = |lw: &mut Lw, l: Value| {
+                        let dims0 = lw.s.get_dimensions(tex.handle, Some(z0));
+                        let num_mips = lw.s.m.extract(dims0, 3);
+                        let num_mips = lw.umax(num_mips, one);
+                        let max_mip = lw.sub(num_mips, one);
+                        let max_mip_f = lw.uitof(max_mip);
+                        let r = lw.un(op::ROUND_NE, l);
+                        let z = lw.fc(0.0);
+                        let r = lw.fmax(r, z);
+                        let r = lw.fmin(r, max_mip_f);
+                        let level = lw.ftoui(r);
+                        let level = lw.umin(level, max_mip);
+                        lw.s.get_dimensions(tex.handle, Some(level))
+                    };
+                    let dims = match (&lod, has_lz || gather) {
+                        (_, true) => lw.s.get_dimensions(tex.handle, Some(z0)),
+                        (Some(l), _) => clamped_dims(lw, *l),
+                        // the implicit LOD of a pixel shader's sample, rounded and clamped
                         (None, false) if ps && grads.is_none() && !has_c => {
                             let l = lw.s.calculate_lod(tex, smp, &spatial, true);
-                            let r = lw.un(op::ROUND_NE, l);
-                            let z = lw.fc(0.0);
-                            let r = lw.fmax(r, z);
-                            lw.ftoui(r)
+                            clamped_dims(lw, l)
                         }
-                        _ => lw.c(0),
+                        _ => lw.s.get_dimensions(tex.handle, Some(z0)),
                     };
-                    let dims = lw.s.get_dimensions(tex.handle, Some(level));
-                    let one = lw.c(1);
                     let (w, hh, dd) = match dim {
                         0 => (lw.s.m.extract(dims, 0), one, one),
                         1 => (lw.s.m.extract(dims, 0), lw.s.m.extract(dims, 1), one),
@@ -1205,6 +1213,7 @@ impl Lw {
                         4 => (lw.s.m.extract(dims, 0), one, one),
                         _ => (lw.s.m.extract(dims, 0), lw.s.m.extract(dims, 1), one),
                     };
+                    let (w, hh, dd) = (lw.umax(w, one), lw.umax(hh, one), lw.umax(dd, one));
                     let mut ofs = Vec::new();
                     for (sh, size) in [(26u32, w), (18, hh), (10, dd)] {
                         let x = lw.shlc(o, sh);
@@ -2057,5 +2066,352 @@ mod heap_bounds_tests {
         let hlsl = recomp::translate(&code, &recomp::Options { mode: recomp::Mode::Pixel(ps), ..Default::default() }).expect("hlsl ps translate");
         assert!(hlsl.complete(), "hlsl ps unsupported: {:?}", hlsl.unsupported);
         assert!(hlsl.hlsl.contains("select(") && hlsl.hlsl.contains(&format!("{}u", super::VIEW_HEAP_MAX_SRV)), "expected convergent clamp in PS HLSL");
+    }
+}
+
+#[cfg(test)]
+mod offset_mip_clamp_tests {
+    use crate::gpu::dxil::{kernel, validate};
+    use crate::gpu::{desc, rdna2, recomp};
+    use crate::gpu::recomp::runner;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    fn encode_sample_l_o() -> Vec<u8> {
+        let mut code = Vec::new();
+        code.extend(
+            rdna2::encode(
+                "IMAGE_SAMPLE_L_O",
+                "ENC_MIMG",
+                &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 1)],
+                None,
+            )
+            .unwrap(),
+        );
+        code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        code
+    }
+
+    #[test]
+    fn sample_offset_clamps_mip_and_guards_zero_dims_in_dxil() {
+        let code = encode_sample_l_o();
+        let dxil = kernel::translate(&code, kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 }).expect("direct translate");
+        validate::validate(&dxil).expect("dxil validate");
+        let dis = validate::disassemble(&dxil).expect("dxil disassemble");
+        let n_dims = dis.matches("call %dx.types.Dimensions @dx.op.getDimensions").count();
+        assert!(n_dims >= 2, "expected getDimensions(0) for num_mips before clamped getDimensions(level), got {n_dims}:\n{dis}");
+
+        let mut ps_code = rdna2::encode(
+            "IMAGE_SAMPLE_O",
+            "ENC_MIMG",
+            &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 1)],
+            None,
+        )
+        .unwrap();
+        ps_code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        let ps = recomp::PsInterface::default();
+        let pk = kernel::translate_pixel(&ps_code, kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 }, &ps).expect("direct ps translate");
+        validate::validate(&pk.dxil).expect("dxil ps validate");
+        let pdis = validate::disassemble(&pk.dxil).expect("dxil ps disassemble");
+        assert!(pdis.matches("call %dx.types.Dimensions @dx.op.getDimensions").count() >= 2, "expected clamped getDimensions in PS sample_o:\n{pdis}");
+    }
+
+    /// Real GPU dispatch: `IMAGE_SAMPLE_L_O` with `lod = 5.0` on a 2-mip `4x4` `R32_FLOAT`
+    /// texture must clamp the offset's mip query to `max_mip = 1` (`2x2`) instead of querying
+    /// out-of-range mip 5 (`0x0`) and dividing offsets by zero (`NaN`/`Inf`).
+    #[test]
+    fn gpu_sample_l_o_with_oob_lod_offsets_at_last_mip() {
+        let wave64 = if runner::wave64_supported().unwrap_or(false) {
+            true
+        } else if runner::wave32_supported().unwrap_or(false) {
+            false
+        } else {
+            runner::skip_test("no wave32 or wave64 GPU");
+            return;
+        };
+
+        let code = encode_sample_l_o();
+        let dxil = kernel::translate(&code, kernel::KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 }).expect("direct translate");
+        validate::validate(&dxil).expect("dxil validate");
+
+        unsafe {
+            let mut dev_opt: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev_opt).expect("D3D12CreateDevice");
+            let dev = dev_opt.unwrap();
+            let q: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("CreateCommandList");
+
+            let params: [D3D12_ROOT_PARAMETER1; 3] = std::array::from_fn(|i| D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: i as u32,
+                        RegisterSpace: 0,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+            let rdesc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        NumParameters: params.len() as u32,
+                        pParameters: params.as_ptr(),
+                        NumStaticSamplers: 0,
+                        pStaticSamplers: std::ptr::null(),
+                        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    },
+                },
+            };
+            let mut rsig_blob = None;
+            D3D12SerializeVersionedRootSignature(&rdesc, &mut rsig_blob, None).expect("SerializeRootSignature");
+            let rsig_blob = rsig_blob.unwrap();
+            let rsig_bytes = std::slice::from_raw_parts(rsig_blob.GetBufferPointer() as *const u8, rsig_blob.GetBufferSize());
+            let rsig: ID3D12RootSignature = dev.CreateRootSignature(0, rsig_bytes).expect("CreateRootSignature");
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(rsig.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = dev.CreateComputePipelineState(&pso_desc).expect("CreateComputePipelineState");
+            let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+
+            // 2-mip 8x8 R32_FLOAT texture: mip 0 (8x8) = 0.0; mip 1 (4x4) = (y * 4 + x + 1) as f32.
+            let tex_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 8,
+                Height: 8,
+                DepthOrArraySize: 1,
+                MipLevels: 2,
+                Format: DXGI_FORMAT_R32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let def_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let up_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let rb_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+
+            let mut tex_opt: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex_opt).expect("tex");
+            let tex = tex_opt.unwrap();
+
+            let make_buf = |props: &D3D12_HEAP_PROPERTIES, bytes: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+                let d = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(props, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).expect("buf");
+                r.unwrap()
+            };
+
+            let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+            let mut total_bytes = 0u64;
+            dev.GetCopyableFootprints(&tex_desc, 0, 2, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut total_bytes));
+            let tex_up = make_buf(&up_heap, total_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+            tex_up.Map(0, None, Some(&mut mapped)).expect("map tex_up");
+            let base = mapped as *mut u8;
+            // Mip 0: 8x8 of 0.0f
+            for y in 0..8usize {
+                let row = base.add(footprints[0].Offset as usize + y * footprints[0].Footprint.RowPitch as usize) as *mut f32;
+                for x in 0..8usize {
+                    row.add(x).write(0.0);
+                }
+            }
+            // Mip 1: 4x4 of (y * 4 + x + 1) as f32 (1.0 ..= 16.0)
+            for y in 0..4usize {
+                let row = base.add(footprints[1].Offset as usize + y * footprints[1].Footprint.RowPitch as usize) as *mut f32;
+                for x in 0..4usize {
+                    row.add(x).write((y * 4 + x + 1) as f32);
+                }
+            }
+            tex_up.Unmap(0, None);
+            for sub in 0..2u32 {
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(tex_up.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprints[sub as usize] },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                let _ = std::mem::ManuallyDrop::into_inner(dst.pResource);
+                let _ = std::mem::ManuallyDrop::into_inner(src.pResource);
+            }
+            let barriers = [D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    }),
+                },
+            }];
+            list.ResourceBarrier(&barriers);
+            let [barrier] = barriers;
+            let _ = std::mem::ManuallyDrop::into_inner(std::mem::ManuallyDrop::into_inner(barrier.Anonymous.Transition).pResource);
+
+            // Shader-visible view heap (SRV at slot 2) and sampler heap (point clamp sampler at slot 0).
+            let view_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 8,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("view_heap");
+            let samp_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 8,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("samp_heap");
+            let view_inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 2, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                },
+            };
+            let srv_cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view_heap.GetCPUDescriptorHandleForHeapStart().ptr + 2 * view_inc };
+            dev.CreateShaderResourceView(&tex, Some(&srv_desc), srv_cpu);
+
+            let samp_desc = D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MinLOD: 0.0,
+                MaxLOD: 15.0,
+                ..Default::default()
+            };
+            dev.CreateSampler(&samp_desc, samp_heap.GetCPUDescriptorHandleForHeapStart());
+
+            // Build kernel io/res/mem buffers matching direct kernel harness ABI.
+            let mut io = vec![0u32; recomp::KERNEL_SGPRS + recomp::KERNEL_LANES * recomp::KERNEL_VGPRS];
+            io[126] = u32::MAX; // EXEC_LO
+            io[127] = u32::MAX; // EXEC_HI
+            let tsharp = desc::xcl_image_for_view(2, 22, desc::ImageType::D2, 8, 8, 1, 2);
+            io[16..24].copy_from_slice(&tsharp);
+            // SSAMP = 6 -> s[24..27], sampler index 0 in word 3 [11:0].
+            io[24..28].copy_from_slice(&[0, 0, 0, 0]);
+
+            // Lanes 0..4 start at texel (1, 1) of 4x4 mip 1 (uv = (0.375, 0.375), value 6.0) with
+            // lod = 5.0 (past 2-mip chain) and offsets (0,0), (+1,0), (0,+1), (-1,0).
+            // Without mip clamping, GetDimensions(5) returns 0 -> NaN/Inf offsets clamp to corners.
+            let lane_offsets: [(i32, i32, f32); 4] = [
+                (0, 0, 6.0),
+                (1, 0, 7.0),
+                (0, 1, 10.0),
+                (-1, 0, 5.0),
+            ];
+            for (lane, &(ox, oy, _)) in lane_offsets.iter().enumerate() {
+                let base_v = recomp::KERNEL_SGPRS + lane * recomp::KERNEL_VGPRS;
+                let packed_o = ((ox as u32) & 0x3F) | (((oy as u32) & 0x3F) << 8);
+                io[base_v] = packed_o;
+                io[base_v + 1] = 0.375f32.to_bits();
+                io[base_v + 2] = 0.375f32.to_bits();
+                io[base_v + 3] = 5.0f32.to_bits();
+            }
+
+            let io_bytes = (io.len() * 4) as u64;
+            let res_bytes = (recomp::KERNEL_RES_DWORDS * 4) as u64;
+            let io_gpu = make_buf(&def_heap, io_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            let io_up = make_buf(&up_heap, io_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let res_rb = make_buf(&rb_heap, res_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let res_gpu = make_buf(&def_heap, res_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let mem_gpu = make_buf(&def_heap, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+            io_up.Map(0, None, Some(&mut p)).expect("map io_up");
+            std::ptr::copy_nonoverlapping(io.as_ptr(), p as *mut u32, io.len());
+            io_up.Unmap(0, None);
+            list.CopyBufferRegion(&io_gpu, 0, &io_up, 0, io_bytes);
+            let b_in = [D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(io_gpu.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    }),
+                },
+            }];
+            list.ResourceBarrier(&b_in);
+            let [b_in] = b_in;
+            let _ = std::mem::ManuallyDrop::into_inner(std::mem::ManuallyDrop::into_inner(b_in.Anonymous.Transition).pResource);
+
+            list.SetDescriptorHeaps(&[Some(view_heap), Some(samp_heap)]);
+            list.SetComputeRootSignature(&rsig);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootUnorderedAccessView(0, io_gpu.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(1, res_gpu.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, mem_gpu.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+
+            let b_out = [D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(res_gpu.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            }];
+            list.ResourceBarrier(&b_out);
+            let [b_out] = b_out;
+            let _ = std::mem::ManuallyDrop::into_inner(std::mem::ManuallyDrop::into_inner(b_out.Anonymous.Transition).pResource);
+            list.CopyBufferRegion(&res_rb, 0, &res_gpu, 0, res_bytes);
+            list.Close().expect("Close");
+
+            let cl: ID3D12CommandList = list.into();
+            q.ExecuteCommandLists(&[Some(cl)]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let ev = CreateEventW(None, false, false, None).expect("CreateEventW");
+            q.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, ev).expect("SetEventOnCompletion");
+            WaitForSingleObject(ev, 10_000);
+            let _ = windows::Win32::Foundation::CloseHandle(ev);
+
+            let mut out_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            res_rb.Map(0, None, Some(&mut out_ptr)).expect("map res_rb");
+            let out = std::slice::from_raw_parts(out_ptr as *const u32, recomp::KERNEL_RES_DWORDS);
+            for (lane, &(ox, oy, expected)) in lane_offsets.iter().enumerate() {
+                let got = f32::from_bits(out[recomp::KERNEL_SGPRS + lane * recomp::KERNEL_VGPRS + 10]);
+                assert_eq!(got, expected, "lane {lane} offset=({ox},{oy}) at lod=5.0 on 2-mip texture: got {got}, expected {expected}");
+            }
+            res_rb.Unmap(0, None);
+        }
     }
 }
