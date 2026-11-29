@@ -1565,7 +1565,7 @@ fn console_slots(kind: Kind) -> Vec<(usize, usize)> {
                 (38, x::get_copyable_footprints_x as usize),
                 (41, x::create_command_signature_x as usize),
                 (44, x::create_placed_resource_x as usize),
-                (48, x::create_command_queue_x as usize),
+                (48, x::create_command_queue_xbox as usize),
                 (52, x::set_debug_flags_x as usize),
                 (55, x::create_derived_pso_x as usize),
                 (56, x::serialize_pso_x as usize),
