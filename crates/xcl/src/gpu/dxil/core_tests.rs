@@ -931,6 +931,107 @@ fn gpu_direct_unaligned_multi_dword_format_store() {
     assert_eq!(&got[0xFC..0x118], &want[0xFC..0x118], "bytes 0xFC..0x118 after the store at 0x102");
 }
 
+/// MUBUF `buffer_store_format_*` (including `d16`) applies the inverse of V# `DST_SEL` when
+/// routing VGPR components to memory (e.g. `B8G8R8A8_UNORM` `[6,5,4,7]`, `B8G8R8X8_UNORM`
+/// `[6,5,4,1]`, `A8_UNORM` `[0,0,0,4]`, and swapped `YX01` `[5,4,0,1]`), while MTBUF
+/// `tbuffer_store_format_*` ignores `DST_SEL`. Verified on both Direct DXIL and HLSL.
+#[test]
+fn gpu_buffer_store_format_honors_vsharp_dst_sel() {
+    use crate::gpu::recomp::{dxc, runner::{self, KernelState}, Options};
+    if runner::adapter().is_err() || dxc::location().is_err() {
+        runner::skip_test("no GPU or DXC");
+        return;
+    }
+    let code = prog(&[
+        ("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 0)], None),
+        // SRSRC 3 (s[12:15]): BGRA8 [6,5,4,7] -> 0x100
+        ("BUFFER_STORE_FORMAT_XYZW", "ENC_MUBUF", &[("VDATA", 4), ("SRSRC", 3), ("SOFFSET", 128)], None),
+        // SRSRC 4 (s[16:19]): BGRX8 [6,5,4,1] -> 0x104
+        ("BUFFER_STORE_FORMAT_XYZW", "ENC_MUBUF", &[("VDATA", 4), ("SRSRC", 4), ("SOFFSET", 128)], None),
+        // SRSRC 5 (s[20:23]): A8_UNORM [0,0,0,4] -> 0x108
+        ("BUFFER_STORE_FORMAT_XYZW", "ENC_MUBUF", &[("VDATA", 8), ("SRSRC", 5), ("SOFFSET", 128)], None),
+        // SRSRC 6 (s[24:27]): 16_16_FLOAT YX01 [5,4,0,1] -> 0x10C
+        ("BUFFER_STORE_FORMAT_XY", "ENC_MUBUF", &[("VDATA", 12), ("SRSRC", 6), ("SOFFSET", 128)], None),
+        // SRSRC 7 (s[28:31]): D16 BGRA8 [6,5,4,7] -> 0x110
+        ("BUFFER_STORE_FORMAT_D16_XYZW", "ENC_MUBUF", &[("VDATA", 14), ("SRSRC", 7), ("SOFFSET", 128)], None),
+        // SRSRC 8 (s[32:35]): MTBUF with BGRA8 DST_SEL [6,5,4,7] (MTBUF ignores DST_SEL) -> 0x114
+        ("TBUFFER_STORE_FORMAT_XYZW", "ENC_MTBUF", &[("VDATA", 4), ("SRSRC", 8), ("SOFFSET", 128), ("FORMAT", 56)], None),
+        // Round-trip loads from BGRA8 (s[12:15]) and A8 (s[20:23])
+        ("BUFFER_LOAD_FORMAT_XYZW", "ENC_MUBUF", &[("VDATA", 20), ("SRSRC", 3), ("SOFFSET", 128)], None),
+        ("BUFFER_LOAD_FORMAT_XYZW", "ENC_MUBUF", &[("VDATA", 24), ("SRSRC", 5), ("SOFFSET", 128)], None),
+    ]);
+    let dxil_direct = translate(&code, KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 }).expect("direct dxil");
+    super::validate::validate(&dxil_direct).expect("direct dxil validate");
+    let hlsl = crate::gpu::recomp::translate(&code, &Options { wave64: false, ..Default::default() }).expect("hlsl");
+    assert!(hlsl.complete(), "hlsl incomplete: {:?}", hlsl.unsupported);
+    let dxil_hlsl = dxc::compile(&hlsl.hlsl, "main", "cs_6_6", &[]).expect("dxc");
+
+    let sel = |a: u32, b: u32, c: u32, d: u32| a | (b << 3) | (c << 6) | (d << 9);
+    let mut st = KernelState::default();
+    st.sgpr[12..16].copy_from_slice(&[0x100, 0, 0x100, sel(6, 5, 4, 7) | (56 << 12)]);
+    st.sgpr[16..20].copy_from_slice(&[0x104, 0, 0x100, sel(6, 5, 4, 1) | (56 << 12)]);
+    st.sgpr[20..24].copy_from_slice(&[0x108, 0, 0x100, sel(0, 0, 0, 4) | (1 << 12)]);
+    st.sgpr[24..28].copy_from_slice(&[0x10C, 0, 0x100, sel(5, 4, 0, 1) | (29 << 12)]);
+    st.sgpr[28..32].copy_from_slice(&[0x110, 0, 0x100, sel(6, 5, 4, 7) | (56 << 12)]);
+    st.sgpr[32..36].copy_from_slice(&[0x114, 0, 0x100, sel(6, 5, 4, 7) | (56 << 12)]);
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        r[0] = l as u32;
+        // RGBA = (1.0, 128/255, 0.0, 64/255)
+        r[4] = 1.0f32.to_bits();
+        r[5] = (128.0f32 / 255.0).to_bits();
+        r[6] = 0.0f32.to_bits();
+        r[7] = (64.0f32 / 255.0).to_bits();
+        // A8 = (0, 0, 0, 128/255)
+        r[8] = 0.0f32.to_bits();
+        r[9] = 0.0f32.to_bits();
+        r[10] = 0.0f32.to_bits();
+        r[11] = (128.0f32 / 255.0).to_bits();
+        // XY = (1.0, -2.0)
+        r[12] = 1.0f32.to_bits();
+        r[13] = (-2.0f32).to_bits();
+        // D16 RGBA = f16(1.0, 0.5, 0.0, 0.25) -> (0x3C00, 0x3800), (0x0000, 0x3400)
+        r[14] = 0x3800_3C00;
+        r[15] = 0x3400_0000;
+    }
+    let near = |got: u32, want: f32| (got as i64 - want.to_bits() as i64).abs() <= 2;
+    for (label, blob) in [("direct-dxil", &dxil_direct), ("hlsl", &dxil_hlsl)] {
+        let r = runner::run(blob, &st, &vec![0u32; 128]).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(r.mem[0x100 / 4].to_le_bytes(), [0x00, 0x80, 0xFF, 0x40], "{label} BGRA8 store");
+        assert_eq!(r.mem[0x104 / 4].to_le_bytes(), [0x00, 0x80, 0xFF, 0x00], "{label} BGRX8 store");
+        assert_eq!(r.mem[0x108 / 4].to_le_bytes()[0], 0x80, "{label} A8_UNORM store");
+        assert_eq!(r.mem[0x10C / 4], 0x3C00_C000, "{label} 16_16_FLOAT YX01 store");
+        assert_eq!(r.mem[0x110 / 4].to_le_bytes(), [0x00, 0x80, 0xFF, 0x40], "{label} D16 BGRA8 store");
+        assert_eq!(r.mem[0x114 / 4].to_le_bytes(), [0xFF, 0x80, 0x00, 0x40], "{label} MTBUF ignores DST_SEL");
+        let v = &r.vgpr[0];
+        assert!(v[20] == 1.0f32.to_bits() && near(v[21], 128.0 / 255.0) && v[22] == 0 && near(v[23], 64.0 / 255.0), "{label} BGRA8 round-trip");
+        assert!(v[24] == 0 && v[25] == 0 && v[26] == 0 && near(v[27], 128.0 / 255.0), "{label} A8 round-trip");
+    }
+}
+
+/// No-GPU codegen check: MUBUF `buffer_store_format_*` emits `dst_sel_store` in HLSL and valid
+/// DXIL, whereas MTBUF `tbuffer_store_format_*` does not wrap its payload in `dst_sel_store`.
+#[test]
+fn buffer_store_format_emits_dst_sel_store_for_mubuf_only() {
+    use crate::gpu::recomp::Options;
+    let mubuf = prog(&[
+        ("BUFFER_STORE_FORMAT_XYZW", "ENC_MUBUF", &[("VDATA", 4), ("SRSRC", 3), ("SOFFSET", 128)], None),
+        ("BUFFER_STORE_FORMAT_D16_XYZW", "ENC_MUBUF", &[("VDATA", 8), ("SRSRC", 3), ("SOFFSET", 128)], None),
+    ]);
+    let mtbuf = prog(&[
+        ("TBUFFER_STORE_FORMAT_XYZW", "ENC_MTBUF", &[("VDATA", 4), ("SRSRC", 3), ("SOFFSET", 128), ("FORMAT", 56)], None),
+    ]);
+    for code in [&mubuf, &mtbuf] {
+        let dxil = translate(code, KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 }).expect("direct dxil");
+        super::validate::validate(&dxil).expect("dxil validate");
+    }
+    let hlsl_mubuf = crate::gpu::recomp::translate(&mubuf, &Options::default()).expect("hlsl mubuf");
+    assert!(hlsl_mubuf.complete());
+    assert!(hlsl_mubuf.hlsl.contains("fmt_pack(dst_sel_store("), "expected dst_sel_store for MUBUF:\n{}", hlsl_mubuf.hlsl);
+    let hlsl_mtbuf = crate::gpu::recomp::translate(&mtbuf, &Options::default()).expect("hlsl mtbuf");
+    assert!(hlsl_mtbuf.complete());
+    assert!(!hlsl_mtbuf.hlsl.contains("fmt_pack(dst_sel_store("), "MTBUF must not wrap in dst_sel_store:\n{}", hlsl_mtbuf.hlsl);
+}
+
 #[test]
 fn window_at_lowers_to_32bit_carry_without_int64() {
     let ko = KernelOptions { wave64: false, split: false, mem_windows: 4, sampler_base: 0 };
