@@ -5310,6 +5310,11 @@ unsafe fn abi_rs_raw(this: *mut c_void) -> Option<*mut c_void> {
         return Some(cur as *mut c_void);
     }
     let mut roots = ABI_RS_BY_DEV.lock().unwrap();
+    // Another caller may have published the primary while this one waited.
+    let cur = ABI_RS.load(Ordering::Acquire);
+    if cur != 0 && ABI_RS_DEV.load(Ordering::Acquire) == dev_raw {
+        return Some(cur as *mut c_void);
+    }
     if let Some(&cached) = roots.as_ref().and_then(|m| m.get(&dev_raw)) {
         return Some(cached as *mut c_void);
     }
