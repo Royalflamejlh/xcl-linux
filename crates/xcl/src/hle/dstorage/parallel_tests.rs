@@ -378,6 +378,32 @@ fn completion_event_waits_for_parallel_retirement_and_keeps_its_handle() {
 }
 
 #[test]
+fn a_range_past_the_end_of_its_file_fails_before_a_worker_takes_it() {
+    with_deadline(|| {
+        let payload = vec![0x2e; 48 * 1024];
+        let file = TestFile::compressed(&[&payload]);
+        let mut failed = vec![0x72; payload.len()];
+        let pool = test_pool(2, TEST_BUDGET);
+        let (hook, events) = event_hook();
+        let queue = TestQueue::new(Some(pool), Some(hook));
+        let status = TestStatus::new(1);
+        let mut short = file.request(0, failed.as_mut_ptr() as usize, 1);
+        short[0x30..0x34].copy_from_slice(&(file.chunks[0].1 + 1).to_le_bytes());
+        unsafe { queue.enqueue(&short) };
+        queue.status(&status, 0);
+        queue.submit();
+
+        assert_eq!(status.wait(0), E_END_OF_FILE);
+        // (close waits for the queue thread, so every event it sends has arrived)
+        drop(queue);
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(!events.contains(&TestEvent::Prepared(1)), "a worker took the request: {events:?}");
+        assert!(events.contains(&TestEvent::Retired(1)));
+        assert!(failed.iter().all(|&byte| byte == 0x72));
+    });
+}
+
+#[test]
 fn completion_event_close_discards_the_pending_marker() {
     let queue = TestQueue::with_desc(64, &IID_QUEUE_X1, None, None);
     let event = completion_event();

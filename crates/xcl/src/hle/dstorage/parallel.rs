@@ -1,7 +1,7 @@
 //! Bounded preparation of file-backed zlib requests. The queue thread owns
 //! cancellation checks and retirement; workers read and decode into private buffers.
 
-use super::{cpu_range, in_sparse_memory, note_request, read_exact_at, writable, Entry, FileInner, QueueInner, Request, E_ABORT, E_ACCESS_VIOLATION, E_FILE_HANDLE, E_ZLIB_DATA};
+use super::{cpu_range, in_sparse_memory, note_request, read_exact_at, writable, Entry, FileInner, QueueInner, Request, E_ABORT, E_ACCESS_VIOLATION, E_END_OF_FILE, E_FILE_HANDLE, E_ZLIB_DATA};
 use crate::util::{HRESULT, S_OK};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -465,6 +465,11 @@ impl<'a> Pipeline<'a> {
             }
             let file = task.file.clone().ok_or(E_FILE_HANDLE)?;
             let handle = file.handle().ok_or(E_FILE_HANDLE)?;
+            // A range past the end of the file fails here, as when this thread read it: no worker
+            // takes it (the worker's read reports any other error).
+            if handle.metadata().is_ok_and(|meta| req.offset.saturating_add(req.source_size as u64) > meta.len()) {
+                return Err(E_END_OF_FILE);
+            }
             let input = StagingBuffer::new(reservation.split(req.source_size as usize))?;
             Ok((input, Source { file, handle, offset: req.offset }))
         })();
