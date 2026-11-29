@@ -7144,7 +7144,7 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
 /// (identity hash, root signature, domain or compute flags), up to `COMPUTE_BLOBS_MAX` bytes
 /// across ordinary compute and both two-pass PSOs.
 static COMPUTE_BLOBS: DriverBlobs<(u64, usize, i32)> = DriverBlobs::new();
-const COMPUTE_BLOBS_MAX: usize = 512 << 20;
+const COMPUTE_BLOBS_MAX: usize = 128 << 20;
 /// smaller programs mostly compile in milliseconds: not kept in memory (a slow build only on
 /// disk: `keep_driver_blob_at`)
 const COMPUTE_BLOB_MIN_DXIL: usize = 16 << 10;
@@ -7421,7 +7421,7 @@ fn keep_driver_blob_at<K: Copy + Eq + std::hash::Hash>(
 /// `GRAPHICS_BLOBS_MAX`. The root address scopes RAM entries to the device; persisted paths are
 /// already adapter-scoped and encode the root's static-sampler ABI in the state hash.
 static GRAPHICS_BLOBS: DriverBlobs<(u64, usize, usize)> = DriverBlobs::new();
-const GRAPHICS_BLOBS_MAX: usize = 256 << 20;
+const GRAPHICS_BLOBS_MAX: usize = 64 << 20;
 
 fn graphics_blob(key: (u64, usize, usize)) -> Option<std::sync::Arc<Vec<u8>>> {
     GRAPHICS_BLOBS.get(key)
