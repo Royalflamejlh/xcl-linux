@@ -1909,14 +1909,25 @@ impl Lw {
         let tmp = self.tmp_var();
         let z = self.c(0);
         self.wr(tmp, z);
+        let av = self.andc(v, 0x7FFF_FFFF);
+        let nan = self.cmpc(Pred::UGt, av, 0x7F80_0000);
+        let not_nan = self.lnot(nan);
+        self.guarded(nan, &mut |lw| {
+            let z = lw.c(0);
+            let o = lw.mraw_atomic(AtomicOp::Or, a, z);
+            lw.wr(tmp, o);
+            Ok(())
+        })?;
         let pp = self.cmpc(Pred::ULe, v, 0x7F80_0000);
-        self.guarded(pp, &mut |lw| {
+        let pos_ok = self.land(not_nan, pp);
+        self.guarded(pos_ok, &mut |lw| {
             let o = lw.mraw_atomic(pos, a, v);
             lw.wr(tmp, o);
             Ok(())
         })?;
         let np = self.lnot(pp);
-        self.guarded(np, &mut |lw| {
+        let neg_ok = self.land(not_nan, np);
+        self.guarded(neg_ok, &mut |lw| {
             let o = lw.mraw_atomic(neg, a, v);
             lw.wr(tmp, o);
             Ok(())
@@ -1963,9 +1974,23 @@ impl Lw {
                     let z = lw.c(0);
                     lw.wr(tl, z);
                     lw.wr(th, z);
+                    let mask = lw.c64(0x7FFF_FFFF_FFFF_FFFF);
                     let lim = lw.c64(0x7FF0_0000_0000_0000);
+                    let av = lw.and(v, mask);
+                    let nan = lw.cmp(Pred::UGt, av, lim);
+                    let not_nan = lw.lnot(nan);
+                    lw.guarded(nan, &mut |lw| {
+                        let r = lw.mraw_atomic(AtomicOp::Or, a, z64);
+                        let (l, h) = lw.unpack64(r);
+                        lw.wr(tl, l);
+                        lw.wr(th, h);
+                        Ok(())
+                    })?;
                     let pp = lw.cmp(Pred::ULe, v, lim);
-                    for (cond, o) in [(pp, pos), (lw.lnot(pp), neg)] {
+                    let pos_ok = lw.land(not_nan, pp);
+                    let np = lw.lnot(pp);
+                    let neg_ok = lw.land(not_nan, np);
+                    for (cond, o) in [(pos_ok, pos), (neg_ok, neg)] {
                         lw.guarded(cond, &mut |lw| {
                             let r = lw.mraw_atomic(o, a, v);
                             let (l, h) = lw.unpack64(r);
