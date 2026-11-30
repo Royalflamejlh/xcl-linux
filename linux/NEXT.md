@@ -27,14 +27,25 @@ linux/build-vkd3d.sh <kit dir>        # optional: the patched vkd3d-proton
 The submodules are needed: vkd3d-proton has submodules of its own (the Vulkan headers, dxil-spirv). In a clone made
 without `--recurse-submodules`, or after a pull that moves the submodule, run `git submodule update --init --recursive`.
 
-## Where it stands (RTX 4060 Ti 16 GB, Wine 11.21, 2026-11-30)
+## Where it stands (RTX 4060 Ti 16 GB and RTX 4070 12 GB, Wine 11.21, NVIDIA 615.71, 2026-11-30)
 
-- It boots and reaches the title's world. The launch pass with 16 workers no longer runs out of memory.
-- With `XCL_DEVICE_TYPE=lockhart XCL_TEXTURE_LEVEL_PAGES=1` the card holds about 10 of 16 GB in the world.
-- In the world it runs at about 1 to 2 frames a second: the translated shaders take 400 to 900 ms of GPU time a
-  frame (`XCL_GPU_TIMES`), and most runs end within a few minutes in a GPU hang (NVIDIA Xid 109) and a device removal.
-  Neither is solved.
-- `XCL_PSO_WAIT_MS=8` stops draws waiting on pipelines that are still being built.
-- Not tested: AMD, Windows, anything past the first minutes of the world.
+- It boots and gets into the title, about 1,500 to 1,800 frames, at 1 to 5 frames a second. It is not playable.
+- One large compute program decides how a run ends, and neither form of it works yet:
+  - in the plain form (the default since upstream #3516) it takes 2 to 3 s of GPU time every frame, and XCL's
+    queue watchdog ends the run;
+  - in the compact form (`XCL_COMPACT_TABLE_WORDS=32768`) the device was removed in 4 of 4 runs at frames 1,398 to
+    1,787 (NVIDIA Xid 109 in some), and its first driver compile took more than 28 GB of memory in one worker.
+- Programs split in halves for 32-lane cards are the next cost: about a third of the measured GPU time on an
+  earlier build. `XCL_EXCHANGE_COUNTS=1` counts their exchanges; a run with it on is several times slower in those
+  programs, so its timings are not to be compared with a run without it.
+- The launch pass with a cold cache takes 12 to 22 minutes. With the compile scheduler (on by default,
+  `XCL_COMPILE_SCHED=0` for the old way) 16 workers got through it in 743 s on the 12 GB card without running out
+  of memory; 1 run, not compared like for like.
+- With `XCL_DEVICE_TYPE=lockhart XCL_TEXTURE_LEVEL_PAGES=1` the card holds 9 to 10 GB; `XCL_PSO_WAIT_MS=8` stops
+  draws waiting on pipelines that are still being built.
+- `linux/prof` puts a run's time and memory in one browser page (see `linux/README.md`); every profiler is off
+  until its switch is set. Leave them off for an ordinary run: with all of them on the process took 45 GB.
+- Not tested: AMD, Windows, anything past those first frames.
 
-Reports are welcome on xcl-dev/xcl#3067: the commit, card, driver, Wine and vkd3d-proton build, the switches, and what happened.
+Reports are welcome as issues on this repository: the commit, card, driver, Wine and vkd3d-proton build, the switches,
+and what happened.
