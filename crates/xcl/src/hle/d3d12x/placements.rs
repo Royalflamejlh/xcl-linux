@@ -354,6 +354,27 @@ impl Registry {
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
+pub(super) struct MemMapPlacement {
+    pub res: usize,
+    pub va: usize,
+    pub start: usize,
+    pub end: usize,
+    pub arena: bool,
+    pub sampled: bool,
+    pub desc: Desc,
+    pub mapped: bool,
+    pub released: bool,
+}
+
+pub(super) fn mem_map_placements() -> Vec<MemMapPlacement> {
+    let g = REGISTRY.lock().unwrap();
+    let Some(r) = g.as_ref() else { return Vec::new() };
+    r.live.iter().map(|(&res, p)| MemMapPlacement {
+        res, va: p.va, start: p.start, end: p.end, arena: matches!(p.backing, Backing::Arena(_)),
+        sampled: p.kind == Kind::Sampled, desc: p.desc, mapped: p.mapped, released: p.released,
+    }).collect()
+}
+
 /// `XCL_PLACE_CHECK=1`: placements over the pages of live ones logged and counted.
 pub(super) fn check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -548,6 +569,7 @@ pub(super) fn any_superseded() -> bool {
 /// once for each pair (the first 64). The work recorded now waits for the mapping
 /// (`vram::before_execute` at its submit).
 pub(super) fn note_use(res: usize) {
+    super::mem_map::count(res, super::mem_map::Count::Used, 1);
     if res == 0 || SUPERSEDED.load(Ordering::Relaxed) == 0 {
         return;
     }

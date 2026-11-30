@@ -41,6 +41,7 @@ pub mod list_x;
 mod look_stats;
 mod lut3d;
 pub mod memory_report;
+pub mod mem_map;
 pub mod null;
 mod placements;
 mod pixel_history;

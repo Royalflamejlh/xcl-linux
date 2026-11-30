@@ -481,6 +481,36 @@ pub(super) fn uma_dxgi_bytes_for(device: usize) -> (u64, u64) {
     if dev == device && device != 0 { (non_local, local) } else { (0, 0) }
 }
 
+/// The title's address of resource `res` (0: none), and whether it is a console buffer in unified memory.
+pub(super) fn mem_map_address(res: usize) -> (usize, bool) {
+    if let Some((va, _)) = console_buffer(res) {
+        return (va, true);
+    }
+    (TITLE_ADDRESS.lock().unwrap().as_ref().and_then(|m| m.get(&res).copied()).unwrap_or(0), false)
+}
+
+/// The unified-memory windows and the heaps opened over them, as rows.
+pub(super) fn mem_map_rows(rows: &mut Vec<super::mem_map::Row>) {
+    use super::mem_map::Row;
+    let Some(u) = crate::gpu::uma::existing() else { return };
+    let heaps = UMA_HEAPS.lock().unwrap();
+    for k in 0..crate::gpu::uma::MAX_WINDOWS {
+        let (va, len) = u.window(k);
+        let segs = heaps.get(k).map_or(&[][..], Vec::as_slice);
+        if len == 0 || (segs.is_empty() && len == crate::gpu::uma::WINDOW) {
+            continue;
+        }
+        let shadowed = u.shadowed();
+        if segs.is_empty() {
+            rows.push(Row { kind: "UMA window", va, bytes: len as u64, cpu_copy: len as u64, note: "no heap over it".into(), ..Default::default() });
+        }
+        for &(off, seg_len, heap) in segs {
+            let cpu_copy = if shadowed { seg_len as u64 } else { 0 };
+            rows.push(Row { kind: "UMA window", ptr: heap, va: va + off, bytes: seg_len as u64, host: seg_len as u64, cpu_copy, note: if shadowed { "shadowed" } else { "coherent" }.into(), ..Default::default() });
+        }
+    }
+}
+
 fn uma_heap_for(k: usize, offset: usize, len: usize) -> Option<(usize, usize)> {
     let g = UMA_HEAPS.lock().unwrap();
     let segs = g.get(k)?;
@@ -1620,8 +1650,11 @@ pub unsafe fn adopt(obj: *mut c_void, kind: Kind) {
     if is_ext(v) {
         return;
     }
-    if dred_on() {
+    if dred_on() || super::mem_map::enabled() {
         name_for_report(obj, kind);
+    }
+    if super::mem_map::enabled() && matches!(kind, Kind::Resource | Kind::Heap) {
+        super::mem_map::adopted(obj, kind == Kind::Heap);
     }
     // Read the setting `res_release` needs here, on the thread adopting the object: D3DMetal
     // releases the resources of an executed list on a thread of its own, which has no Wine TEB,
@@ -3055,6 +3088,7 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         if !held {
             resource_ending(this as usize);
         }
+        super::mem_map::gone(this as usize);
         if let Some(s) = UNMAPPABLE.lock().unwrap().as_mut() {
             s.remove(&(this as usize));
         }
