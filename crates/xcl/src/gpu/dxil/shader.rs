@@ -668,6 +668,62 @@ impl Shader {
     }
 }
 
+#[cfg(test)]
+mod type_feature_tests {
+    use super::*;
+    use super::super::module::{BinOp, Pred};
+    use super::super::ops::Tertiary;
+
+    #[test]
+    fn cfg_folding_removes_type_features_used_only_on_the_dead_edge() {
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let live = s.m.new_block();
+        let dead = s.m.new_block();
+        let one = s.m.i32c(1);
+        let always = s.m.cmp(Pred::Eq, one, one);
+        s.m.cond_br(always, live, dead);
+
+        s.m.set_block(dead);
+        let i64 = s.m.i64();
+        let wide = s.m.const_int(i64, 1);
+        s.require(Feature::Int64Ops);
+        s.m.bin(BinOp::Add, wide, wide);
+        let f64 = s.m.f64();
+        let d = s.m.const_float(f64, 1.0f64.to_bits());
+        s.tertiary(Tertiary::Fma, d, d, d);
+        s.m.ret();
+
+        s.m.set_block(live);
+        s.m.ret();
+
+        assert!(s.features.contains(&Feature::Int64Ops));
+        assert!(s.features.contains(&Feature::Doubles));
+        assert!(s.features.contains(&Feature::DoubleExtensions));
+        s.m.optimize();
+        s.infer_type_features();
+        assert!(!s.features.contains(&Feature::Int64Ops));
+        assert!(!s.features.contains(&Feature::Doubles));
+        assert!(!s.features.contains(&Feature::DoubleExtensions));
+    }
+
+    #[test]
+    fn surviving_fma_reinfers_double_extension_features() {
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let f64 = s.m.f64();
+        let d = s.m.const_float(f64, 1.0f64.to_bits());
+        let result = s.tertiary(Tertiary::Fma, d, d, d);
+        let slot = s.m.alloca(f64, 8);
+        s.m.store(slot, result, 8);
+        s.m.ret();
+
+        s.m.optimize();
+        s.features.remove(&Feature::DoubleExtensions);
+        s.infer_type_features();
+        assert!(s.features.contains(&Feature::Doubles));
+        assert!(s.features.contains(&Feature::DoubleExtensions));
+    }
+}
+
 /// The function attributes DXC gives each `dx.op` declaration (DXC 1.9
 /// `DxilOperations.cpp`, checked against `dxc -Fc` listings). AMD's compiler
 /// is sensitive to them (e.g. `waveGetLaneIndex` must be `readonly`), so
