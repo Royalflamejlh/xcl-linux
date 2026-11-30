@@ -90,6 +90,7 @@ build is refused once and then rebuilt.
 | `0003-placed-heap-mapping` | a heap's CPU mapping at an address XCL names (`VK_EXT_map_memory_placed`) | XCL's `XCL_UMA_PLACED=1` |
 | `0004-spirv-blob-for-compute` | a compute shader blob with the `XSPV` header is used as SPIR-V, without dxil-spirv | a blob with that header |
 | `0005-compute-pipeline-timing` | one line per compute pipeline: time in dxil-spirv and in the driver's compile | `VKD3D_PIPELINE_TIMING=<file>` |
+| `0006-memory-log` | one line per device memory allocation and free, per heap and resource with the memory it got, per sparse bind range and per `SetName`; the driver's usage per heap once a second | `VKD3D_MEMORY_LOG=<file>` |
 
 `XCL_UMA_PLACED=1` makes each coherent unified-memory window a driver heap mapped over the window itself
 (`uma_driver.rs`, `remake_placed`), where `XCL_UMA_DRIVER=custom` has to release the window and hope the driver maps

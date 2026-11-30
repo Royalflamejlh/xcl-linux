@@ -5,3 +5,4 @@
 0003-placed-heap-mapping.patch
 0004-spirv-blob-for-compute.patch
 0005-compute-pipeline-timing.patch
+0006-memory-log.patch
