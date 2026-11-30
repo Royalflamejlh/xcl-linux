@@ -15804,7 +15804,7 @@ mod depth_uav_twin_tests {
             l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
             l.Close().expect("close list");
             f.queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
-            let fence: ID3D12Fence = f.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let fence: ID3D12Fence = create_raw_fence(&f.dev).expect("fence");
             f.queue.Signal(&fence, 1).expect("signal");
             crate::gpu::fence::wait(&fence, 1, &f.dev, None, 5000).expect("the clear and the copy complete");
 
