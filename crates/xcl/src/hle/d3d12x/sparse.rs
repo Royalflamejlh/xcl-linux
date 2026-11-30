@@ -153,7 +153,7 @@ fn lazy_commits() -> bool {
 }
 
 /// `XCL_SPARSE_LAZY=1` was given
-fn lazy_asked() -> bool {
+pub(super) fn lazy_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("XCL_SPARSE_LAZY").is_ok_and(|v| v.trim() == "1"))
 }
@@ -11381,6 +11381,27 @@ mod tests {
             let tiles = s.buffer_tiles(base, 2 * TILE);
             assert!(tiles.iter().all(|&(_, tile)| tile != LAZY), "no tile of a buffer is the sentinel: {tiles:?}");
             assert!(tiles.iter().any(|&(t, _)| t == base), "the tile with memory is the buffer's");
+        }
+        drop(lazy);
+    }
+
+    /// A ray-tracing build's compacted-size result on a tile of its own, apart from the build's
+    /// destination, gets that tile's memory before the build writes its eight bytes there.
+    #[test]
+    fn a_postbuild_result_on_a_tile_of_its_own_gets_memory() {
+        let lazy = Lazy::on(true);
+        unsafe {
+            let Some((base, mut s, _queue)) = lazy_state(3) else { return crate::gpu::recomp::runner::skip_test("no GPU with tiled resources tier 2") };
+            s.commit_range(base, 3 * TILE);
+            let posts = [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: (base + 2 * TILE + 8) as u64,
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            }];
+            let asks: Vec<(usize, usize)> = super::super::bvh_builder::postbuild_writes(&posts).map(|(va, n)| (va as usize, n as usize)).collect();
+            s.give_memory(&asks);
+            assert_ne!(s.mapped[&(base + 2 * TILE)].pool, LAZY, "the result's tile got memory");
+            assert_eq!(s.mapped[&base].pool, LAZY, "the destination's is left to its build");
+            assert_eq!(s.mapped[&(base + TILE)].pool, LAZY, "the tile between is left");
         }
         drop(lazy);
     }

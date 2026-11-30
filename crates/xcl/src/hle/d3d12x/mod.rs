@@ -14,6 +14,7 @@ pub use alloc_pool::AllocatorSubmitStats;
 mod barrier_groups;
 mod build_queue;
 pub mod bind;
+pub(crate) mod bvh_builder;
 mod bvh_want;
 mod capture;
 pub mod console_heap;
