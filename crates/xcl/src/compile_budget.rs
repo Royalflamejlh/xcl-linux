@@ -25,6 +25,10 @@
 //! The preparation's builders take the largest waiting program whose compile fits what is left
 //! of the budget (`compile_costs::pick`). `XCL_COMPILE_SCHED=0`: nothing is recorded or read,
 //! and the programs are built in the order they are translated.
+//!
+//! When a pass of worker processes ends, its parent logs one line (`pass_line`): the pass's time,
+//! where its workers' seconds went, the most memory it took against the budget, and how many
+//! compiles were expected from the record.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -139,6 +143,11 @@ const WAITS: u32 = 2;
 const COUNTS: usize = 8;
 /// the budget from the memory available at the pass's start; 0: `Shared::bytes`
 const START: usize = 0;
+/// milliseconds in the driver, and waiting for memory; compiles, and those expected from a record
+const COMPILE_MS: usize = 1;
+const WAIT_MS: usize = 2;
+const COMPILES: usize = 3;
+const RECORDED: usize = 4;
 
 /// The compiles of a shared budget in its mapping's bytes, 16 for each: process id, `RUNS` or
 /// `WAITS` (0: free), expected bytes.
@@ -371,6 +380,26 @@ pub(crate) fn scheduled() -> bool {
 pub(crate) struct Entered {
     _measured: Option<crate::compile_costs::Measured>,
     _admitted: Admitted<'static>,
+    started: Instant,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        count(COMPILE_MS).fetch_add(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+fn count(i: usize) -> &'static AtomicU64 {
+    static OWN: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+    match &budget().0 {
+        Process::Own(_) => &OWN[i],
+        Process::Shared(shared) => shared.count(i),
+    }
+}
+
+/// A builder waited this long with a program whose compile did not fit the budget.
+pub(crate) fn waited(time: Duration) {
+    count(WAIT_MS).fetch_add(time.as_millis() as u64, Ordering::Relaxed);
 }
 
 /// The worker processes that share the default budget of a worker that has its own, from their parent.
@@ -418,11 +447,16 @@ fn budget() -> &'static (Process, Option<u64>, Option<crate::compile_costs::Cost
     })
 }
 
-/// The bytes the driver compile of `dxil_bytes` under `name`, its driver blob's, is expected to take.
-pub(crate) fn expected(name: Option<&str>, dxil_bytes: usize) -> u64 {
+/// `expected`, and whether a record says so.
+fn expected_from(name: Option<&str>, dxil_bytes: usize) -> (u64, bool) {
     let (_, per_byte, costs) = budget();
     let known = costs.as_ref().zip(name).and_then(|(costs, name)| costs.expected(name, dxil_bytes, per_byte.is_none()));
-    known.map_or_else(|| estimate(dxil_bytes, per_byte.unwrap_or(PER_BYTE)), |(bytes, _)| bytes.max(LEAST_ESTIMATE))
+    known.map_or_else(|| (estimate(dxil_bytes, per_byte.unwrap_or(PER_BYTE)), false), |(bytes, recorded)| (bytes.max(LEAST_ESTIMATE), recorded))
+}
+
+/// The bytes the driver compile of `dxil_bytes` under `name`, its driver blob's, is expected to take.
+pub(crate) fn expected(name: Option<&str>, dxil_bytes: usize) -> u64 {
+    expected_from(name, dxil_bytes).0
 }
 
 /// What is left of the budget beside the compiles that run, and whether none runs.
@@ -440,15 +474,19 @@ pub(crate) fn room() -> (u64, bool) {
 /// The budget takes a driver compile of `dxil_bytes`, after waiting for room with `waits`; its
 /// cost is recorded under `name`, its driver blob's.
 pub(crate) fn enter(name: Option<&str>, dxil_bytes: usize, waits: bool) -> Entered {
-    let cost = expected(name, dxil_bytes);
+    let (cost, recorded) = expected_from(name, dxil_bytes);
+    count(COMPILES).fetch_add(1, Ordering::Relaxed);
+    count(RECORDED).fetch_add(recorded.into(), Ordering::Relaxed);
+    let asked = Instant::now();
     let admitted = match &budget().0 {
         Process::Own(budget) => budget.enter(cost, waits),
         Process::Shared(shared) => Admitted::Shared(shared, shared.enter(cost, waits)),
     };
+    waited(asked.elapsed());
     let measured = scheduled().then(|| {
         crate::compile_costs::measure(name.map(|name| (crate::compile_costs::path(), name.to_string())), dxil_bytes, cost)
     });
-    Entered { _measured: measured, _admitted: admitted }
+    Entered { _measured: measured, _admitted: admitted, started: Instant::now() }
 }
 
 fn made() -> Option<&'static (String, Shared)> {
@@ -470,11 +508,50 @@ pub(crate) fn shared_name() -> Option<&'static str> {
     made().map(|(name, _)| name.as_str())
 }
 
-/// A pass of preparation workers starts: their budget is from the memory available now.
+/// When the pass of preparation workers started, and the physical memory available then and
+/// the least since.
+static PASS: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
+
+/// A pass of preparation workers starts: their budget is from the memory available now, their
+/// counts from zero.
 pub(crate) fn pass_begin() {
     let Some((_, shared)) = made() else { return };
+    let free = available_physical();
     let follows = scheduled() && std::env::var_os("XCL_COMPILE_BUDGET_MB").is_none();
-    shared.count(START).store(if follows { pass_budget(available_physical()) } else { 0 }, Ordering::Relaxed);
+    shared.count(START).store(if follows { pass_budget(free) } else { 0 }, Ordering::Relaxed);
+    for i in START + 1..COUNTS {
+        shared.count(i).store(0, Ordering::Relaxed);
+    }
+    *PASS.lock().unwrap() = Some((Instant::now(), free.unwrap_or(0), free.unwrap_or(0)));
+}
+
+/// The pass's parent looks at the memory available while its workers run.
+pub(crate) fn pass_look() {
+    if let (Some(pass), Some(free)) = (PASS.lock().unwrap().as_mut(), available_physical()) {
+        pass.2 = pass.2.min(free);
+    }
+}
+
+/// One line on the pass that ends: where its workers' time went, and its memory.
+pub(crate) fn pass_end(workers: usize) {
+    let (Some((_, shared)), Some((started, free, least))) = (made(), PASS.lock().unwrap().take()) else { return };
+    let count = |i| shared.count(i).load(Ordering::Relaxed);
+    let budget = match count(START) {
+        0 => budget_of(std::env::var("XCL_COMPILE_BUDGET_MB").ok().as_deref(), total_physical(), None),
+        start => start,
+    };
+    crate::xlog_info!("{}", pass_line(workers, started.elapsed(), [count(COMPILE_MS), count(WAIT_MS), count(COMPILES), count(RECORDED)], free - least, budget));
+}
+
+fn pass_line(workers: usize, wall: Duration, [compile_ms, wait_ms, compiles, recorded]: [u64; 4], taken: u64, budget: u64) -> String {
+    let all = workers as f64 * wall.as_secs_f64();
+    let (compiling, waiting) = (compile_ms as f64 / 1000.0, wait_ms as f64 / 1000.0);
+    format!(
+        "Driver compiles of the preparation: {:.0} s with {workers} workers; of {all:.0} worker-seconds {compiling:.0} in the driver, \
+         {waiting:.0} waiting for memory, {:.0} translating or with nothing left; {} MB of memory taken at most, budget {} MB; \
+         {recorded} of {compiles} compiles expected from the record",
+        wall.as_secs_f64(), (all - compiling - waiting).max(0.0), taken / MB, budget / MB,
+    )
 }
 
 /// One line on the compiles that waited for the budget, when any did.
@@ -622,6 +699,16 @@ mod tests {
         assert!(!holders.start(b, 100, 40));
         holders.release(c);
         assert!(holders.start(b, 100, 40), "nothing runs");
+    }
+
+    #[test]
+    fn the_pass_line_says_where_the_worker_seconds_went() {
+        assert_eq!(
+            pass_line(4, Duration::from_secs(100), [250_000, 30_500, 900, 600], 12 * GB, 32 * GB),
+            "Driver compiles of the preparation: 100 s with 4 workers; of 400 worker-seconds 250 in the driver, \
+             30 waiting for memory, 120 translating or with nothing left; 12288 MB of memory taken at most, budget 32768 MB; \
+             600 of 900 compiles expected from the record",
+        );
     }
 
     #[test]
