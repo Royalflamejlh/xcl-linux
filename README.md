@@ -437,8 +437,9 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   the same offset, as before).
 - Every run writes `report.json` (called stubs, unknown D3D12.X slots and interfaces, XGameRuntime
   classes asked for, shader statistics, audio formats, crash).
-  `d3d12.presents` counts presentations, not visible content. With `XCL_FRAME_DUMP=N` (`N > 1`),
-  the existing optional frame dumps also set `d3d12.last_frame_dump`: the latest sampled frame's
+  `d3d12.presents` counts presentations, not visible content. With `XCL_FRAME_DUMP` set (`1`:
+  every 120th shown frame, `N > 1`: every N-th), the optional frame dumps also set
+  `d3d12.last_frame_dump`: the latest sampled frame's
   zero-based index, source dimensions, DXGI format, sample step, sample count and `non_dark_samples`
   (decoded 8-bit R+G+B > 30). The field is `null` until a frame is sampled; `non_dark_samples` is
   `null` if its format cannot be decoded. Intermediate render-target dumps do not update it.
