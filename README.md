@@ -333,6 +333,7 @@ xcl shaders D:\data\shaders.rpf --precompile --only cs --pipelines --used-only  
 xcl shaders D:\Game --prepare-corpus --threads 8   # build every staged native pipeline recipe for the title folder
 xcl shaders D:\data\shaders.rpf --export-hlsl out --record-hash HEX  # exact compute HLSL for investigation
 xcl shaders D:\data\shaders.rpf --measure-pso HEX --repeat 3         # cold driver PSO timing (cache disabled)
+xcl pso-precompile D:\Game [--threads N] [--records FILE] [--used]   # prepare the title's compute pipelines before a run
 xcl rpf D:\data\shaders.rpf --extract NAME --out folder
 xcl rpf D:\data\shaders.rpf --probe        # header summary only (large archives)
 ```
