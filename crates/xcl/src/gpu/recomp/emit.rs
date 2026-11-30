@@ -1803,6 +1803,14 @@ impl Em {
             self.write64(&dst, &nl, &nh);
             return Ok(());
         }
+        if name == "s_bitreplicate_b64_b32" {
+            // 32-bit source, 64-bit result: every source bit becomes two adjacent bits
+            let a = self.read(d, ins.first().ok_or("op")?, false).ok_or("op")?;
+            let (t0, t1) = (self.t(), self.t());
+            self.line(&format!("uint {t0} = bitrep16({a} & 0xFFFFu); uint {t1} = bitrep16({a} >> 16);"));
+            self.write64(&dst, &t0, &t1);
+            return Ok(());
+        }
         if wide {
             return self.salu64(d, name, &dst, &ins);
         }
@@ -1869,6 +1877,7 @@ impl Em {
             "s_max_i32" => (format!("(uint)max((int){a}, (int){b})"), Some(format!("(int){a} > (int){b}"))),
             "s_cselect_b32" => (format!("select(scc != 0u, {a}, {b})"), None),
             "s_wqm_b32" => (format!("wqm({a})"), Some(format!("{t} != 0u"))),
+            "s_quadmask_b32" => (format!("quadmask({a})"), Some(format!("{t} != 0u"))),
             "s_bitset0_b32" | "s_bitset1_b32" => {
                 let cur = match &dst {
                     Dst::S(n) => self.sreg(*n),
@@ -2001,6 +2010,7 @@ impl Em {
             "s_not_b64" => (format!("~{al}"), format!("~{ah}"), Some(nz.clone())),
             "s_cselect_b64" => (format!("select(scc != 0u, {al}, {bl})"), format!("select(scc != 0u, {ah}, {bh})"), None),
             "s_wqm_b64" => (format!("wqm({al})"), format!("wqm({ah})"), Some(nz.clone())),
+            "s_quadmask_b64" => (format!("quadmask({al}) | (quadmask({ah}) << 8)"), "0u".into(), Some(nz.clone())),
             "s_brev_b64" => (format!("reversebits({ah})"), format!("reversebits({al})"), None),
             "s_bcnt1_i32_b64" => (format!("countbits({al}) + countbits({ah})"), "0u".into(), Some(format!("{t0} != 0u"))),
             "s_bcnt0_i32_b64" => (format!("64u - countbits({al}) - countbits({ah})"), "0u".into(), Some(format!("{t0} != 0u"))),
@@ -8028,6 +8038,8 @@ uint first_lane_live(uint lo, uint hi) {
 uint lanemask_lt_lo() { return lane_id >= 32u ? 0xFFFFFFFFu : (lane_id == 0u ? 0u : (0xFFFFFFFFu >> (32u - lane_id))); }
 uint lanemask_lt_hi() { return lane_id <= 32u ? 0u : (0xFFFFFFFFu >> (64u - lane_id)); }
 uint wqm(uint m) { uint q = m | (m >> 1); q = q | (q >> 2); q &= 0x11111111u; return q * 15u; }
+uint quadmask(uint m) { uint q = m | (m >> 1); q = q | (q >> 2); q &= 0x11111111u; q = (q | (q >> 3)) & 0x03030303u; q = (q | (q >> 6)) & 0x000F000Fu; return (q | (q >> 12)) & 0xFFu; }
+uint bitrep16(uint x) { x = (x | (x << 8)) & 0x00FF00FFu; x = (x | (x << 4)) & 0x0F0F0F0Fu; x = (x | (x << 2)) & 0x33333333u; x = (x | (x << 1)) & 0x55555555u; return x | (x << 1); }
 float mul_legacy(float a, float b) { return select(or(a == 0.0f, b == 0.0f), 0.0f, a * b); }
 // v_mullit_f32 as RDNA2 runs it: -MAX_FLOAT when c is not above +0 (or NaN) or b is -MAX_FLOAT, -inf or NaN; else a * b with 0 * anything = +0
 float mullit(float a, float b, float c) { uint ub = asuint(b); bool m = (asuint(c) - 1u) >= 0x7F800000u || ub == 0xFF7FFFFFu || ub == 0xFF800000u || (ub & 0x7FFFFFFFu) > 0x7F800000u; return select(m, asfloat(0xFF7FFFFFu), mul_legacy(a, b)); }
