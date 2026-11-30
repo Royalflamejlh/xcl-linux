@@ -298,6 +298,10 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   Changes to translation, pipeline layout, settings or cache files trigger validation. During
   validation, exact recipes that the driver accepts are imported from the previous pipeline
   library; incompatible or missing recipes are rebuilt normally.
+- Graphics pipelines are recorded at their first use in `used-graphics-pipelines.bin`
+  in the title's cache, so the next run prepares them before the title starts.
+  `XCL_GFX_RECORDS_MB` caps that file (64 MB by default, about 300,000 pipelines); at
+  the cap, pipelines first used from then on are not prepared before the next run.
 - To prepare known graphics, two-pass mesh and compute recipes offline, use a local
   [archive layout profile](scripts/pso_corpus/archive-profile.md) with the following commands.
   The staging command accepts several journals, deduplicates their recipes and atomically publishes
