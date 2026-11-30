@@ -646,7 +646,7 @@ pub(super) unsafe fn retire_released_queue(raw: usize) {
     let mark = (|| {
         let mut dev: Option<ID3D12Device> = None;
         queue.GetDevice(&mut dev).ok()?;
-        let fence = dev?.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        let fence = super::real::create_raw_fence(&dev?).ok()?;
         super::real::native_queue_signal(&queue, &fence, 1).ok()?;
         Some(QueueRetirementMark { fence, value: 1 })
     })();
@@ -1337,7 +1337,7 @@ unsafe fn new_presenter(queue: usize) -> Option<Presenter> {
     let actual_slots = if spare_alloc.is_some() { 2 } else { 1 };
     let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).ok()?;
     list.Close().ok()?;
-    let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+    let fence: ID3D12Fence = super::real::create_raw_fence(dev).ok()?;
     let event = CreateEventW(None, false, false, None).ok()?;
     Some(Presenter {
         queue, dev: dev.clone(), sc: None, w: 0, h: 0, fmt: DXGI_FORMAT_UNKNOWN,

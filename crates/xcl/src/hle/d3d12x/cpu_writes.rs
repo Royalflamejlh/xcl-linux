@@ -262,7 +262,7 @@ unsafe fn schedule(queue: *mut c_void, writes: Vec<Write>, completion: bool) -> 
                     return None;
                 }
                 let Some(dev) = dev else { return None };
-                let Ok(fence) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return None };
+                let Ok(fence) = super::real::create_raw_fence(&dev) else { return None };
                 v.insert(QueueFence { fence, value: 0 })
             }
         };

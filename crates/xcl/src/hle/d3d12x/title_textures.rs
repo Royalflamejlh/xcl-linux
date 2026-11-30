@@ -2666,7 +2666,7 @@ unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[tex
     let mut slot = state.lock().unwrap();
     if slot.is_none() {
         // (before anything runs that it would have to follow)
-        let fence = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+        let fence = super::real::create_raw_fence(dev).map_err(|e| e.to_string())?;
         *slot = Some(QueueUploads { fence, value: 0, in_flight: std::collections::VecDeque::new(), bytes: 0 });
     }
     let Some(q) = slot.as_mut() else { return Err("no fence for the queue".into()) };
@@ -4284,7 +4284,7 @@ pub(super) unsafe fn prepare_texture_download(
     }
     graphics.Close().map_err(|e| e.to_string())?;
     let list: ID3D12CommandList = graphics.cast().map_err(|e| e.to_string())?;
-    let fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+    let fence = super::real::create_raw_fence(&dev).map_err(|e| e.to_string())?;
     Ok(TextureDownloadPlan { device: dev.clone(), queue_type, tex, source: source.clone(), readback, allocator, list, fence, footprints, bytes })
 }
 

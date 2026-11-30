@@ -3262,13 +3262,13 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
         crate::xlog_warn!("sparse windows: XCL_SPARSE_LAZY=1 is left out - on this device a tile with no video memory does not read zeros (tiled resources tier under 2)");
     }
     let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?;
-    let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-    let rb_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+    let fence: ID3D12Fence = super::real::create_raw_fence(dev)?;
+    let rb_fence: ID3D12Fence = super::real::create_raw_fence(dev)?;
     let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
     let rbq = (|| -> windows::core::Result<(ID3D12CommandQueue, ID3D12Fence)> {
         let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?;
         let _ = q.SetName(windows::core::w!("xcl sparse readback queue"));
-        Ok((q, dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)?))
+        Ok((q, super::real::create_raw_fence(dev)?))
     })()
     .ok();
     let mut slots = Vec::with_capacity(UPLOAD_SLOTS);
@@ -5094,7 +5094,7 @@ unsafe fn submit_async_readback_inner(
     // on this queue: [the title's lists] Signal(first, v) [the copies] Signal(second, v)
     let key = queue.as_raw() as usize;
     if !sub.rb_queue_fences.contains_key(&key) {
-        let (Ok(a), Ok(b)) = (sub.dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE), sub.dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)) else {
+        let (Ok(a), Ok(b)) = (super::real::create_raw_fence(&sub.dev), super::real::create_raw_fence(&sub.dev)) else {
             return;
         };
         sub.rb_queue_fences.insert(key, (a, b, 0));
@@ -5216,6 +5216,7 @@ pub(super) unsafe fn pc_execute(queue: &ID3D12CommandQueue, list: &ID3D12Graphic
     let q = queue.as_raw();
     let f: ExecFn = if super::real::is_adopted(q) { std::mem::transmute(super::real::orig_fn(q, SLOT)) } else { std::mem::transmute(*(*(q as *const *const usize)).add(SLOT)) };
     let one = [list.as_raw()];
+    let _list_guard = super::real::UnadoptGuard::new(one[0]);
     // (main's ordered queue turn: re-entrant, so a caller already in it keeps it)
     super::queue_submit::with(q as usize, || f(q, 1, one.as_ptr()));
 }
@@ -5912,7 +5913,7 @@ impl State {
         if q.GetDevice(&mut qdev).is_err() || qdev.as_ref().is_none_or(|d| d.as_raw() != self.dev.as_raw()) {
             return true;
         }
-        match self.dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) {
+        match super::real::create_raw_fence(&self.dev) {
             Ok(fence) => {
                 self.queue_fences.insert(key, (fence, 0));
                 true
@@ -5947,7 +5948,7 @@ impl State {
             seen.push(key);
             let entry = match self.queue_fences.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => match self.dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) {
+                std::collections::hash_map::Entry::Vacant(entry) => match super::real::create_raw_fence(&self.dev) {
                     Ok(fence) => entry.insert((fence, 0)),
                     Err(_) => {
                         ok = false;
