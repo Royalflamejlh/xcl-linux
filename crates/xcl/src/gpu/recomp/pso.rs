@@ -3218,6 +3218,7 @@ mod shader_cache_tests {
                 dwords_per_group: 4,
                 pieces: vec![valid_piece.clone(), bad_bytes.clone()],
             })),
+            dispatch_remap: None,
         };
         translated::store_in(&path_store, ident, blob_store, &bad_compiled);
         assert!(!path_store.exists(), "store_in must refuse to write invalid dispatch_chain pieces");
@@ -3232,6 +3233,7 @@ mod shader_cache_tests {
                 dwords_per_group: 8,
                 pieces: vec![valid_piece.clone(), compiled(22).dxil],
             })),
+            dispatch_remap: None,
         };
         let r1 = translated::cached_rerouted(&dir, ident, 7, blob_ok, Stage::Compute, 0, 1, false, || Ok((good.clone(), true))).unwrap();
         let r2 = translated::cached_rerouted(&dir, ident, 7, blob_ok, Stage::Compute, 0, 1, false, || panic!("must hit cache")).unwrap();
