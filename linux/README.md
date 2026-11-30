@@ -26,6 +26,8 @@ copy of #2229 (`41f1a85a`); the stack keeps #2229's head over it. #1520 (test on
 #3154 leaves the table, and #2070's new head (`86e96d09`, every offline build thread on the workers' stack) after it.
 #867 and #2477 were closed by their author on 2026-11-29 ("anyone is welcome to rebase and reuse these commits"); the
 stack keeps carrying them.
+`main` `8ccca2a4` (2026-11-30) is merged on top of that. #3492 is our carry of #867 and #2477 onto `main`, the same
+changes as here in one commit.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
@@ -41,8 +43,8 @@ stack keeps carrying them.
 | #2864 | `68cce725` | `XCL_DSTORAGE_CACHE`, an opt-in cache for DirectStorage reads |
 | #1479 | `70364190` | under Wine the final `report.json` is written at the title's exit (#1461) |
 | (ours) `arch/window-title-commit` | `ad88ffc6` | the build's commit in XCL's window title, log and `report.json`; not a pull request yet |
-| #867 (closed) | `021b2c33` | keeps vkd3d-proton's native vtables and wraps the title's fences (#175) |
-| #2477 (closed) | `5225ddcb` | patches the assert-checked vtables in place under Wine (#175) |
+| #867 (closed; now #3492) | `021b2c33` | keeps vkd3d-proton's native vtables and wraps the title's fences (#175) |
+| #2477 (closed; now #3492) | `5225ddcb` | patches the assert-checked vtables in place under Wine (#175) |
 | #794 | `bee31d56` | hides the title's own 1920x1080 window, which Wine does not cloak (it showed white behind XCL's) |
 | #1462 | `813615c9` | the e2e title's cloak check accepts that hidden window |
 | (ours) | `c49ab7c9` | compute programs with scratch get direct DXIL again past `main`'s DispatchX prologue (offered on #3154) |
