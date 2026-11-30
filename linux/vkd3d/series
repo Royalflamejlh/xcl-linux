@@ -1,2 +1,3 @@
 # Patches applied to third_party/vkd3d-proton by linux/build-vkd3d.sh, in this order.
 # One file name per line; a patch may touch subprojects/dxil-spirv too.
+0001-accept-replaced-vtables.patch
