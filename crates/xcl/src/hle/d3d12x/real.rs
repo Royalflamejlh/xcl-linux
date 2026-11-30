@@ -2840,6 +2840,7 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
                 super::vram::park_recyclable(this as usize, info, state.0 as u32);
             }
         }
+        super::console_heap::forget_resource(this as usize);
         let gone = UMA_BUFFERS.lock().unwrap().as_mut().and_then(|m| m.remove(&(this as usize)));
         // a buffer may be over a heap of pages that are freed next; a texture, and a buffer of XCL's
         // in video memory (or over a GPU view's tiles), is not
