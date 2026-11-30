@@ -365,6 +365,20 @@ pub struct MsInterface {
 pub const MESH_HEADER: usize = 4;
 
 impl MsInterface {
+    /// The threads a group of this program has on the console: whole waves (`wave64`: of 64
+    /// lanes, else 32) covering its threads and the vertices and primitives it may export. The
+    /// console launches those; the program's EXEC at entry has its declared `threads` only, and
+    /// it can widen EXEC to export from the other lanes.
+    pub fn launch_threads(&self, wave64: bool) -> u32 {
+        let lanes = if wave64 { 64 } else { 32 };
+        self.threads.max(self.max_vertices).max(self.max_primitives).max(1).next_multiple_of(lanes).min(1024)
+    }
+
+    /// The console's v5 per group: a group's first thread index is the group's number times this.
+    pub fn group_stride(&self) -> u32 {
+        self.threads.max(self.max_vertices).max(self.max_primitives)
+    }
+
     /// dwords per vertex: pos0 + every param (4 each, raw bits)
     pub fn vert_dwords(&self) -> usize {
         4 * (1 + ranked(&self.outputs, true).len())

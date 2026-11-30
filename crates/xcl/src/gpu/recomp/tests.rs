@@ -6160,6 +6160,62 @@ fn gpu_mesh_mode_two_passes() {
     assert!(px16 == px, "split pass-through draws the same pixels");
 }
 
+#[test]
+fn gpu_mesh_two_pass_widens_exec_past_declared_threads() {
+    if !gpu_ready() || !mesh_ready() {
+        return;
+    }
+    use super::{dxc, mesh_passthrough, MsInterface};
+    use crate::gpu::dxil::kernel::{translate_mesh, KernelOptions};
+    let position = crate::gpu::dxbc::SigElement {
+        name: "SV_Position".into(), index: 0, system_value: 1, component_type: 3, register: 0, mask: 0xF, rw_mask: 0xF, stream: 0,
+    };
+    let ms = MsInterface { outputs: vec![position], threads: 32, max_vertices: 36, max_primitives: 1 };
+    // `widen`: EXEC to every lane before the vertex exports (else lanes 32..34 stay masked, as
+    // the console starts them past the declared threads)
+    let code = |widen: bool| {
+        let head: [(&str, &str, &[(&str, u64)], Option<u32>); 2] = [
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some(1 << 12 | 36)),
+            ("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+        ];
+        let open: [(&str, &str, &[(&str, u64)], Option<u32>); 1] = [("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 193)], None)];
+        let tail: [(&str, &str, &[(&str, u64)], Option<u32>); 8] = [
+            ("V_SUBREV_NC_U32", "ENC_VOP2", &[("VDST", 0), ("SRC0", 160), ("VSRC1", 5)], None),
+            ("V_CMPX_GT_U32", "ENC_VOPC", &[("SRC0", 131), ("VSRC1", 0)], None), // lanes 32..34
+            ("BUFFER_LOAD_DWORDX4", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 15), ("VSRC0", 10), ("VSRC1", 11), ("VSRC2", 12), ("VSRC3", 13), ("DONE", 1)], None),
+            ("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 193)], None),
+            ("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 5)], None), // lane 0
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 20), ("SRC0", 255)], Some(32 | 33 << 10 | 34 << 20)),
+            ("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 20), ("DONE", 1)], None),
+        ];
+        let list: Vec<_> = head.iter().chain(&open[..widen as usize]).chain(tail.iter()).cloned().collect();
+        prog(&list)
+    };
+    let opt = on_gpu(Options { mode: Mode::Mesh(ms.clone()), wave64: true, ..Default::default() });
+    let pass = dxc::compile(&mesh_passthrough(&ms), "main", "ms_6_6", &[]).unwrap();
+    let ps = dxc::compile("float4 main() : SV_Target0 { return 1; }", "main", "ps_6_6", &[]).unwrap();
+    let mut io = [0; 128];
+    io[16..20].copy_from_slice(&[0x100, 16 << 16, 3, 0]);
+    let mut mem = [0; 128];
+    mem[64..76].copy_from_slice(&[-1.0, -1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0].map(f));
+    // lit pixels of (HLSL, direct DXIL)
+    let lit = |widen: bool| {
+        let code = code(widen);
+        let hlsl = dxc::compile(&translate(&code, &opt).unwrap().hlsl, "main", "cs_6_6", &[]).unwrap();
+        let direct = translate_mesh(&code, KernelOptions { wave64: true, split: opt.split_wave64, mem_windows: opt.mem_windows, sampler_base: opt.static_sampler_base }, &ms).unwrap();
+        [&hlsl, &direct.dxil].map(|shader| {
+            let (pixels, _) = runner::mesh_draw(shader, &pass, &ps, 1, ms.record_dwords(), &io, &mem, 32, [0.0; 4]).unwrap();
+            pixels.into_iter().filter(|p| p[0] == 1.0).count()
+        })
+    };
+    let (widened, masked) = (lit(true), lit(false));
+    assert!(widened[0] > 0 && widened[1] > 0, "EXEC widened: lit pixels (HLSL, direct DXIL): {widened:?}");
+    // the lanes past the declared threads start inactive: their vertices are not exported
+    assert_eq!(masked, [0, 0], "EXEC as at entry: lit pixels (HLSL, direct DXIL)");
+}
+
+
 /// A mesh program's thread past its record's vertices or primitives exports nothing. A record
 /// has `max_vertices` vertex slots and `max_primitives` primitive slots, a group can have more
 /// threads, and the console's hardware drops what goes past the room the program asked for.

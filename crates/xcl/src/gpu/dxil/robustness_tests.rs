@@ -135,6 +135,15 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
     }
     let one_ms = kernel::translate_mesh(&code, o(true, false), &ms(64)).expect("a mesh pass of one 64-lane wave");
     assert!(!super::validate::disassemble(&one_ms.dxil).expect("dis").contains("@xcl_bar"));
+    // a mesh group runs in whole console waves covering its threads, vertices and primitives
+    // (`MsInterface::launch_threads`): 32 threads exporting 64 vertices are two 32-lane waves,
+    // whose barrier is the safe one; with 32 vertices and primitives they are one wave
+    let one_wave = crate::gpu::recomp::MsInterface { max_vertices: 32, max_primitives: 32, ..ms(32) };
+    let one = kernel::translate_mesh(&code, o(false, false), &one_wave).expect("a mesh pass of one 32-lane wave");
+    assert!(!super::validate::disassemble(&one.dxil).expect("dis").contains("@xcl_bar"));
+    let two = kernel::translate_mesh(&code, o(false, false), &ms(32)).expect("32 threads with 64 vertices");
+    let dis = super::validate::disassemble(&two.dxil).expect("dis");
+    assert!(dis.contains("@xcl_bar"), "32 threads with 64 vertices are two 32-lane waves: {dis}");
     // With LDS, safe barrier counters live inside xcl_lds[8189..8190] so total groupshared never
     // exceeds D3D12's 32 KiB limit (no extra @xcl_bar allocation).
     let with_lds = prog(&[
