@@ -1,5 +1,7 @@
 <!-- What changes and why, in a few sentences. "Fixes #N" / "Part of #N". Stacked: "Stacked on #N". -->
 
+- [ ] This change does not use code, signatures or documentation from leaked or NDA-only SDKs.
+
 **What is in it**
 -
 
