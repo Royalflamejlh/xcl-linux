@@ -2385,6 +2385,19 @@ impl Em {
                     }
                 }
             }
+            (Mode::Vertex(vs), 13) if vs.outputs.iter().any(|e| matches!(e.system_value, 4 | 5)) => {
+                // the misc vector, exported right after the position when the VS has a layer or
+                // viewport index: layer in z[10:0], viewport index in z[19:16] (`out_struct`)
+                if enabled(2) {
+                    let z = Self::exp_comp(srcs, compr, 2);
+                    if vs.outputs.iter().any(|e| e.system_value == 4) {
+                        st.push(format!("xo.xcl_layer = {z} & 0x7FFu;"));
+                    }
+                    if vs.outputs.iter().any(|e| e.system_value == 5) {
+                        st.push(format!("xo.xcl_viewport = ({z} >> 16) & 0xFu;"));
+                    }
+                }
+            }
             (Mode::Vertex(_), 13..=15) => {} // misc vector / clip distances: SV_ClipDistance comes from its param
             (Mode::Vertex(vs), 32..=63) => {
                 // param N is a register: channel c goes to component c of every element there
@@ -4078,8 +4091,25 @@ impl Em {
             "v_lshlrev_b32" => format!("{b} << ({a} & 31u)"),
             "v_lshrrev_b32" => format!("{b} >> ({a} & 31u)"),
             "v_ashrrev_i32" => format!("(uint)((int){b} >> ({a} & 31u))"),
-            "v_lshl_add_u32" => format!("({a} << ({b} & 31u)) + {c}"),
-            "v_add_lshl_u32" => format!("({a} + {b}) << ({c} & 31u)"),
+            // VOP3 abs / neg act on the sources' sign bit, as on a float (RDNA2, AnyPS5#25964)
+            "v_lshl_add_u32" | "v_add_lshl_u32" => {
+                let sb = |i: usize, x: &str| -> String {
+                    let mut x = x.to_string();
+                    if m.abs[i] {
+                        x = format!("({x} & 0x7FFFFFFFu)");
+                    }
+                    if m.neg[i] {
+                        x = format!("({x} ^ 0x80000000u)");
+                    }
+                    x
+                };
+                let (sa, sbv, sc) = (sb(0, &a), sb(1, &b), sb(2, &c));
+                if name == "v_lshl_add_u32" {
+                    format!("({sa} << ({sbv} & 31u)) + {sc}")
+                } else {
+                    format!("({sa} + {sbv}) << ({sc} & 31u)")
+                }
+            }
             "v_lshl_or_b32" => format!("({a} << ({b} & 31u)) | {c}"),
             "v_and_or_b32" => format!("({a} & {b}) | {c}"),
             "v_or3_b32" => format!("{a} | {b} | {c}"),
@@ -4093,8 +4123,25 @@ impl Em {
             "v_bfm_b32" => format!("select(({a} & 31u) == 0u, 0u, 0xFFFFFFFFu >> (32u - ({a} & 31u))) << ({b} & 31u)"),
             "v_bcnt_u32_b32" => format!("countbits({a}) + {b}"),
             "v_perm_b32" => format!("perm_b32({a}, {b}, {c})"),
-            "v_alignbit_b32" => format!("alignbit({a}, {b}, {c})"),
-            "v_alignbyte_b32" => format!("alignbit({a}, {b}, ({c} & 3u) * 8u)"),
+            // abs / neg on the sources' sign bit (RDNA2, AnyPS5#25799: on src1 it reaches the result)
+            "v_alignbit_b32" | "v_alignbyte_b32" => {
+                let sb = |i: usize, x: &str| -> String {
+                    let mut x = x.to_string();
+                    if m.abs[i] {
+                        x = format!("({x} & 0x7FFFFFFFu)");
+                    }
+                    if m.neg[i] {
+                        x = format!("({x} ^ 0x80000000u)");
+                    }
+                    x
+                };
+                let (sa, sbv, sc) = (sb(0, &a), sb(1, &b), sb(2, &c));
+                if name == "v_alignbit_b32" {
+                    format!("alignbit({sa}, {sbv}, {sc})")
+                } else {
+                    format!("alignbit({sa}, {sbv}, ({sc} & 3u) * 8u)")
+                }
+            }
             "v_min_u32" => format!("min({a}, {b})"),
             "v_max_u32" => format!("max({a}, {b})"),
             "v_min_i32" => format!("(uint)min((int){a}, (int){b})"),
@@ -5633,13 +5680,21 @@ static uint xcl_cap = 1u << 16;
 }
 
 /// Vertex output struct shared by the VS mode and the mesh pass-through: SV_Position, then
-/// the params in `exp param` order (non-system OSG1 elements, then clip/cull distances).
+/// the params in `exp param` order (non-system OSG1 elements, then clip/cull distances), then
+/// the layer / viewport index when the VS has them (from the misc vector, `exp pos1`; last, so
+/// the params keep their places in the signature).
 fn out_struct(h: &mut String, name: &str, outputs: &[SigElement]) {
     let _ = writeln!(h, "struct {name} {{\n    float4 pos : SV_Position;");
     for (k, e) in ranked(outputs, true).iter().enumerate() {
         let n = out_comps(e);
         let ty = if n == 1 { hlsl_type(e).to_string() } else { format!("{}{n}", hlsl_type(e)) };
         let _ = writeln!(h, "    {ty} p{k} : {};", e.semantic());
+    }
+    if outputs.iter().any(|e| e.system_value == 4) {
+        h.push_str("    uint xcl_layer : SV_RenderTargetArrayIndex;\n");
+    }
+    if outputs.iter().any(|e| e.system_value == 5) {
+        h.push_str("    uint xcl_viewport : SV_ViewportArrayIndex;\n");
     }
     h.push_str("};\n");
 }
