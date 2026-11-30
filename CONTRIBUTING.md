@@ -130,6 +130,7 @@ History is merged with merge commits, so every commit on a PR ends up in `main`.
 - **No fixup commits in the final PR**: squash "fix review", "wip", "fmt", "oops" commits into the
   commit they fix before asking for review (`git rebase -i`, then force-push).
 - Reference issues as `(#123)` in the subject or `Fixes #123` in the body.
+- **Carrying someone else's commits** (into a stack, a port to a dev branch, or your own PR): keep their author. `git cherry-pick` and `git rebase` do that; do not re-commit their changes under your name, and do not use `--reset-author`. When you squash or rewrite their work, add `Co-authored-by: <name> <email>` for each original author, and name the PR the commits came from in the description.
 
 ## Tests
 
