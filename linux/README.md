@@ -22,6 +22,10 @@ without it). #751's commit has been in `main` since #2844 (`fa671a2f`), so it le
 multidimensional-groups commit (`daae0330`, the change of #3189), so those leave the table. It has #684's
 `CopyFromSubresource` argument fix in its own form (`adccb7d8`); #684's destination guard stays. It has an earlier
 copy of #2229 (`41f1a85a`); the stack keeps #2229's head over it. #1520 (test only) is merged after it.
+`main` `9335bc0d` (2026-11-30, with #3154 at `43902aa2`, #1082, #2694, #1192 and #1322) is merged on top of that, so
+#3154 leaves the table, and #2070's new head (`86e96d09`, every offline build thread on the workers' stack) after it.
+#867 and #2477 were closed by their author on 2026-11-29 ("anyone is welcome to rebase and reuse these commits"); the
+stack keeps carrying them.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
@@ -31,18 +35,17 @@ copy of #2229 (`41f1a85a`); the stack keeps #2229's head over it. #1520 (test on
 | #1975 | `72960386` | (with #2229 and #1803, now in `main`) the world in place of grey (its mesh barrier guard is left out: `main`'s wider one, 2ca91276, covers it) |
 | #2753 | `e07d03bf` | 3-D LUT pages: no white overexposure |
 | #2551 | `3567b2ef` | XCL's pipeline blob cache (the precompile builds every split program's whole form; `main` builds it only for those an earlier run used through `ExecuteIndirect`) |
-| #2070 | `d6bd4170` | 64 MB stacks for offline pipeline builds (a dxil-spirv stack overflow) |
+| #2070 | `86e96d09` | 64 MB stacks for offline pipeline builds (a dxil-spirv stack overflow) |
 | #1368 | `92ef1316` | pipelines built with `NodeMask` 0, so vkd3d-proton takes the offline pass's blobs (#2453) |
 | #2762 | `496ef578` | one texture per view-by-address, not one per padding pattern (#2743) |
 | #2864 | `68cce725` | `XCL_DSTORAGE_CACHE`, an opt-in cache for DirectStorage reads |
 | #1479 | `70364190` | under Wine the final `report.json` is written at the title's exit (#1461) |
 | (ours) `arch/window-title-commit` | `ad88ffc6` | the build's commit in XCL's window title, log and `report.json`; not a pull request yet |
-| #867 | `021b2c33` | keeps vkd3d-proton's native vtables and wraps the title's fences (#175) |
-| #2477 | `5225ddcb` | patches the assert-checked vtables in place under Wine (#175) |
+| #867 (closed) | `021b2c33` | keeps vkd3d-proton's native vtables and wraps the title's fences (#175) |
+| #2477 (closed) | `5225ddcb` | patches the assert-checked vtables in place under Wine (#175) |
 | #794 | `bee31d56` | hides the title's own 1920x1080 window, which Wine does not cloak (it showed white behind XCL's) |
 | #1462 | `813615c9` | the e2e title's cloak check accepts that hidden window |
-| #3154 | `bacb6f04` | compute programs with a static sampler get direct DXIL again: `main`'s DispatchX prologue (`d9403543`) sent 567 of the title's 1,636 to HLSL |
-| (ours) | `c49ab7c9` | the same for a compute program's scratch (offered on #3154) |
+| (ours) | `c49ab7c9` | compute programs with scratch get direct DXIL again past `main`'s DispatchX prologue (offered on #3154) |
 | #3092 | `d40a1540` | a 2 MiB grain for allocator page size two (cherry-picked from its `nvidia-dev` branch, with `nvidia-dev`'s `Uma::block_len` for its test) |
 | #1520 | `6159773d` | test only: four list_x barrier tests stop leaking imported heap resource references (a RADV suite poison) |
 
