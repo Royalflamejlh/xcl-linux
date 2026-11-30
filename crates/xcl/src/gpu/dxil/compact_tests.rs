@@ -299,6 +299,57 @@ fn gpu_compact_inline_table_above_old_cap_checks_late_entries() {
     }
 }
 
+/// A program whose compact tables need more than 12,288 words takes the plain form (a retail
+/// one of 16,121 words never finished its dispatch in the compact form, #505); its plan alone
+/// would still fit the most the form can take.
+#[test]
+fn a_program_whose_tables_pass_the_limit_takes_the_plain_form() {
+    if compact_mode().is_some() || std::env::var_os("XCL_COMPACT_TABLE_WORDS").is_some() {
+        return;
+    }
+    const COPIES: usize = 8192;
+    let i = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
+    // runs of the copies of `gpu_compact_inline_table_above_old_cap_checks_late_entries`, as many
+    // as it takes to pass 12,288 table words (each run adds about 2,300: 6 runs need 10,761)
+    let program = |runs: usize| {
+        let mut code = Vec::new();
+        code.extend(i("S_MOV_B32", "ENC_SOP1", &[("SDST", 2), ("SSRC0", 2)]));
+        for marker in 0..runs {
+            for k in 0..COPIES {
+                code.extend(i("S_ADD_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 1)]));
+                code.extend(i("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 256), ("VSRC1", 1)]));
+                code.extend(i("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", ((COPIES - 1 - k) * 3 + 1) as u64)]));
+            }
+            code.extend(i("S_MOV_B32", "ENC_SOP1", &[("SDST", 3 + marker as u64), ("SSRC0", 129)]));
+        }
+        code.extend(i("S_ENDPGM", "ENC_SOPP", &[]));
+        code
+    };
+    let o = KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
+    for runs in 6..=12 {
+        let code = program(runs);
+        let cfg = super::cfg::Cfg::build(&code).unwrap();
+        let leaders = cfg.blocks.iter().filter_map(|b| b.insts.first().map(|&i| cfg.insts[i].pc)).collect();
+        let lw = super::lower::Lw::new(&cfg.insts, &leaders, o, &super::kernel::Entry::Kernel);
+        let words = super::compact::plan(&cfg, &lw).expect("a plan").words();
+        if words <= 12288 {
+            continue;
+        }
+        assert!(words <= 32768, "{runs} runs: {words} table words, past what the form can take");
+        assert!(super::compact::automatic_plan(&cfg, &lw, false).is_none(), "{runs} runs: {words} table words take the compact form");
+        return;
+    }
+    panic!("no program of 6 to 12 runs passes 12,288 table words");
+}
+
+#[test]
+fn compact_table_limit_switch_parses() {
+    use super::compact::table_words;
+    assert_eq!(table_words(None), 12288);
+    assert_eq!((table_words(Some("32768")), table_words(Some(" 20000 "))), (32768, 20000));
+    assert_eq!((table_words(Some("0")), table_words(Some("40000")), table_words(Some("x"))), (12288, 12288, 12288));
+}
+
 /// Builds a straight-line + loop program with `extra_classes` distinct blocks (each adding a
 /// distinct immediate to `s0` / `v1`, separated by a trivial conditional branch so every block
 /// becomes its own compact class), plus a bounded loop at the end.

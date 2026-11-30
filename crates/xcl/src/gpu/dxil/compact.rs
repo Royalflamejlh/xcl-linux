@@ -223,8 +223,30 @@ pub struct Plan {
     pub class_live_out: Vec<u128>,
 }
 
-/// Most 32-bit words of tables a program may need to take the form by itself.
-const MAX_TABLE_WORDS: usize = 32768;
+/// Most 32-bit words of tables a program may need to take the form by itself, unless
+/// `XCL_COMPACT_TABLE_WORDS` says otherwise. A retail program whose tables need 16,121 words
+/// (19,840 blocks of 1,471 kinds) never finished its dispatch in this form on an RTX 5070 Ti and
+/// removed the device at the first world frame; in the plain form it runs (#505).
+const MAX_TABLE_WORDS: usize = 12288;
+/// The most the form can take (`XCL_COMPACT_TABLE_WORDS` up to this).
+const TABLE_WORDS_CEILING: usize = 32768;
+
+/// `XCL_COMPACT_TABLE_WORDS=<n>` (1 to `TABLE_WORDS_CEILING`): the table limit instead of
+/// `MAX_TABLE_WORDS`; a set value is in the translated cache identity (`table_words_tag`).
+fn max_table_words() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| table_words(std::env::var("XCL_COMPACT_TABLE_WORDS").ok().as_deref()))
+}
+
+pub(super) fn table_words(v: Option<&str>) -> usize {
+    v.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| (1..=TABLE_WORDS_CEILING).contains(n)).unwrap_or(MAX_TABLE_WORDS)
+}
+
+/// The translated cache tag of a table limit other than `MAX_TABLE_WORDS`, None at it.
+pub fn table_words_tag() -> Option<String> {
+    let n = max_table_words();
+    (n != MAX_TABLE_WORDS).then(|| format!("xcl-compact-table-{n}"))
+}
 
 impl Plan {
     /// Bits of a table entry: the class, and the taken successor or the index of the pair of offsets.
@@ -262,7 +284,7 @@ pub fn automatic_plan(cfg: &Cfg, lw: &Lw, split_compute: bool) -> Option<Plan> {
     let large = large(cfg);
     if !large && !(split_compute && atomic_candidate(cfg)) { return None; }
     let p = plan(cfg, lw)?;
-    if p.words() > MAX_TABLE_WORDS { return None; }
+    if p.words() > max_table_words() { return None; }
     let insts = |n: usize| p.mblocks[n].insts.len();
     let all: usize = (0..p.mblocks.len()).map(insts).sum();
     let once: usize = p.rep.iter().map(|&n| insts(n)).sum();

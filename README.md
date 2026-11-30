@@ -400,7 +400,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   after its dispatch's share of passes for each entry (between 1024 and 65 536 a thread, fewer the
   more threads the dispatch has; the direct DXIL translator ends the thread's program there), so
   one that runs away does not hold the GPU past the time Windows gives it. The direct
-  translator's compact form (programs of 20 000 instructions and more) and `XCL_PER_LANE` keep
+  translator's compact form (programs of 20 000 instructions and more, whose tables need at most
+  12 288 words: `XCL_COMPACT_TABLE_WORDS` raises that, up to 32 768) and `XCL_PER_LANE` keep
   only the thread's 65 536 passes in all. `XCL_DISPATCH_LOOP_BUDGET=0` leaves every loop the
   thread's 65 536 passes, as before (to compare).
 - With `XCL_DRED=1`, a D3D12 device removal logs GPU breadcrumbs in `xcl.log`.
