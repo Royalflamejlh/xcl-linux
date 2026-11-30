@@ -3197,7 +3197,7 @@ mod shader_cache_tests {
         for (i, chain) in bad_chains.into_iter().enumerate() {
             let blob = format!("console-bad-chain-{i}");
             let err = translated::cached_rerouted(&dir, ident, 7, blob.as_bytes(), Stage::Compute, 0, 1, false, || {
-                Ok((Compiled { dxil: valid_piece.clone(), samplers: Vec::new(), dispatch_chain: Some(std::sync::Arc::new(chain)) }, true))
+                Ok((Compiled { dxil: valid_piece.clone(), samplers: Vec::new(), dispatch_chain: Some(std::sync::Arc::new(chain)), dispatch_remap: None }, true))
             })
             .err()
             .expect("cached_rerouted must reject invalid dispatch_chain");
