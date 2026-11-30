@@ -955,12 +955,49 @@ mod tests {
         assert!(desc::image_d3d12(&t).is_none());
     }
 
-    fn device() -> Option<(ID3D12Device, ID3D12CommandQueue)> {
-        unsafe {
-            let dev = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0).ok()?;
-            let queue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;
-            Some((dev, queue))
+    unsafe fn upload_device() -> Result<(ID3D12Device, String), String> {
+        use crate::gpu::adapter::{self, Selector};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory6};
+
+        let selector = Selector::from_env_or("auto");
+        if selector == Selector::Auto {
+            let dev = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0).map_err(|e| e.to_string())?;
+            let name = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(dev.GetAdapterLuid()))
+                .and_then(|adapter| adapter.GetDesc1())
+                .map_or_else(|_| "default D3D12 device".into(), |desc| adapter::name(&desc));
+            return Ok((dev, name));
         }
+
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| e.to_string())?;
+        if selector == Selector::Warp {
+            let warp: IDXGIAdapter1 = factory.EnumWarpAdapter().map_err(|e| e.to_string())?;
+            let dev = crate::gpu::agility::create_device(&warp, D3D_FEATURE_LEVEL_11_0).map_err(|e| format!("WARP: {e}"))?;
+            return Ok((dev, "WARP".into()));
+        }
+
+        let mut last_error = None;
+        for (candidate, desc) in adapter::candidates(&factory, &selector) {
+            let name = adapter::name(&desc);
+            match crate::gpu::agility::create_device(&candidate, D3D_FEATURE_LEVEL_11_0) {
+                Ok(dev) => return Ok((dev, name)),
+                Err(e) => last_error = Some(format!("{name}: {e}")),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| adapter::no_match(&factory, &selector)))
+    }
+
+    fn device() -> Option<(ID3D12Device, ID3D12CommandQueue)> {
+        let result = unsafe {
+            upload_device().and_then(|(dev, name)| {
+                let queue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                    .map_err(|e| format!("no direct queue on {name}: {e}"))?;
+                println!("texture upload adapter: {name}");
+                Ok((dev, queue))
+            })
+        };
+        result.inspect_err(|reason| crate::gpu::recomp::runner::skip_test(reason)).ok()
     }
 
     /// Every subresource of a PC texture, read back (rows of `row_bytes`).
@@ -1012,11 +1049,7 @@ mod tests {
     /// textures (thick 4 KB / 64 KB, BC1 thick, linear) and a linear 2D texture.
     #[test]
     fn gpu_console_textures_upload_every_mip_and_slice() {
-        let Some((dev, queue)) = device() else {
-            println!("no D3D12 device – skipping");
-            crate::gpu::recomp::runner::skip_test("no GPU");
-            return;
-        };
+        let Some((dev, queue)) = device() else { return };
         let rgba8 = desc::gfx10_format(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
         let bc7 = desc::gfx10_format(DXGI_FORMAT_BC7_UNORM).unwrap();
         let bc1 = desc::gfx10_format(DXGI_FORMAT_BC1_UNORM).unwrap();
