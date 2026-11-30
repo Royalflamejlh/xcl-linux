@@ -452,6 +452,9 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   an existing exact-source entry is promoted without recompiling it.
   Loading a cached shader without split pieces reuses the file buffer, avoiding a second
   payload-sized allocation.
+  - Shader compiles run in parallel on DXC workers (and the PSO workers that feed them):
+    by default XCL uses every core but one, clamped to 1-64; `XCL_DXC_THREADS=N` chooses
+    the count instead.
 - XCL saves an eligible driver blob when its pipeline takes at least 50 ms to build, even
   after the bounded in-memory blob cache fills. This is off by default on AMD;
   `XCL_PSO_DISK_CACHE=1` forces it on, and `XCL_PSO_DISK_CACHE=0` disables it elsewhere.
