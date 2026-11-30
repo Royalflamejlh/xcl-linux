@@ -6,7 +6,7 @@
 //! and what is read through the sampled one is not what the GPU wrote.
 //!
 //! Where the device has relaxed format casting (OPTIONS12) and ID3D12Device10, a GPU-written
-//! R32_UINT 2D texture is made with [R32_UINT, R9G9B9E5_SHAREDEXP] as its cast list (and a
+//! R32_UINT 2D texture or volume is made with [R32_UINT, R9G9B9E5_SHAREDEXP] as its cast list (and a
 //! texture the title gives a cast list of its own, console device #127, with that list too).
 //! A view the title makes of a sampled texture at the same address, of the same shape, in a
 //! format of that list, is made on the written texture: one PC texture under both descriptions.
@@ -137,6 +137,13 @@ unsafe fn device_can(dev: &ID3D12Device) -> bool {
     can
 }
 
+/// Whether `dev` samples R9G9B9E5 volumes (asked at a volume writer's creation: they are few).
+unsafe fn samples_volumes(dev: &ID3D12Device) -> bool {
+    let mut fs = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP, ..Default::default() };
+    dev.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &mut fs as *mut _ as *mut c_void, std::mem::size_of_val(&fs) as u32).is_ok()
+        && fs.Support1.0 & D3D12_FORMAT_SUPPORT1_TEXTURE3D.0 != 0
+}
+
 /// The cast list to make the GPU-owned texture `desc` with, in layout COMMON (None: made as
 /// before). The light pair's written texture, and the title's own list (#127).
 pub(super) unsafe fn for_writer(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<Vec<i32>> {
@@ -144,7 +151,10 @@ pub(super) unsafe fn for_writer(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) 
         return None;
     }
     let mut casts = TITLE.with(|t| t.borrow().clone());
-    let light = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Format == LIGHT[0] && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+    // (a volume too: the title's 128x128x8 one of bounced light, #505, where R9G9B9E5 is
+    // sampled as one)
+    let volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let light = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D || (volume && samples_volumes(dev))) && desc.Format == LIGHT[0] && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
     if light {
         casts.extend(LIGHT.iter().map(|f| f.0));
     }
@@ -183,7 +193,8 @@ pub(super) fn note_created(dev: usize, res: usize, va: usize, desc: &D3D12_RESOU
 /// `note_created` without the switch (`va` canonical). Kept before any writer is made: a view is
 /// put on its writer when it is made, in either order.
 fn keep_reader(dev: usize, res: usize, va: usize, desc: &D3D12_RESOURCE_DESC) {
-    if res == 0 || va == 0 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count > 1 {
+    let dimension = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    if res == 0 || va == 0 || !dimension || desc.SampleDesc.Count > 1 {
         return;
     }
     let mut g = TABLE.lock().unwrap();
@@ -225,10 +236,13 @@ pub(super) fn view_on_writer(res: usize, view: Option<&D3D12_SHADER_RESOURCE_VIE
     Some((writer, v))
 }
 
-/// The view of all of a 2D texture of `shape` in `format` (a null description's).
+/// The view of all of a texture of `shape` in `format` (a null description's).
 fn whole_view(shape: Shape, format: i32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(format), Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
-    if shape.depth > 1 {
+    if shape.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 {
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        v.Anonymous.Texture3D = D3D12_TEX3D_SRV { MipLevels: shape.mips as u32, ..Default::default() };
+    } else if shape.depth > 1 {
         v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
         v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MipLevels: shape.mips as u32, ArraySize: shape.depth as u32, ..Default::default() };
     } else {
@@ -299,6 +313,22 @@ mod tests {
         assert!(!is_writer(writer) && view_on_writer(reader, None).is_none());
         drop_res(other);
         drop_res(wide);
+
+        // a volume (the title's 128x128x8 one): its reader gets a whole-volume view; a 2D array
+        // of the same size at that address is another shape
+        let vol = |dim: D3D12_RESOURCE_DIMENSION, f: DXGI_FORMAT| D3D12_RESOURCE_DESC { Dimension: dim, Width: 128, Height: 128, DepthOrArraySize: 8, MipLevels: 1, Format: f, ..Default::default() };
+        let (writer, reader, array) = (0x7E57_C000_0050usize, 0x7E57_C000_0060usize, 0x7E57_C000_0070usize);
+        let at = va + 0x80_0000;
+        made(dev, writer, at, &vol(D3D12_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT_R32_UINT), LIGHT.iter().map(|f| f.0).collect());
+        keep_reader(dev, reader, at, &vol(D3D12_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
+        keep_reader(dev, array, at, &vol(D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
+        let (w, v) = view_on_writer(reader, None).expect("the volume on its writer");
+        assert_eq!((w, v.Format, v.ViewDimension), (writer, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D12_SRV_DIMENSION_TEXTURE3D));
+        assert_eq!(unsafe { v.Anonymous.Texture3D.MipLevels }, 1);
+        assert!(view_on_writer(array, None).is_none(), "a 2D array is not the volume");
+        drop_res(writer);
+        drop_res(reader);
+        drop_res(array);
     }
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());

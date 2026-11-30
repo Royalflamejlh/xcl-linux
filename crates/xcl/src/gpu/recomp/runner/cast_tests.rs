@@ -18,18 +18,55 @@
 use super::*;
 
 const CHILD: &str = "XCL_TEST_CAST_CHILD";
-const W: u32 = 256;
-const H: u32 = 256;
+/// A texture's size: a 2D one (`d` 1), or a volume (TEXTURE3D) of `d` slices.
+#[derive(Clone, Copy)]
+struct Vol {
+    w: u32,
+    h: u32,
+    d: u32,
+}
 
-const SRC: &str = r#"
+impl Vol {
+    fn volume(self) -> bool {
+        self.d > 1
+    }
+    fn texels(self) -> u32 {
+        self.w * self.h * self.d
+    }
+}
+
+/// The 2D light textures, and the title's 128x128x8 volume of bounced light (#505).
+const FLAT: Vol = Vol { w: 256, h: 256, d: 1 };
+const VOLUME: Vol = Vol { w: 128, h: 128, d: 8 };
+
+/// The programs: `write` stores each texel's word through the R32_UINT UAV, `read` loads it
+/// through the R9G9B9E5 SRV into the results buffer.
+fn src(v: Vol) -> String {
+    let (uav, srv, at, p) = if v.volume() {
+        ("RWTexture3D<uint>", "Texture3D<float4>", "id", "uint2(id.x + 16u * id.z, id.y + 8u * id.z)")
+    } else {
+        ("RWTexture2D<uint>", "Texture2D<float4>", "id.xy", "id.xy")
+    };
+    let load = if v.volume() { "int4(id, 0)" } else { "int3(id.xy, 0)" };
+    format!(
+        r#"
 #define RS "DescriptorTable(UAV(u0), SRV(t0, flags = DATA_VOLATILE)), UAV(u1)"
-RWTexture2D<uint> words : register(u0);
-Texture2D<float4> light : register(t0);
+{uav} words : register(u0);
+{srv} light : register(t0);
 RWByteAddressBuffer res : register(u1);
-uint word(uint2 p) { return ((p.x * 2u + 1u) & 511u) | (((p.y * 2u + 3u) & 511u) << 9) | ((((p.x ^ p.y) * 5u) & 511u) << 18) | (((p.x + p.y) % 32u) << 27); }
-[RootSignature(RS)] [numthreads(8, 8, 1)] void write(uint3 id : SV_DispatchThreadID) { words[id.xy] = word(id.xy); }
-[RootSignature(RS)] [numthreads(8, 8, 1)] void read(uint3 id : SV_DispatchThreadID) { res.Store3((id.y * 256u + id.x) * 12u, asuint(light.Load(int3(id.xy, 0)).rgb)); }
-"#;
+uint word(uint2 p) {{ return ((p.x * 2u + 1u) & 511u) | (((p.y * 2u + 3u) & 511u) << 9) | ((((p.x ^ p.y) * 5u) & 511u) << 18) | (((p.x + p.y) % 32u) << 27); }}
+[RootSignature(RS)] [numthreads(8, 8, 1)] void write(uint3 id : SV_DispatchThreadID) {{ words[{at}] = word({p}); }}
+[RootSignature(RS)] [numthreads(8, 8, 1)] void read(uint3 id : SV_DispatchThreadID) {{ res.Store3(((id.z * {h}u + id.y) * {w}u + id.x) * 12u, asuint(light.Load({load}).rgb)); }}
+"#,
+        w = v.w,
+        h = v.h
+    )
+}
+
+/// The word `src`'s programs write at (x, y, z) of `v`.
+fn word_at(v: Vol, x: u32, y: u32, z: u32) -> u32 {
+    if v.volume() { word(x + 16 * z, y + 8 * z) } else { word(x, y) }
+}
 
 /// The packed word of texel (x, y), as the shader's `word`.
 fn word(x: u32, y: u32) -> u32 {
@@ -91,11 +128,26 @@ unsafe fn child() {
     if let Err(why) = super::super::dxc::location() {
         return skip_test(&format!("no DXC: {why}"));
     }
-    for reserved in [false, true] {
-        let route = if reserved { "reserved (CreateReservedResource2, 64KB_UNDEFINED_SWIZZLE, tiles on a second queue)" } else { "committed (CreateCommittedResource3)" };
-        match run(&dev, &dev10, reserved) {
-            Ok(()) => println!("CAST {route}: all {} texels bit-exact", W * H),
-            Err(why) => panic!("CAST {route}: {why} (device: {:?})", dev.GetDeviceRemovedReason()),
+    // (a volume: R9G9B9E5 sampled as one, and reserved volumes are tiled resources tier 3)
+    let mut fs = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP, ..Default::default() };
+    let volume_sampled = dev.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &mut fs as *mut _ as *mut std::ffi::c_void, std::mem::size_of_val(&fs) as u32).is_ok()
+        && fs.Support1.0 & D3D12_FORMAT_SUPPORT1_TEXTURE3D.0 != 0;
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    let _ = dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut o as *mut _ as *mut std::ffi::c_void, std::mem::size_of_val(&o) as u32);
+    let tier = o.TiledResourcesTier.0;
+    println!("CAST volume: R9G9B9E5 as a 3D texture {volume_sampled}, tiled resources tier {tier}");
+    for v in [FLAT, VOLUME] {
+        let shape = if v.volume() { format!("{}x{}x{} volume", v.w, v.h, v.d) } else { format!("{}x{} 2D", v.w, v.h) };
+        for reserved in [false, true] {
+            let route = if reserved { "reserved (CreateReservedResource2, 64KB_UNDEFINED_SWIZZLE, tiles on a second queue)" } else { "committed (CreateCommittedResource3)" };
+            if v.volume() && (!volume_sampled || (reserved && tier < D3D12_TILED_RESOURCES_TIER_3.0)) {
+                println!("CAST {shape} {route}: not run, the PC has no such texture here");
+                continue;
+            }
+            match run(&dev, &dev10, v, reserved) {
+                Ok(()) => println!("CAST {shape} {route}: all {} texels bit-exact", v.texels()),
+                Err(why) => panic!("CAST {shape} {route}: {why} (device: {:?})", dev.GetDeviceRemovedReason()),
+            }
         }
     }
     if debug {
@@ -146,23 +198,26 @@ unsafe fn move_tex(list: &ID3D12GraphicsCommandList, tex: &ID3D12Resource, befor
 }
 
 /// Every texel read back as RGB9E5 against the CPU decode of the word written there.
-unsafe fn check(readback: &ID3D12Resource, when: &str) -> Result<(), String> {
+unsafe fn check(readback: &ID3D12Resource, v: Vol, when: &str) -> Result<(), String> {
     let mut p = std::ptr::null_mut();
     readback.Map(0, None, Some(&mut p)).map_err(|x| x.to_string())?;
-    let got = std::slice::from_raw_parts(p as *const u32, (W * H * 3) as usize).to_vec();
+    let got = std::slice::from_raw_parts(p as *const u32, (v.texels() * 3) as usize).to_vec();
     readback.Unmap(0, None);
     let mut bad = Vec::new();
-    for y in 0..H {
-        for x in 0..W {
-            let want = decode(word(x, y)).map(f32::to_bits);
-            let at = ((y * W + x) * 3) as usize;
-            if got[at..at + 3] != want {
-                bad.push(format!("({x}, {y}) word {:#010x}: got {:08x?}, want {want:08x?}", word(x, y), &got[at..at + 3]));
+    for z in 0..v.d {
+        for y in 0..v.h {
+            for x in 0..v.w {
+                let w = word_at(v, x, y, z);
+                let want = decode(w).map(f32::to_bits);
+                let at = (((z * v.h + y) * v.w + x) * 3) as usize;
+                if got[at..at + 3] != want {
+                    bad.push(format!("({x}, {y}, {z}) word {w:#010x}: got {:08x?}, want {want:08x?}", &got[at..at + 3]));
+                }
             }
         }
     }
     if !bad.is_empty() {
-        return Err(format!("{when}: {} of {} texels differ; first: {}", bad.len(), W * H, bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
+        return Err(format!("{when}: {} of {} texels differ; first: {}", bad.len(), v.texels(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
     }
     Ok(())
 }
@@ -175,14 +230,14 @@ unsafe fn buffer(dev: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D
 }
 
 /// One route: the texture made with its cast list, written as words, read as RGB9E5, compared.
-unsafe fn run(dev: &ID3D12Device, dev10: &ID3D12Device10, reserved: bool) -> Result<(), String> {
+unsafe fn run(dev: &ID3D12Device, dev10: &ID3D12Device10, v: Vol, reserved: bool) -> Result<(), String> {
     let e = |x: windows::core::Error| x.to_string();
     let casts = [DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP];
     let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: W as u64,
-        Height: H,
-        DepthOrArraySize: 1,
+        Dimension: if v.volume() { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
+        Width: v.w as u64,
+        Height: v.h,
+        DepthOrArraySize: v.d as u16,
         MipLevels: 1,
         Format: DXGI_FORMAT_R32_UINT,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -217,7 +272,7 @@ unsafe fn run(dev: &ID3D12Device, dev10: &ID3D12Device10, reserved: bool) -> Res
             Alignment: 0,
             Width: desc.Width,
             Height: desc.Height,
-            DepthOrArraySize: 1,
+            DepthOrArraySize: desc.DepthOrArraySize,
             MipLevels: 1,
             Format: desc.Format,
             SampleDesc: desc.SampleDesc,
@@ -241,25 +296,34 @@ unsafe fn run(dev: &ID3D12Device, dev10: &ID3D12Device10, reserved: bool) -> Res
     tq.ExecuteCommandLists(&[Some(settle.cast().map_err(e)?)]);
     tq.Signal(&fence, 1).map_err(e)?;
     queue.Wait(&fence, 1).map_err(e)?;
-    let bytes = (W * H * 12) as u64;
+    let bytes = (v.texels() * 12) as u64;
     let res = buffer(dev, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
     let readback = buffer(dev, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE)?;
 
     let heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default() }).map_err(e)?;
     let step = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
     let cpu = heap.GetCPUDescriptorHandleForHeapStart();
-    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_UINT, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } } };
+    let uav = if v.volume() {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_UINT, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: v.d } } }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_UINT, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } } }
+    };
     dev.CreateUnorderedAccessView(&tex, None::<&ID3D12Resource>, Some(&uav), cpu);
     let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        ViewDimension: if v.volume() { D3D12_SRV_DIMENSION_TEXTURE3D } else { D3D12_SRV_DIMENSION_TEXTURE2D },
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 } },
+        Anonymous: if v.volume() {
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MostDetailedMip: 0, MipLevels: 1, ResourceMinLODClamp: 0.0 } }
+        } else {
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 } }
+        },
     };
     dev.CreateShaderResourceView(&tex, Some(&srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step });
 
-    let write = super::super::dxc::compile(SRC, "write", "cs_6_6", &[])?;
-    let read = super::super::dxc::compile(SRC, "read", "cs_6_6", &[])?;
+    let code = src(v);
+    let write = super::super::dxc::compile(&code, "write", "cs_6_6", &[])?;
+    let read = super::super::dxc::compile(&code, "read", "cs_6_6", &[])?;
     let rs: ID3D12RootSignature = dev.CreateRootSignature(0, &write).map_err(|x| format!("root signature: {x}"))?;
     let pso = |cs: &[u8]| -> Result<ID3D12PipelineState, String> {
         dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: transmute_copy(&rs), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() }).map_err(|x| x.to_string())
@@ -278,11 +342,11 @@ unsafe fn run(dev: &ID3D12Device, dev10: &ID3D12Device10, reserved: bool) -> Res
     // (no barrier: the title has it in UNORDERED_ACCESS since it made it)
     bind();
     list.SetPipelineState(&pw);
-    list.Dispatch(W / 8, H / 8, 1);
+    list.Dispatch(v.w / 8, v.h / 8, v.d);
     move_tex(&list, &tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     bind();
     list.SetPipelineState(&pr);
-    list.Dispatch(W / 8, H / 8, 1);
+    list.Dispatch(v.w / 8, v.h / 8, v.d);
     list.ResourceBarrier(&[transition(&res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
     list.CopyResource(&readback, &res);
     list.Close().map_err(e)?;
@@ -290,7 +354,7 @@ unsafe fn run(dev: &ID3D12Device, dev10: &ID3D12Device10, reserved: bool) -> Res
     queue.Signal(&fence, 2).map_err(e)?;
     crate::gpu::fence::wait(&fence, 2, dev, None, 10_000).map_err(|x| format!("{x}"))?;
 
-    check(&readback, "the first submission")?;
+    check(&readback, v, "the first submission")?;
 
     // later submissions: the texture read with no barrier in the read state the last one left it
     // in; in the first of them also written again and moved back to that state
@@ -304,12 +368,12 @@ unsafe fn run(dev: &ID3D12Device, dev10: &ID3D12Device10, reserved: bool) -> Res
         list.ResourceBarrier(&[transition(&res, D3D12_RESOURCE_STATE_COMMON, ua)]);
         bind();
         list.SetPipelineState(&pr);
-        list.Dispatch(W / 8, H / 8, 1);
+        list.Dispatch(v.w / 8, v.h / 8, v.d);
         if round == 0 {
             move_tex(&list, &tex, nps, ua);
             bind();
             list.SetPipelineState(&pw);
-            list.Dispatch(W / 8, H / 8, 1);
+            list.Dispatch(v.w / 8, v.h / 8, v.d);
             move_tex(&list, &tex, ua, nps);
         }
         list.ResourceBarrier(&[transition(&res, ua, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -318,7 +382,7 @@ unsafe fn run(dev: &ID3D12Device, dev10: &ID3D12Device10, reserved: bool) -> Res
         queue.ExecuteCommandLists(&[Some(list.cast().map_err(e)?)]);
         queue.Signal(&fence, 3 + round).map_err(e)?;
         crate::gpu::fence::wait(&fence, 3 + round, dev, None, 10_000).map_err(|x| format!("{x}"))?;
-        check(&readback, &format!("submission {}, read with no barrier", 2 + round))?;
+        check(&readback, v, &format!("submission {}, read with no barrier", 2 + round))?;
     }
     Ok(())
 }
