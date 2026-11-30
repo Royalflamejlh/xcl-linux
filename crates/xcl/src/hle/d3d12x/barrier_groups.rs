@@ -13,7 +13,7 @@
 //! goes (`list_x::resource_barrier_x`). A layout says where a texture is; the access bits only
 //! say which uses the title makes of it there, so the states come from the layouts. A barrier to
 //! the undefined layout (the title is done with what the texture holds) moves nothing; one from
-//! it starts at the state the texture was last moved to here. Buffer and global barriers have no
+//! it starts at the state the texture was last moved to here, or else the state it was made in. Buffer and global barriers have no
 //! layout: the UAV barrier `list_x::uav_barrier_x` sends stands for them.
 //!
 //! `XCL_BARRIER_GROUPS=0` turns the transitions off (the UAV barrier stays).
@@ -272,6 +272,25 @@ struct Tracked {
 
 /// The per-plane state each texture was last moved to by a barrier group (the title's recording order).
 static LAST: Sharded<Tracked> = Sharded::new();
+/// The PC state a texture was made in, while no barrier group has moved it (`LAST` then wins):
+/// where a barrier from the undefined layout starts. A legacy transition of all its
+/// subresources moves it; one of some of them leaves it unknown.
+static CREATED: Sharded<u32> = Sharded::new();
+
+/// `res` was made in the PC state `state` (`depth_uav::note_created`'s callers). Noted only once
+/// the title has used barrier groups, so that `forget` (gated the same way) drops every entry.
+pub(super) fn note_created(res: usize, state: u32) {
+    if res != 0 && COUNTS[0].load(Ordering::Relaxed) != 0 {
+        LAST.remove(res);
+        CREATED.insert(res, state);
+    }
+}
+
+/// Where a barrier from the undefined layout starts for each plane: the state a barrier group
+/// last moved the texture to, else the state it was made in, else unknown (nothing is sent).
+fn start_states(last: Option<PlaneStates>, created: Option<u32>) -> PlaneStates {
+    last.unwrap_or_else(|| created.map_or([None, None], |s| [Some(s), Some(s)]))
+}
 /// Texture barriers read, and transitions made of them.
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -281,7 +300,16 @@ pub(super) fn note_legacy_state(res: usize, sub: u32, after: u32) {
     if COUNTS[0].load(Ordering::Relaxed) == 0 {
         return;
     }
-    let Some(mut cur) = LAST.get(res) else { return };
+    let Some(mut cur) = LAST.get(res) else {
+        if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+            if CREATED.contains(res) {
+                CREATED.insert(res, after);
+            }
+        } else {
+            CREATED.remove(res);
+        }
+        return;
+    };
     if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
         cur.states[0] = Some(after);
         if cur.states[1].is_some() {
@@ -300,6 +328,7 @@ pub(super) fn note_legacy_state(res: usize, sub: u32, after: u32) {
 pub(super) fn forget(res: usize) {
     if COUNTS[0].load(Ordering::Relaxed) != 0 {
         LAST.remove(res);
+        CREATED.remove(res);
     }
 }
 
@@ -393,7 +422,7 @@ pub(super) unsafe fn transitions(n: u32, groups: *const c_void, direct: bool) ->
             }
             Some((depth, d.MipLevels as u32, array, planes))
         },
-        &mut |res| LAST.get(res).map_or([None, None], |t| t.states),
+        &mut |res| start_states(LAST.get(res).map(|t| t.states), CREATED.get(res)),
         &mut |res, plane, state, stride| {
             let mut cur = LAST.get(res).unwrap_or_default();
             cur.states[plane] = Some(state);
@@ -573,6 +602,28 @@ mod tests {
         // a texture first seen leaving for the undefined layout is where it says it was
         assert_eq!(run(&[t(0xC, (6, UNDEFINED), (0x80, NO_ACCESS))], &mut last), []);
         assert_eq!(last.get(&0xC), Some(&[Some(SHADER_RESOURCE), None]));
+    }
+
+    #[test]
+    fn a_new_texture_leaves_the_undefined_layout_from_the_state_it_was_made_in() {
+        // (#3489) the state a barrier group moved it to wins, then the creation state, else none
+        assert_eq!(start_states(Some([Some(RENDER_TARGET), None]), Some(0)), [Some(RENDER_TARGET), None]);
+        assert_eq!(start_states(None, Some(0)), [Some(0), Some(0)]);
+        assert_eq!(start_states(None, None), [None, None]);
+
+        // a render target made in COMMON: drawn into after UNDEFINED -> RENDER_TARGET, so the PC
+        // texture must leave COMMON first
+        let mut last = std::collections::HashMap::from([(0xB, start_states(None, Some(0)))]);
+        assert_eq!(run(&[t(0xB, (UNDEFINED, 2), (NO_ACCESS, 0x8))], &mut last), [(0xB, ALL, 0, RENDER_TARGET, 0)]);
+        // and the title's next barrier starts from where it now is
+        assert_eq!(run(&[t(0xB, (2, 6), (0x8, 0x80))], &mut last), [(0xB, ALL, RENDER_TARGET, SHADER_RESOURCE, 0)]);
+
+        // a depth-stencil buffer made in COMMON: both planes leave it for DEPTH_WRITE
+        let mut last = std::collections::HashMap::from([(0xD, start_states(None, Some(0)))]);
+        assert_eq!(run(&[t(0xD, (UNDEFINED, 4), (NO_ACCESS, 0x20))], &mut last), [(0xD, ALL, 0, DEPTH_WRITE, 0)]);
+        // made where the barrier goes: nothing to send
+        let mut last = std::collections::HashMap::from([(0xB, start_states(None, Some(RENDER_TARGET)))]);
+        assert_eq!(run(&[t(0xB, (UNDEFINED, 2), (NO_ACCESS, 0x8))], &mut last), []);
     }
 
     #[test]
