@@ -17,7 +17,7 @@ pub(super) enum Flow {
 }
 
 pub(super) struct Em {
-    /// whole-wave reductions (`wave32_reductions`)
+    /// whole-wave reductions (`graphics_reductions`)
     pub reductions: super::Reductions,
     opt: Options,
     out: String,
@@ -46,10 +46,9 @@ pub(super) struct Em {
     /// split wave64 (`x64`): words one exchange carries (1: masks and lane reads, up to 16:
     /// coherent scalar loads, 32: `ds_bpermute`)
     x64_words: usize,
-    /// split wave64 and pixel shaders: pc → SGPRs whose whole value may be read after that
-    /// instruction (`x64_masks`); a mask written to none of them is only read lane by lane
-    /// (split: stays in its half, no exchange; pixel: no quad reads for the helper lanes)
-    pub mask_whole_live: BTreeMap<u64, u128>,
+    /// Mask-producing instruction PC and starting SGPR destinations that require
+    /// full reconstruction (split-wave exchange or pixel helper quad reads).
+    pub full_mask_destinations: BTreeMap<u64, u128>,
     /// wave64 VS / PS on a GPU with 32-lane waves only: what the console's lanes 32..63 hold
     /// where the program reads them (`upper_lanes`), used when the wave has 32 lanes
     pub upper: Option<super::upper_lanes::UpperLanes>,
@@ -57,6 +56,8 @@ pub(super) struct Em {
     cur_pc: u64,
     /// MIMG instruction address → its sampler's S# when the code builds it from constants
     pub static_ss: BTreeMap<u64, [u32; 4]>,
+    /// loops emitted so far with a pass count of their own (`loop_guard`)
+    loop_ids: u32,
     /// the static samplers sampled with: (S#, comparison), in register order
     pub static_used: Vec<([u32; 4], bool)>,
     /// highest VGPR the program references (v_movrel* ranges)
@@ -72,10 +73,15 @@ pub(super) struct Em {
     /// LDS arrival barrier (`xcl_s_barrier`) so RDNA2 early `s_endpgm`, `LOOP_GUARD` exits,
     /// or split-wave64 desyncs cannot permanently hang an NVIDIA SM at `bar.sync`.
     safe_barrier: bool,
+    /// any console group barrier; with LDS, this excludes cross-wave-local remapping
+    has_s_barrier: bool,
     /// the T# SGPRs of the program's image stores and atomics (`image_write_srsrcs`)
     img_writes: Vec<u64>,
     /// compute program needs `globallycoherent` on flat memory windows (`needs_coherent_mem`)
     pub coherent_mem: bool,
+    /// the program writes LDS (`writes_lds`): in the split wave64 form its LDS reads and
+    /// atomics keep the console wave's order (`xcl_x_lw`)
+    pub writes_lds: bool,
 }
 
 /// The T# SGPRs (SRSRC) of a program's image stores and atomics, at most 16, sorted. An
@@ -613,10 +619,11 @@ impl Em {
             uses_lds: false,
             uses_scratch: false,
             x64_words: 1,
-            mask_whole_live: BTreeMap::new(),
+            full_mask_destinations: BTreeMap::new(),
             upper: None,
             cur_pc: 0,
             static_ss: BTreeMap::new(),
+            loop_ids: 0,
             static_used: Vec::new(),
             max_vgpr: 0,
             has_f16_round_op: false,
@@ -624,8 +631,10 @@ impl Em {
             dynamic_f16_rm: false,
             track_frexp_denorm: false,
             safe_barrier: false,
+            has_s_barrier: false,
             img_writes: Vec::new(),
             coherent_mem: false,
+            writes_lds: false,
         }
     }
 
@@ -689,9 +698,10 @@ impl Em {
             }
         }
         self.dynamic_f16_rm = writes_nonzero_dp && self.has_f16_round_op && !self.has_f64_round_op;
+        self.has_s_barrier = has_s_barrier;
         self.safe_barrier = has_s_barrier
             && self.compute_or_mesh_hw_waves().is_some_and(|w| w > 1)
-            && std::env::var("XCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0");
+            && safe_barrier_wanted();
     }
 
     pub fn take(&mut self) -> String {
@@ -716,6 +726,12 @@ impl Em {
     /// docs/wave64-on-wave32.md).
     fn x64(&self) -> bool {
         self.opt.wave64 && self.opt.split_wave64 && matches!(self.opt.mode, Mode::Kernel | Mode::Compute(_) | Mode::Mesh(_) | Mode::Geometry(_))
+    }
+
+    /// An upper-lane spill shadow may need to distinguish a present native lane from a lane
+    /// that the PC wave did not launch.
+    fn upper_presence(&self) -> bool {
+        self.upper.as_ref().is_some_and(|u| u.shadows.iter().any(|&(_, l)| l >= 32))
     }
 
     /// `ballot` of the program's wave (both halves' words in the split form, the helper lanes'
@@ -971,7 +987,7 @@ impl Em {
         // lane (the half's own word, the lane's own bit are enough), that goes nowhere, or that
         // is 0 in every lane anyway
         let local = match *dst {
-            Dst::S(n) => n < 126 && self.mask_whole_live.get(&self.cur_pc).is_some_and(|live| live & (3u128 << n) == 0),
+            Dst::S(n) => n < 126 && self.full_mask_destinations.get(&self.cur_pc).is_some_and(|live| live & (1u128 << n) == 0),
             Dst::Null => true,
             Dst::V(_) => false,
         };
@@ -1015,14 +1031,21 @@ impl Em {
         let mut flow = Flow::Next;
         let mut i = 0;
         while i < block.len() {
+            let emitted_from = self.out.len();
             if self.x64() {
                 if let Some(consumed) = self.try_emit_x64_reduction_tail(&block[i..]) {
                     i += consumed;
+                    self.x64_fail_closed_since(emitted_from);
                     continue;
                 }
             }
             let next = block.get(i + 1).map(|n| n.pc).unwrap_or(end);
             flow = self.inst(&block[i], next);
+            // A counter-paired half that timed out must not continue with the helper's
+            // placeholder value: later stores would turn a synchronization failure into
+            // plausible but undefined game output. The other half either returns here too
+            // or times out at the same exchange.
+            self.x64_fail_closed_since(emitted_from);
             if !matches!(flow, Flow::Next) {
                 break;
             }
@@ -1315,13 +1338,18 @@ impl Em {
                 } else if matches!(self.opt.mode, Mode::Kernel | Mode::Geometry(_)) {
                     self.line("GroupMemoryBarrierWithGroupSync();");
                 }
+                // split wave64: both halves made their LDS writes before the barrier (a half
+                // without a partner has nothing to wait for)
+                if self.x64() && self.writes_lds {
+                    self.line("xcl_x_lw = 0u;");
+                }
                 Flow::Next
             }
             "s_sendmsg" if matches!(self.opt.mode, Mode::Geometry(_)) => {
-                // MSG_GS (2): op 1 cut, 2 emit, 3 emit + cut (stream 0); GS_DONE (3) – nothing to do
+                // MSG_GS (2) and MSG_GS_DONE (3): op 1 cut, 2 emit, 3 emit + cut (stream 0); the rest: nothing
                 let simm = rdna2::field_value(d.enc, &d.words, "SIMM16").unwrap_or(0);
                 let (msg, op, stream) = (simm & 0xF, (simm >> 4) & 3, (simm >> 8) & 3);
-                if let (2, 0, Mode::Geometry(g)) = (msg, stream, &self.opt.mode) {
+                if let (2 | 3, 0, Mode::Geometry(g)) = (msg, stream, &self.opt.mode) {
                     let maxt = g.max_vertex_count.saturating_sub(2).max(1);
                     let act = self.act();
                     if op & 2 != 0 {
@@ -1597,9 +1625,11 @@ impl Em {
             return Err("indirect branch");
         }
         if name == "s_getpc_b64" {
-            // the code region is addressed from 0 in this model
+            // the code region is addressed from 0 in this model – with constant data after the
+            // program and several memory windows, above them all (`rodata_loader`)
             let pc = d.pc + d.len as u64;
-            self.write64(&dst, &hex(pc as u32), "0u");
+            let hi = if self.opt.rodata.is_empty() || self.opt.mem_windows <= 1 { "0u".to_string() } else { hex(super::CODE_ADDRESS_HI) };
+            self.write64(&dst, &hex(pc as u32), &hi);
             return Ok(());
         }
         if matches!(name, "s_bitset0_b64" | "s_bitset1_b64") {
@@ -1963,18 +1993,20 @@ impl Em {
             } else {
                 self.line(&format!("uint {t}_a = ({b} + {} + {soff}) & ~3u;", hex(imm)));
             }
+            // (with constant data in the code, which `s_load` reads too: `rodata_loader`)
+            let load = if self.opt.rodata.is_empty() { "mem.Load" } else { "xcl_gload" };
             match count {
                 1 => {
-                    self.line(&format!("uint {t}_0 = mem.Load({t}_a);"));
+                    self.line(&format!("uint {t}_0 = {load}({t}_a);"));
                     vals.push(format!("{t}_0"));
                 }
                 2 => {
-                    self.line(&format!("uint2 {t}_g0 = mem.Load2({t}_a);"));
+                    self.line(&format!("uint2 {t}_g0 = {load}2({t}_a);"));
                     vals.extend([format!("{t}_g0.x"), format!("{t}_g0.y")]);
                 }
                 _ => {
                     for g in 0..count / 4 {
-                        self.line(&format!("uint4 {t}_g{g} = mem.Load4({t}_a + {}u);", 16 * g));
+                        self.line(&format!("uint4 {t}_g{g} = {load}4({t}_a + {}u);", 16 * g));
                         vals.extend(["x", "y", "z", "w"].iter().map(|c| format!("{t}_g{g}.{c}")));
                     }
                 }
@@ -2213,7 +2245,8 @@ impl Em {
                 if let Some((_, components, high)) = d16_format {
                     let half = |component: u64| {
                         let selected = format!("dst_sel({t}_c, ({d3} >> {}u) & 7u, {t}_int)", 3 * component);
-                        format!("select({t}_int, {selected} & 0xFFFFu, f32tof16(asfloat({selected})))")
+                        let sel = format!("(({d3} >> {}u) & 7u)", 3 * component);
+                        format!("select({t}_int, {selected} & 0xFFFFu, d16_fmt({selected}, {sel}, {t}_info))")
                     };
                     let mut assigns = Vec::new();
                     if high {
@@ -2378,7 +2411,7 @@ impl Em {
             (Mode::Mesh(_), 12) => {
                 for c in 0..4 {
                     if enabled(c) {
-                        st.push(format!("res.Store((xcl_vtx + {c}u) * 4u, {});", Self::exp_comp(srcs, compr, c)));
+                        st.push(format!("if (xcl_vok) res.Store((xcl_vtx + {c}u) * 4u, {});", Self::exp_comp(srcs, compr, c)));
                     }
                 }
             }
@@ -2395,12 +2428,12 @@ impl Em {
                 for j in at {
                     for c in 0..4 {
                         if enabled(c) {
-                            st.push(format!("res.Store((xcl_vtx + {}u) * 4u, {});", 4 * (j + 1) + c, Self::exp_comp(srcs, compr, c)));
+                            st.push(format!("if (xcl_vok) res.Store((xcl_vtx + {}u) * 4u, {});", 4 * (j + 1) + c, Self::exp_comp(srcs, compr, c)));
                         }
                     }
                 }
             }
-            (Mode::Mesh(_), 20) => st.push(format!("res.Store(xcl_prm * 4u, {});", srcs[0])),
+            (Mode::Mesh(_), 20) => st.push(format!("if (xcl_pok) res.Store(xcl_prm * 4u, {});", srcs[0])),
             (Mode::Mesh(_), 9) => {}
             _ => return Err("export target"),
         }
@@ -2477,7 +2510,8 @@ impl Em {
     /// (UAV at +1); FORMAT (word 1 [28:20]) selects the typed view (float/uint/sint).
     /// Sampler descriptors (S#, 4 dwords) hold the sampler heap index in BORDER_COLOR_PTR
     /// (word 3 [11:0]). Address layout with A16 (16-bit bias/coordinates/lod, 32-bit offset,
-    /// compare and gradients) as in AnyPS5's `componentShape` (GPL-2.0, ported 2026-11-20).
+    /// compare and gradients) as AnyPS5's `componentShape` describes it (read
+    /// as a reference for the hardware behaviour; no code taken).
     /// `float3 {t}_o{sfx}`: an MIMG texel offset (`o`, three 6-bit signed fields) in the texture
     /// coordinates of mip `level` – offset / that level's size (array layers do not move).
     fn texel_offset(&mut self, t: &str, dim: u64, o: &str, level: &str, sfx: &str) {
@@ -2540,19 +2574,25 @@ impl Em {
                     format!("float3({}, {}, {})", fl(self, k + 7), fl(self, k + 8), fl(self, k + 9)),
                 )
             };
-            let (d0, d1) = (self.sreg(srsrc), self.sreg(srsrc + 1));
+            let (d0, d1, d3) = (self.sreg(srsrc), self.sreg(srsrc + 1), self.sreg(srsrc + 3));
             let a = self.t();
             let t = self.t();
             let act = self.act();
             // descriptor: 48-bit base address in 256-byte units (word 0 + word 1 [7:0]),
-            // box sorting = word 1 bit 31; node offset is 32-bit (bvh) or 64-bit (bvh64) in 8-byte units
+            // box grow ULPs = word 1 [30:23], box sorting = word 1 bit 31,
+            // triangle return mode = word 3 bit 24 (bit 120); node offset is 32-bit (bvh) or 64-bit (bvh64) in 8-byte units
             let off = match node_hi {
                 Some(hi) => format!("((((uint64_t){hi} << 32) | (uint64_t)({node} & ~7u)) << 3)"),
                 None => format!("((uint64_t)({node} & ~7u) << 3)"),
             };
             self.line(&format!("uint64_t {a} = ((((uint64_t)({d1} & 0xFFu) << 32) | (uint64_t){d0}) << 8) + {off};"));
             self.window_read(&format!("(uint)({a} >> 32)"));
-            self.line(&format!("uint4 {t} = bvh_intersect({node} & 7u, (uint){a}, {extent}, {origin}, {dir}, {inv}, ({d1} >> 31) != 0u);"));
+            let intersect = format!("bvh_intersect({node} & 7u, (uint){a}, {extent}, {origin}, {dir}, {inv}, ({d1} >> 31) != 0u, ({d1} >> 23) & 0xFFu, (({d3} >> 24) & 1u) != 0u)");
+            if self.opt.mem_windows > 1 {
+                self.line(&format!("uint4 {t}; if (xcl_w < {}u) {{ {t} = {intersect}; }} else if (({node} & 7u) < 4u) {{ {t} = uint4(0x7f800000u, 0x3f800000u, 0u, 0u); }} else {{ {t} = 0xffffffffu; }}", self.opt.mem_windows));
+            } else {
+                self.line(&format!("uint4 {t} = {intersect};"));
+            }
             let st: Vec<String> = (0..4).map(|c| format!("{} = {t}.{};", self.vreg(vdata + c), ["x", "y", "z", "w"][c as usize])).collect();
             self.line(&format!("if ({act}) {{ {} }}", st.join(" ")));
             return Ok(());
@@ -3294,7 +3334,16 @@ impl Em {
             let curh = if hi { format!("({cur} >> 16)") } else { format!("({cur} & 0xFFFFu)") };
             Some(match name {
                 "v_pk_add_f16" => fr(format!("{} + {}", fh(0, hi), fh(1, hi))),
-                "v_pk_mul_f16" => fr(format!("{} * {}", fh(0, hi), fh(1, hi))),
+                "v_pk_mul_f16" => {
+                    let r = fr(format!("{} * {}", fh(0, hi), fh(1, hi)));
+                    if clamp {
+                        r
+                    } else {
+                        let neg_bits = if hi { neg_hi } else { neg };
+                        let flip = if (neg_bits & 1 != 0) ^ (neg_bits & 2 != 0) { "0x8000u" } else { "0u" };
+                        format!("f16_mul_zero_sign({r}, {a}, {b}, {flip})")
+                    }
+                }
                 "v_pk_fma_f16" => fr(format!("mad({}, {}, {})", fh(0, hi), fh(1, hi), fh(2, hi))),
                 "v_pk_fmac_f16" => fr(format!("mad({}, {}, f16tof32({curh}))", fh(0, hi), fh(1, hi))),
                 "v_pk_min_f16" => fr(format!("min({}, {})", fh(0, hi), fh(1, hi))),
@@ -3487,7 +3536,7 @@ impl Em {
 
     /// 16-bit VALU (f16 / u16 / i16 / b16): sources are the low halves (VOP3 op_sel picks the
     /// high half per source), results go to the low half (op_sel[3]: high half) and the other
-    /// half is preserved – AnyPS5 `write16Bits` (GPL-2.0, ported 2026-11-20).
+    /// half is preserved, as AnyPS5's `write16Bits` describes it (reference only; no code taken).
     fn valu16(&mut self, d: &Decoded, name: &str) -> Result<(), &'static str> {
         let (outs, ins) = Self::ops(d);
         let m = Self::mods(d);
@@ -3551,7 +3600,10 @@ impl Em {
             "v_add_f16" => fr(format!("{} + {}", fh(0), fh(1))),
             "v_sub_f16" => fr(format!("{} - {}", fh(0), fh(1))),
             "v_subrev_f16" => fr(format!("{} - {}", fh(1), fh(0))),
-            "v_mul_f16" => fr(format!("{} * {}", fh(0), fh(1))),
+            "v_mul_f16" => {
+                let r = fr(format!("{} * {}", fh(0), fh(1)));
+                if m.clamp { r } else { format!("f16_mul_zero_sign({r}, {}, {}, 0u)", hb(0), hb(1)) }
+            }
             "v_min_f16" => fr(format!("min({}, {})", fh(0), fh(1))),
             "v_max_f16" => fr(format!("max({}, {})", fh(0), fh(1))),
             "v_fma_f16" => fr(format!("mad({}, {}, {})", fh(0), fh(1), fh(2))),
@@ -3575,7 +3627,7 @@ impl Em {
             "v_fmac_f16" => fr(format!("mad({}, {}, f16tof32({curh}))", fh(0), fh(1))),
             "v_fmamk_f16" => fr(format!("mad({}, f16tof32({} & 0xFFFFu), {})", fh(0), u[1], fh(2))),
             "v_fmaak_f16" => fr(format!("mad({}, {}, f16tof32({} & 0xFFFFu))", fh(0), fh(1), u[2])),
-            "v_ldexp_f16" => fr(format!("ldexp({}, (float){})", fh(0), si(1))),
+            "v_ldexp_f16" => fr(format!("ldexp_f({}, {})", fh(0), si(1))),
             "v_rcp_f16" => fr(format!("rcp({})", fh(0))),
             "v_rsq_f16" => fr(format!("rsqrt({})", fh(0))),
             "v_sqrt_f16" => fr(format!("sqrt({})", fh(0))),
@@ -3858,6 +3910,8 @@ impl Em {
             "v_cvt_i32_f32" => format!("(uint)cvt_i32({})", fs(0)),
             "v_cvt_rpi_i32_f32" => format!("(uint)cvt_i32(floor({} + 0.5f))", fs(0)),
             "v_cvt_flr_i32_f32" => format!("(uint)cvt_i32(floor({}))", fs(0)),
+            // bits 3:0 as a signed 4-bit number, in sixteenths (-0.5 .. 0.4375); bits 31:4 ignored
+            "v_cvt_off_f32_i4" => fr(format!("(float)((int)({a} << 28) >> 28) * 0.0625f")),
             "v_cvt_f32_ubyte0" => fr(format!("(float)({a} & 0xFFu)")),
             "v_cvt_f32_ubyte1" => fr(format!("(float)(({a} >> 8) & 0xFFu)")),
             "v_cvt_f32_ubyte2" => fr(format!("(float)(({a} >> 16) & 0xFFu)")),
@@ -3940,6 +3994,7 @@ impl Em {
             "v_subrev_f32" => fr(format!("{} - {}", fs(1), fs(0))),
             "v_mul_f32" => fr(format!("{} * {}", fs(0), fs(1))),
             "v_mul_legacy_f32" => fr(format!("mul_legacy({}, {})", fs(0), fs(1))),
+            "v_mullit_f32" => fr(format!("mullit({}, {}, {})", fs(0), fs(1), fs(2))),
             "v_min_f32" => fr(format!("min({}, {})", fs(0), fs(1))),
             "v_max_f32" => fr(format!("max({}, {})", fs(0), fs(1))),
             "v_fmac_f32" => fr(format!("mad({}, {}, asfloat({cur}))", fs(0), fs(1))),
@@ -4094,17 +4149,18 @@ impl Em {
             }
             "v_readlane_b32" => {
                 let t = self.t();
-                // the end of a whole-wave reduction (`wave32_reductions`)
-                if let Some((seed, op)) = self.reductions.reads.get(&d.pc) {
-                    self.line(&format!("uint {t} = xcl_red_{op}(xcl_seed_{seed:x});"));
+                // the end of a compiler whole-wave reduction (`graphics_reductions`)
+                if let Some(red) = self.reductions.reads.get(&d.pc).copied() {
+                    let scope = if red.scope == super::ReductionScope::Whole64 { "64" } else { "" };
+                    self.line(&format!("uint {t} = xcl_red{scope}_{}(xcl_seed_{:x});", red.op, red.seed));
+                    self.write32(&Dst::V(red.accum), &t);
                     self.write32(&dst, &t);
                     return Ok(());
                 }
                 let rla = self.rla_uniform_fn();
                 let read = format!("{rla}({a}, {b} & {wmask}u)");
-                // wave64 VS / PS (`upper_lanes`): in a 32-lane wave, lanes 32..63 without a lane
-                // read; a spill slot < 32 from its shadow whatever the wave size (its lane may
-                // not have been launched)
+                // wave64 VS / PS (`upper_lanes`): replace absent upper lanes with known values;
+                // read a spill slot from its shadow when its physical lane was not launched
                 let slot = super::upper_lanes::slot(d);
                 match (self.upper.as_ref().and_then(|u| u.reads.get(&d.pc)).copied(), slot) {
                     (Some(Read::Const(c)), Some(_)) => self.line(&format!("uint {t} = {c:#010x}u; if (!xcl_hw32) {t} = {read};")),
@@ -4113,7 +4169,10 @@ impl Em {
                         self.line(&format!("{t} = select(and(xcl_hw32, ({b} & 63u) >= 32u), {c:#010x}u, {t});"));
                     }
                     (Some(Read::Shadow), Some((v, l))) if l < 32 => self.line(&format!("uint {t} = xcl_sh{v}_{l};")),
-                    (Some(Read::Shadow), Some((v, l))) => self.line(&format!("uint {t} = xcl_sh{v}_{l}; if (!xcl_hw32) {t} = {read};")),
+                    (Some(Read::Shadow), Some((v, l))) => {
+                        self.line(&format!("uint {t} = xcl_sh{v}_{l};"));
+                        self.line(&format!("if (lanebit_at(xcl_present.x, xcl_present.y, {l}u)) {t} = {read};"));
+                    }
                     _ => self.line(&format!("uint {t} = {read};")),
                 }
                 self.write32(&dst, &t);
@@ -4422,7 +4481,9 @@ impl Em {
                 st.push(format!("mem.Store(({t}_a + {}u) & ~3u, {v});", 4 * i));
             } else {
                 let v = self.vreg(f("VDST") + i);
-                st.push(format!("{v} = mem.Load(({t}_a + {}u) & ~3u);", 4 * i));
+                // (with constant data in the code: `rodata_loader`)
+                let load = if self.opt.rodata.is_empty() { "mem.Load" } else { "xcl_gload" };
+                st.push(format!("{v} = {load}(({t}_a + {}u) & ~3u);", 4 * i));
             }
         }
         self.line(&format!("if ({act}) {{ {} }}", st.join(" ")));
@@ -4566,6 +4627,33 @@ impl Em {
                 self.write32(&dst, &t);
                 return Ok(());
             }
+            // forward permute: each active lane sends DATA0 to lane ((ADDR + offset) >> 2) & 31
+            // of its own 32-lane half, in wave64 too: on RDNA2 it never crosses the halves
+            // (measured in native wave64 and wave32 on gfx1036, and in #925). Of several
+            // senders to one lane the highest wins; an active lane nobody sends to gets 0; no
+            // LDS memory is used. Each receiver looks at the 32 senders of its half in lane
+            // order, so the split wave64 form needs no exchange (`rla_half_fn`, as ds_swizzle).
+            // After #925 by @maximecmb.
+            "ds_permute_b32" => {
+                if self.opt.wave64 && self.opt.split_wave64 && matches!(self.opt.mode, Mode::Vertex(_) | Mode::Pixel(_)) {
+                    // a 32-lane wave stands for a console wave whose lanes 32..63 do not exist,
+                    // and `upper_lanes` does not model this instruction's writes to them
+                    return Err("ds_permute_b32 in a wave64 VS / PS that may run in 32-lane waves");
+                }
+                let (a, v) = (self.vreg(f("ADDR")), self.vreg(f("DATA0")));
+                let (el, eh) = (self.sreg(126), self.sreg(127));
+                let eh = if self.opt.wave64 { eh } else { "0u".into() };
+                let rla = self.rla_half_fn();
+                self.line(&format!("uint {t}_a = {a} + {off16}u;"));
+                self.line(&format!("uint {t} = 0u, {t}_h = lane_id & 0x20u;"));
+                self.line(&format!("[loop] for (uint {t}_k = 0u; {t}_k < 32u; {t}_k++) {{"));
+                self.line(&format!("    uint {t}_s = {t}_h | {t}_k, {t}_sa = {rla}({t}_a, {t}_s), {t}_sd = {rla}({v}, {t}_s);"));
+                self.line(&format!("    if (lanebit_at({el}, {eh}, {t}_s) && (({t}_sa >> 2) & 31u) == (lane_id & 31u)) {t} = {t}_sd;"));
+                self.line("}");
+                let dst = Dst::V(f("VDST"));
+                self.write32(&dst, &t);
+                return Ok(());
+            }
             _ => {}
         }
         if !matches!(self.opt.mode, Mode::Kernel | Mode::Mesh(_) | Mode::Geometry(_) | Mode::Compute(_)) {
@@ -4579,6 +4667,23 @@ impl Em {
         // GDS=1: the access goes to the global data share, a separate memory, not the group's LDS
         if f("GDS") != 0 {
             return Err("GDS");
+        }
+        // split wave64: the console runs a wave's LDS accesses in order for all 64 lanes, the
+        // halves do not – a read first meets the other half when either may have written LDS
+        // since they last met, a write when either may have read it (`xcl_x_lw`, the same in
+        // both: they run the same instructions; every meet clears it)
+        if self.x64() && self.writes_lds {
+            let (wait, set) = x64_lds_order(name);
+            if wait != 0 {
+                self.line(&format!("if ((xcl_x_lw & {wait}u) != 0u) xcl_x_meet();"));
+                // the access does not run after a rendezvous whose partner did not arrive
+                if self.x64_spin() {
+                    self.line(if self.safe_barrier { "if (xcl_x_dead) { xcl_s_barrier_exit(); return; }" } else { "if (xcl_x_dead) return;" });
+                }
+            }
+            if set != 0 {
+                self.line(&format!("xcl_x_lw |= {set}u;"));
+            }
         }
         // ADDTID forms have no ADDR VGPR: byte address = M0[15:0] + offset16 + 4 * lane_id.
         if matches!(name, "ds_write_addtid_b32" | "ds_read_addtid_b32") {
@@ -4758,12 +4863,47 @@ impl Em {
         }
     }
 
-    /// Split wave64: meet through bounded arrival counters (`XCL_X_SPIN 1`) by default so
-    /// divergent wave32 halves can never permanently deadlock a GPU SM at an unbounded
-    /// `GroupMemoryBarrierWithGroupSync()`. Set `XCL_WAVE64_SPIN=0` to force group barriers
-    /// for 1-wave64 groups.
+    /// Split-wave64 compute whose console waves share neither LDS nor a group barrier: groups per
+    /// console group, scaled dispatch dimension, and the one-wave hardware group shape.
+    pub(crate) fn remap(&self) -> Option<(u32, usize, [u32; 3])> {
+        if self.opt.no_remap || !self.x64() || self.uses_lds || self.has_s_barrier {
+            return None;
+        }
+        let Mode::Compute(cs) = &self.opt.mode else { return None };
+        let [x, y, z] = cs.threads;
+        let threads = x.checked_mul(y)?.checked_mul(z)?;
+        if x == 0 || threads <= 64 || threads % 64 != 0 {
+            return None;
+        }
+        if x >= 64 && x % 64 == 0 && y == 1 && z == 1 {
+            return Some((x / 64, 0, [64, 1, 1]));
+        }
+        if x <= 64 && 64 % x == 0 {
+            let rows = 64 / x;
+            if rows <= y && y % rows == 0 && z == 1 {
+                return Some((y / rows, 1, [x, rows, 1]));
+            }
+        }
+        None
+    }
+
+    fn x64_hw_threads(&self) -> u32 {
+        self.remap().map_or(self.x64_threads(), |_| 64)
+    }
+
+    /// Split wave64: how the halves meet (`XCL_X_SPIN`, `x64_spin_for`).
     fn x64_spin(&self) -> bool {
-        self.x64_threads() > 64 || std::env::var("XCL_WAVE64_SPIN").map_or(true, |v| v.trim() != "0")
+        x64_spin_for(self.x64_hw_threads(), std::env::var("XCL_WAVE64_SPIN").ok().as_deref())
+    }
+
+    /// Stop a counter-paired console wave after its partner failed to arrive. Multi-wave
+    /// compute/mesh groups must first leave the emulated safe barrier's live-wave count.
+    fn x64_fail_closed_since(&mut self, from: usize) {
+        let emitted = &self.out[from..];
+        let exchanged = ["xcl_x_meet(", "xcl_x_ballot(", "xcl_x_rla_uniform(", "xcl_x_rla_any("].iter().any(|s| emitted.contains(s));
+        if self.x64() && exchanged && self.x64_spin() {
+            self.line(if self.safe_barrier { "if (xcl_x_dead) { xcl_s_barrier_exit(); return; }" } else { "if (xcl_x_dead) return;" });
+        }
     }
 
     /// The console LDS block (`xcl_lds`) is declared before the split-wave64 prelude, which
@@ -4775,7 +4915,7 @@ impl Em {
 
     /// Storage and functions of the split wave64 form (`PRELUDE_X64`).
     fn x64_prelude(&self, h: &mut String) {
-        let threads = self.x64_threads();
+        let threads = self.x64_hw_threads();
         let waves = threads.div_ceil(64).max(1) as usize;
         let slot = self.x64_words;
         // slots (console wave, half, parity), the arrival counters (console wave, half), the
@@ -4820,6 +4960,19 @@ impl Em {
         h.push_str("    xcl_xn = XCL_X_THREADS > ((xcl_tid & ~31u) ^ 32u) ? min(32u, XCL_X_THREADS - ((xcl_tid & ~31u) ^ 32u)) : 0u;\n");
     }
 
+    /// What goes before a loop and at its top (`LOOP_GUARD`). In a compute program every entry
+    /// of a loop also has its own count of passes, `xcl_cap`: 65 536, or the share of
+    /// `DISPATCH_LOOP_PASSES` the dispatch gives a lane (`IO_LOOP_BUDGET`). A loop that runs
+    /// away alone ends there; loops inside one another keep the lane's whole budget.
+    pub fn loop_guard(&mut self) -> (String, String) {
+        if !matches!(self.opt.mode, Mode::Compute(_)) {
+            return (String::new(), super::LOOP_GUARD.to_string());
+        }
+        self.loop_ids += 1;
+        let n = format!("xcl_n{}", self.loop_ids);
+        (format!("uint {n}{LOOP_CAP_INIT}"), format!("if ({n} == 0u) break; {n}--; {}", super::LOOP_GUARD))
+    }
+
     pub fn finish(&self, body: &str) -> String {
         let mut h = String::new();
         h.push_str("// generated by XCL (RDNA2 -> HLSL), do not edit\n");
@@ -4845,12 +4998,18 @@ impl Em {
         } else {
             h.push_str(LOADX4_ONE_WINDOW);
         }
+        h.push_str(&rodata_loader(&self.opt.rodata, windows > 1));
         for (i, (_, cmp)) in self.static_used.iter().enumerate() {
             let k = self.opt.static_sampler_base as usize + i;
             let ty = if *cmp { "SamplerComparisonState" } else { "SamplerState" };
             let _ = writeln!(h, "{ty} xcl_ss{k} : register(s{k}, space1);");
         }
         h.push_str(PRELUDE);
+        if body.contains(LOOP_CAP_INIT) {
+            h.push_str("// loop passes one entry of a loop may run (`Em::loop_guard`)
+static uint xcl_cap = 1u << 16;
+");
+        }
         if matches!(self.opt.mode, Mode::Pixel(_)) {
             h.push_str(PRELUDE_PIXEL);
         }
@@ -4861,8 +5020,11 @@ impl Em {
             self.x64_prelude(&mut h);
         }
         if let Some(u) = &self.upper {
-            // wave64 VS / PS on a GPU with 32-lane waves only (`upper_lanes`)
-            h.push_str("// the wave has 32 lanes: it is a console wave whose lanes 32..63 are not populated\nstatic bool xcl_hw32 = false;\n");
+            // wave64 VS / PS missing-lane values (`upper_lanes`)
+            h.push_str("static bool xcl_hw32 = false;\n");
+            if self.upper_presence() {
+                h.push_str("static uint2 xcl_present = uint2(0u, 0u); // physical lanes (PS: whole live quads)\n");
+            }
             for (v, l) in &u.shadows {
                 let _ = writeln!(h, "static uint xcl_sh{v}_{l} = 0u; // v_writelane slot: v{v} lane {l}");
             }
@@ -4952,6 +5114,9 @@ impl Em {
                 if self.upper.is_some() {
                     h.push_str("    xcl_hw32 = WaveGetLaneCount() < 64u;\n");
                 }
+                if self.upper_presence() {
+                    h.push_str("    xcl_present = ballot(true);\n");
+                }
                 load_sgprs(&mut h);
                 h.push_str("    uint scc = 0u;\n    { uint2 e0 = ballot(true); exec_lo = e0.x; exec_hi = e0.y; }\n");
                 for &v in &self.vgprs {
@@ -4982,6 +5147,8 @@ impl Em {
                     h.push_str("groupshared uint xcl_lds[8192]; // D3D12 limit: 32 KB (the console allows 64 KB)\n");
                 }
                 let [x, y, z] = cs.threads;
+                let remap = self.remap();
+                let [nx, ny, nz] = remap.map_or([x, y, z], |(_, _, hw)| hw);
                 // split wave64: the same group in hardware wave32s (a console wave = two of them)
                 let hw_lanes = if self.x64() { 32 } else { lanes };
                 // 2-D / 3-D groups: the PC driver need not form its waves from consecutive
@@ -5002,12 +5169,16 @@ impl Em {
                 self.safe_barrier_prelude(&mut h);
                 let _ = writeln!(
                     h,
-                    "[WaveSize({hw_lanes})]\n[numthreads({x}, {y}, {z})]\nvoid main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)\n{{"
+                    "[WaveSize({hw_lanes})]\n[numthreads({nx}, {ny}, {nz})]\nvoid main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)\n{{"
                 );
                 if self.safe_barrier {
                     h.push_str("    xcl_s_barrier_init(gi);\n");
                 }
-                if self.x64() {
+                if let Some((ratio, dim, _)) = remap {
+                    let d = ["x", "y", "z"][dim];
+                    h.push_str("    uint xcl_local = xcl_x_thread(gi);\n    lane_id = xcl_local & 63u;\n    xcl_half = (xcl_local >> 5) & 1u;\n    xcl_cw = 0u;\n    xcl_xn = XCL_X_THREADS > ((xcl_local & ~31u) ^ 32u) ? min(32u, XCL_X_THREADS - ((xcl_local & ~31u) ^ 32u)) : 0u;\n");
+                    let _ = writeln!(h, "    uint xcl_tid = (gid.{d} % {ratio}u) * 64u + xcl_local;\n    gtid = uint3(xcl_tid % {x}u, (xcl_tid / {x}u) % {y}u, xcl_tid / {}u);\n    gi = xcl_tid;", x * y);
+                } else if self.x64() {
                     // the console thread's ids (`xcl_x_thread`), not this hardware thread's
                     self.x64_entry(&mut h);
                     let _ = writeln!(h, "    gtid = uint3(xcl_tid % {x}u, (xcl_tid / {x}u) % {y}u, xcl_tid / {}u);\n    gi = xcl_tid;", x * y);
@@ -5023,12 +5194,37 @@ impl Em {
                     h.push_str("    lane_id = WaveGetLaneIndex();\n");
                 }
                 load_sgprs(&mut h);
+                // a folded dispatch (`IO_GROUP_LIMIT`): the console's group in X, the groups
+                // past its count left out (the whole group returns)
+                let _ = writeln!(
+                    h,
+                    "    uint3 xcl_gid = gid;\n    {{\n        uint xcl_gl = io.Load({}u);\n        if (xcl_gl != 0u) {{\n            uint xcl_f = gid.x + gid.y * {}u;\n            if (xcl_f >= xcl_gl) return;\n            xcl_gid = uint3(xcl_f, 0u, gid.z);\n        }}\n    }}",
+                    super::IO_GROUP_LIMIT * 4,
+                    super::FOLD_X
+                );
+                // a program with a loop: the dispatch's share of loop passes for a group
+                // (`IO_LOOP_BUDGET`, 0 = not known) among its threads
+                if body.contains(LOOP_CAP_INIT) {
+                    let _ = writeln!(
+                        h,
+                        "    {{ uint xcl_gb = io.Load({}u); if (xcl_gb != 0u) xcl_cap = clamp(xcl_gb / {}u, {}u, 1u << 16); }}",
+                        super::IO_LOOP_BUDGET * 4,
+                        x * y * z,
+                        super::DISPATCH_LOOP_PASSES_MIN
+                    );
+                }
                 // system SGPRs after the user data: enabled group ids, then TG_SIZE
                 let mut next = cs.user_sgprs as u64;
                 for (k, c) in ["x", "y", "z"].iter().enumerate() {
                     if cs.tgid[k] {
                         if sg.contains(&next) {
-                            let _ = writeln!(h, "    {} = gid.{c};", sname(next).unwrap());
+                            // the console's group: unfolded (`xcl_gid`), and of a wave-local
+                            // remap's hardware groups the one they share
+                            let div = match remap {
+                                Some((ratio, dim, _)) if ["x", "y", "z"][dim] == *c => format!(" / {ratio}u"),
+                                _ => String::new(),
+                            };
+                            let _ = writeln!(h, "    {} = xcl_gid.{c}{div};", sname(next).unwrap());
                         }
                         next += 1;
                     }
@@ -5037,7 +5233,39 @@ impl Em {
                     // waves in the group: a last, partial wave counts (96 threads: 2 of 64)
                     let _ = writeln!(h, "    {} = {}u | ((gi / {lanes}u) << 6);", sname(next).unwrap(), (x * y * z).div_ceil(lanes));
                 }
-                let _ = writeln!(h, "    uint scc = 0u;\n    {{ uint2 e0 = {}(true); exec_lo = e0.x; exec_hi = e0.y; }}", self.ballot_fn());
+                // a dispatch with thread dimensions (`IO_THREAD_LIMIT`): a lane whose thread
+                // (the console's group, unfolded, times the group size plus its thread in the
+                // group) is at or past an axis's count is not in EXEC, as the console never
+                // starts it. A count of 0 (no limit) less 1 passes every thread: one load and a
+                // compare an axis, no branch (so no split-wave exchange inside lane-divergent
+                // control flow), the same EXEC as before for every other dispatch. A wave-local
+                // remap's hardware groups share their console group (`gid / ratio` on its axis;
+                // `gtid` is already the console thread)
+                let (cg, group) = match remap {
+                    Some((ratio, dim, _)) => {
+                        let d = ["x", "y", "z"][dim];
+                        (format!("\n        uint3 xcl_cg = xcl_gid; xcl_cg.{d} = xcl_gid.{d} / {ratio}u;"), "xcl_cg")
+                    }
+                    None => (String::new(), "xcl_gid"),
+                };
+                let _ = writeln!(
+                    h,
+                    "    uint scc = 0u;\n    {{\n        uint3 xcl_tl = io.Load3({}u) - 1u;{cg}\n        uint2 e0 = {}(all({group} * uint3({x}u, {y}u, {z}u) + gtid <= xcl_tl));\n        exec_lo = e0.x; exec_hi = e0.y;\n    }}",
+                    super::IO_THREAD_LIMIT[0] * 4,
+                    self.ballot_fn()
+                );
+                // the entry ballot is an exchange of the split form: a pair whose partner did not
+                // arrive stops there (`x64_fail_closed_since`)
+                if self.x64() && self.x64_spin() {
+                    h.push_str(if self.safe_barrier { "    if (xcl_x_dead) { xcl_s_barrier_exit(); return; }\n" } else { "    if (xcl_x_dead) return;\n" });
+                }
+                // a wave with no thread left (past the count in a group of several waves) is one
+                // the console does not start: it leaves (from the early-exit-safe barrier too),
+                // but not where a plain group barrier would wait for it
+                if !body.contains("GroupMemoryBarrierWithGroupSync") {
+                    let leave = if self.safe_barrier { "xcl_s_barrier_exit(); " } else { "" };
+                    let _ = writeln!(h, "    if ((exec_lo | exec_hi) == 0u) {{ {leave}return; }}");
+                }
                 for &v in &self.vgprs {
                     let init = match v {
                         0 => "gtid.x",
@@ -5078,13 +5306,28 @@ impl Em {
                 let _ = writeln!(h, "    uint xcl_rec = gid.x * {}u;", ms.record_dwords());
                 let _ = writeln!(h, "    uint xcl_vtx = xcl_rec + {MESH_HEADER}u + xcl_slot * {}u;", ms.vert_dwords());
                 let _ = writeln!(h, "    uint xcl_prm = xcl_rec + {}u + xcl_slot;", MESH_HEADER + ms.max_vertices as usize * ms.vert_dwords());
+                // A record has room for `max_vertices` vertices and `max_primitives` primitives; a
+                // thread past either exports nothing (the console's hardware drops an export past
+                // what the program asked room for). `res` is a root UAV: nothing bounds a store
+                // there, and one past the last record of the buffer is a store to an unmapped
+                // address (a retail title's first frames with mesh programs lost the device to a
+                // shader's access to unmapped memory on five shader units at once).
+                let _ = writeln!(h, "    bool xcl_vok = xcl_slot < {}u;", ms.max_vertices);
+                let _ = writeln!(h, "    bool xcl_pok = xcl_slot < {}u;", ms.max_primitives);
                 load_sgprs(&mut h);
                 if sg.contains(&3) {
                     h.push_str("    s3 = (s3 & 0xF0FFFFFFu) | (xcl_wave << 24);\n");
                 }
                 let _ = writeln!(h, "    uint scc = 0u;\n    {{ uint2 e0 = {}(true); exec_lo = e0.x; exec_hi = e0.y; }}", self.ballot_fn());
+                if self.x64() && self.x64_spin() {
+                    h.push_str(if self.safe_barrier { "    if (xcl_x_dead) { xcl_s_barrier_exit(); return; }\n" } else { "    if (xcl_x_dead) return;\n" });
+                }
                 for &v in &self.vgprs {
-                    let init = if v == 5 { format!("gid.x * {t}u + xcl_slot") } else { "0u".into() };
+                    let init = if v == 5 {
+                        format!("(gid.x + io.Load({}u)) * {t}u + xcl_slot", super::IO_MESH_GROUP_BASE * 4)
+                    } else {
+                        "0u".into()
+                    };
                     let _ = writeln!(h, "    uint v{v} = {init};");
                 }
                 h.push_str(body);
@@ -5257,6 +5500,15 @@ impl Em {
                 if ps.input_ena >> 14 & 1 == 1 {
                     h.push_str("    uint xcl_cov : SV_Coverage;\n");
                 }
+                // the ancillary VGPR's sample index (Mesa, ac_nir_lower_intrinsics_to_args.c:
+                // load_sample_id is ancillary bits [11:8]); SV_SampleIndex makes the PS run per
+                // sample, so only when the console's signature has it. Its render-target array
+                // index ([28:16]) stays 0: SV_RenderTargetArrayIndex links to an output of the
+                // stage before, which the translated VS / GS do not write
+                let si = ps.input_ena >> 13 & 1 == 1 && ps.inputs.iter().any(|e| e.system_value == 10);
+                if si {
+                    h.push_str("    uint xcl_si : SV_SampleIndex;\n");
+                }
                 h.push_str("};\nstruct XclOut {\n");
                 for e in &ps.outputs {
                     match e.system_value {
@@ -5282,6 +5534,9 @@ impl Em {
                 if self.upper.is_some() {
                     h.push_str("    xcl_hw32 = WaveGetLaneCount() < 64u;\n");
                 }
+                if self.upper_presence() {
+                    h.push_str("    xcl_present = ballot_px(true);\n");
+                }
                 load_sgprs(&mut h);
                 h.push_str("    uint scc = 0u;\n    { uint2 e0 = ballot(true); exec_lo = e0.x; exec_hi = e0.y; }\n");
                 let sys = |bit: u32| ps_input_vgpr(ps.input_ena, bit);
@@ -5296,8 +5551,13 @@ impl Em {
                         "asuint(xi.xcl_pos.w)"
                     } else if Some(v) == sys(12) {
                         "asuint(xi.xcl_ff ? 1.0f : 0.0f)"
+                    } else if Some(v) == sys(13) && si {
+                        "((xi.xcl_si & 0xFu) << 8)"
                     } else if Some(v) == sys(14) {
                         "xi.xcl_cov"
+                    } else if Some(v) == sys(15) {
+                        // POS_FIXED_PT: integer pixel x in [15:0], y in [31:16] (Mesa: load_pixel_coord)
+                        "((uint)xi.xcl_pos.x & 0xFFFFu) | ((uint)xi.xcl_pos.y << 16)"
                     } else {
                         "0u"
                     };
@@ -5626,7 +5886,10 @@ fn rmw32(op: &str, at: &At, v: &str, v2: &str, old: &str, t: &str) -> Option<Str
     };
     Some(match op {
         "add" | "add_u32" => direct("InterlockedAdd", v),
-        "sub" | "sub_u32" => direct("InterlockedAdd", &format!("(0u - {v})")),
+        "sub" => direct("InterlockedAdd", &format!("(0u - {v})")),
+        // LDS: NVIDIA's Blackwell drivers refuse a pipeline (E_OUTOFMEMORY) with a group-shared
+        // add of a negated value. The wave op is always 0; it hides the negation from the driver
+        "sub_u32" => direct("InterlockedAdd", &format!("((0u - {v}) | WaveActiveBitOr(0u))")),
         "and" | "and_b32" => direct("InterlockedAnd", v),
         "or" | "or_b32" => direct("InterlockedOr", v),
         "xor" | "xor_b32" => direct("InterlockedXor", v),
@@ -5733,6 +5996,34 @@ fn float_minmax_mem(min: bool, x2: bool, a: &str, v: &str, old: &str, t: &str) -
 /// Placeholder where the memory window accessors go (after the `mem` declarations).
 const MEM_ACCESSORS_HERE: &str = "//XCL_MEM_ACCESSORS\n";
 
+/// `Options::rodata`: the program's constant data as an array of the shader, and the dword
+/// loads of `s_load` and FLAT / GLOBAL instructions that read it – a code address
+/// (`s_getpc_b64` plus the compiler's offset: `CODE_ADDRESS_HI` with several memory windows,
+/// the program's offset with one) inside one of the blocks gives the block's dword, any other
+/// address the memory's. Nothing without data.
+fn rodata_loader(rodata: &[(u32, Vec<u32>)], windows: bool) -> String {
+    let total: usize = rodata.iter().map(|b| b.1.len()).sum();
+    if total == 0 {
+        return String::new();
+    }
+    let words: Vec<String> = rodata.iter().flat_map(|b| b.1.iter()).map(|w| format!("0x{w:08X}u")).collect();
+    let mut s = format!("static const uint xcl_rodata[{total}] = {{ {} }};\nuint xcl_gload(uint a) {{\n", words.join(", "));
+    let w0 = if windows { format!("xcl_w == {:#X}u - xcl_uma_base && ", super::CODE_ADDRESS_HI) } else { String::new() };
+    let mut first = 0usize;
+    let mut inside = Vec::new();
+    for (at, block) in rodata.iter().filter(|b| !b.1.is_empty()) {
+        let _ = writeln!(s, "    [branch] if ({w0}a - {at}u < {}u) {{ return xcl_rodata[{first}u + ((a - {at}u) >> 2)]; }}", 4 * block.len());
+        inside.push(format!("a - {at}u < {}u", 4 * block.len()));
+        first += block.len();
+    }
+    s.push_str("    return mem.Load(a);\n}\n");
+    // several dwords from `a` (`s_load_dwordx2` and up): one look at the address for all of them
+    let inside = format!("{w0}({})", inside.join(" || "));
+    let _ = writeln!(s, "uint2 xcl_gload2(uint a) {{ [branch] if ({inside}) {{ return uint2(xcl_gload(a), xcl_gload(a + 4u)); }} return mem.Load2(a); }}");
+    let _ = writeln!(s, "uint4 xcl_gload4(uint a) {{ [branch] if ({inside}) {{ return uint4(xcl_gload(a), xcl_gload(a + 4u), xcl_gload(a + 8u), xcl_gload(a + 12u)); }} return mem.Load4(a); }}");
+    s
+}
+
 /// Four dwords at four addresses (scalar buffer loads with their bounds checks); with several
 /// windows `mem_accessors` defines it, with one switch for all four.
 const LOADX4_ONE_WINDOW: &str = "uint4 xcl_loadx4(uint4 a) { return uint4(mem.Load(a.x), mem.Load(a.y), mem.Load(a.z), mem.Load(a.w)); }\n";
@@ -5831,15 +6122,28 @@ fn method_switch(windows: u32, w: &str, ret: &str, name: &str, args: &str, def: 
 fn mem_accessors(windows: u32, heap: Option<&str>) -> String {
     let mut s = String::new();
     if let Some(coherent) = heap {
-        // one access: window k is descriptor MEM_HEAP_BASE + k; an `xcl_w` outside the windows
-        // does what the switch's `default` does
+        // Redirect ordinary out-of-window loads/stores to null raw UAVs without a divergent
+        // branch. Atomics keep the guard because their out parameter must be set to zero.
+        let buf = |nul: u32| format!(
+            "{{ bool xcl_o = xcl_w >= {windows}u; {coherent}RWByteAddressBuffer m = ResourceDescriptorHeap[NonUniformResourceIndex(select(xcl_o, {nul}u, {}u + xcl_w))]; ",
+            super::MEM_HEAP_BASE
+        );
         let _ = writeln!(s, "#define XCL_MW {coherent}RWByteAddressBuffer m = ResourceDescriptorHeap[NonUniformResourceIndex({}u + xcl_w)]", super::MEM_HEAP_BASE);
-        let _ = writeln!(s, "uint4 xcl_loadx4(uint4 a) {{ [branch] if (xcl_w >= {windows}u) {{ return uint4(0u, 0u, 0u, 0u); }} XCL_MW; return uint4(m.Load(a.x), m.Load(a.y), m.Load(a.z), m.Load(a.w)); }}");
+        let _ = writeln!(s, "uint4 xcl_loadx4(uint4 a) {}return uint4(m.Load(a.x), m.Load(a.y), m.Load(a.z), m.Load(a.w)); }}", buf(super::MEM_NULL_LOAD));
         for (ret, name, params, args, def) in mem_methods() {
-            let r = if ret == "void" { "" } else { "return " };
-            // (the switch's `break` leaves the accessor)
-            let outside = def.replace("break;", "return;");
-            let _ = writeln!(s, "{ret} xcl_m{name}({params}) {{ [branch] if (xcl_w >= {windows}u) {{ {outside} }} XCL_MW; {r}m.{name}({args}); }}");
+            if name.starts_with("Load") || name.starts_with("Store") {
+                let nul = if name.starts_with("Store") { super::MEM_NULL_STORE } else { super::MEM_NULL_LOAD };
+                let call = if name.starts_with("Store") {
+                    format!("m.{name}(a, {});", &args[3..])
+                } else {
+                    format!("return m.{name}(a);")
+                };
+                let _ = writeln!(s, "{ret} xcl_m{name}({params}) {}{}}}", buf(nul), call);
+            } else {
+                let r = if ret == "void" { "" } else { "return " };
+                let outside = def.replace("break;", "return;");
+                let _ = writeln!(s, "{ret} xcl_m{name}({params}) {{ [branch] if (xcl_w >= {windows}u) {{ {outside} }} XCL_MW; {r}m.{name}({args}); }}");
+            }
         }
         return s;
     }
@@ -5998,10 +6302,27 @@ uint fmt_comp(uint4 r, uint info, uint c) {
     return select(c >= n, select(c == 3u, select(isint, 1u, 0x3F800000u), 0u), res);
 }
 // image_bvh(64)_intersect_ray: type = node & 7, at = low 32 bits of base + (node & ~7) * 8.
-// box32 (5) / box16 (4): 4 child ids + boxes → hit children (closest first when sorting),
-// misses 0xFFFFFFFF; triangle (0..3): (t numerator, denominator, i, j numerators), miss t = inf;
+// box32 (5) / box16 (4): 4 child ids + boxes (expanded by `grow` ULPs) → hit children (closest first when sorting),
+// misses 0xFFFFFFFF; triangle (0..3): mode 1 = (t numerator, denominator, i, j numerators),
+// mode 0 = (t numerator, denominator, triangle_id + type, hit_status), miss t = inf;
+// NaN in origin/dir/inv/tmax or Inf in origin inactivates the ray;
 // instance / AABB nodes are left to the shader (all 0xFFFFFFFF).
-uint4 bvh_intersect(uint type, uint at, float tmax, float3 o, float3 d, float3 inv, bool sort) {
+float bvh_grow_hi(float x, uint g) {
+    uint u = asuint(x);
+    uint mag = u & 0x7FFFFFFFu;
+    if (g == 0u || mag >= 0x7F800000u) return x;
+    bool neg = (u & 0x80000000u) != 0u && mag != 0u;
+    uint res = neg ? (mag > g ? (0x80000000u | (mag - g)) : (g - mag)) : min(mag + g, 0x7F800000u);
+    return asfloat(res);
+}
+float bvh_grow_lo(float x, uint g) {
+    return g == 0u ? x : -bvh_grow_hi(-x, g);
+}
+uint4 bvh_intersect(uint type, uint at, float tmax, float3 o, float3 d, float3 inv, bool sort, uint grow, bool tri_ret) {
+    bool bad_ray = any(isnan(o)) || any(isinf(o)) || any(isnan(d)) || any(isnan(inv)) || isnan(tmax);
+    if (bad_ray) {
+        return type <= 3u ? uint4(0x7F800000u, asuint(1.0f), 0u, 0u) : uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    }
     if (type == 4u || type == 5u) {
         uint4 child = mem.Load4(at);
         float tn[4]; uint id[4];
@@ -6010,13 +6331,15 @@ uint4 bvh_intersect(uint type, uint at, float tmax, float3 o, float3 d, float3 i
             float3 mn, mx;
             if (type == 5u) { mn = asfloat(mem.Load3(at + 16u + 24u * k)); mx = asfloat(mem.Load3(at + 28u + 24u * k)); }
             else { uint3 h = mem.Load3(at + 16u + 12u * k); mn = float3(f16tof32(h.x), f16tof32(h.x >> 16), f16tof32(h.y)); mx = float3(f16tof32(h.y >> 16), f16tof32(h.z), f16tof32(h.z >> 16)); }
-            float3 t1 = (mn - o) * inv, t2 = (mx - o) * inv;
-            bool3 in_slab = and(o >= mn, o <= mx);
+            bool valid = and(child[k] != 0xFFFFFFFFu, all(mn <= mx));
+            float3 gmn = float3(bvh_grow_lo(mn.x, grow), bvh_grow_lo(mn.y, grow), bvh_grow_lo(mn.z, grow));
+            float3 gmx = float3(bvh_grow_hi(mx.x, grow), bvh_grow_hi(mx.y, grow), bvh_grow_hi(mx.z, grow));
+            float3 t1 = (gmn - o) * inv, t2 = (gmx - o) * inv;
+            bool3 in_slab = and(o >= gmn, o <= gmx);
             float3 lo = select(isinf(inv), select(in_slab, ninf, pinf), min(t1, t2));
             float3 hi = select(isinf(inv), select(in_slab, pinf, ninf), max(t1, t2));
             float a = max(max(lo.x, lo.y), lo.z);
             float b = min(min(hi.x, hi.y), hi.z);
-            bool valid = and(child[k] != 0xFFFFFFFFu, all(mn <= mx));
             bool hit = and(and(valid, a <= b), and(b >= 0.0f, a <= tmax));
             tn[k] = hit ? a : asfloat(0x7F800000u);
             id[k] = hit ? child[k] : 0xFFFFFFFFu;
@@ -6045,8 +6368,11 @@ uint4 bvh_intersect(uint type, uint at, float tmax, float3 o, float3 d, float3 i
         bool hit = det > 0.0f ? (i >= 0.0f && j >= 0.0f && i + j <= det) : (det < 0.0f && i <= 0.0f && j <= 0.0f && i + j >= det);
         // barycentrics back to the original vertex order: triangle id @60, per triangle I / J source
         uint4 bc = asuint(float4(det - i - j, i, j, 0.0f));
-        uint tid = mem.Load(at + 60u) >> (8u * type);
-        return hit ? uint4(asuint(t), asuint(det), pick4(bc, tid & 3u), pick4(bc, (tid >> 2) & 3u)) : uint4(0x7F800000u, asuint(1.0f), 0u, 0u);
+        uint tw = mem.Load(at + 60u);
+        uint tid = tw >> (8u * type);
+        uint w2 = tri_ret ? pick4(bc, tid & 3u) : (tw + type);
+        uint w3 = tri_ret ? pick4(bc, (tid >> 2) & 3u) : 1u;
+        return hit ? uint4(asuint(t), asuint(det), w2, w3) : uint4(0x7F800000u, asuint(1.0f), 0u, 0u);
     }
     return uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 }
@@ -6063,7 +6389,10 @@ uint fmt_encode(uint x, uint info, uint c) {
     float maxu = w >= 32u ? 4294967295.0f : (float)((1u << w) - 1u);
     float maxs = w >= 32u ? 2147483647.0f : (float)((1u << (w - 1u)) - 1u);
     if (ty == 0u) return (uint)round(saturate(f) * maxu);
-    if (ty == 1u) return (uint)(int)round((isnan(f) ? 0.0f : clamp(f, -1.0f, 1.0f)) * maxs);
+    // SNORM to nearest even, but a 2-bit component (+-1 / 0) rounds a half away from zero
+    // (RDNA2: 0.5 stores 1, -0.5 stores -1). Its magnitude is at most 1, so compare it with 0.5 directly:
+    // floor(abs(sn) + 0.5f) would store 1 for 0.49999997 (the f32 sum rounds to 1.0)
+    if (ty == 1u) { float sn = (isnan(f) ? 0.0f : clamp(f, -1.0f, 1.0f)) * maxs; return (uint)(int)(w == 2u ? (abs(sn) >= 0.5f ? (sn < 0.0f ? -1.0f : 1.0f) : 0.0f) : round(sn)); }
     if (ty == 2u) return (uint)f;
     if (ty == 3u) return (uint)(int)f;
     if (ty == 4u) return w >= 32u ? x : min(x, (1u << w) - 1u);
@@ -6092,8 +6421,83 @@ void st_bytes(uint a, uint4 r, uint n) {
     st_part(b, m << s, r.x << s);
     if (s != 0u && s + 8u * n > 32u) st_part(b + 4u, m >> (32u - s), r.x >> (32u - s));
 }
+// code / (2^w - 1) as f16, rounded once to nearest (RDNA2's D16 of UNORM / SNORM data): the
+// binary expansion repeats the w-bit code, so p (its first 32 bits) decides the rounding, and a
+// tie cannot happen. f32tof16 of the decoded f32 rounds twice, the second time toward zero.
+uint norm16_rep(uint y, uint w) {
+    uint d = (1u << w) - 1u;
+    if (y == 0u) return 0u;
+    if (y >= d) return 0x3C00u;
+    uint p = (uint)(((uint64_t)y << 32) / (uint64_t)d);
+    uint lz = 31u - firstbithigh(p);
+    int e = 14 - (int)lz;
+    if (e >= 1) { uint b = (p << lz) >> 20; return ((uint)(e - 1) << 10) + (b >> 1) + (b & 1u); }
+    return (p >> 8) + ((p >> 7) & 1u);
+}
+// a D16 format load's non-integer channel x (decoded f32 bits) of DST_SEL sel
+uint d16_fmt(uint x, uint sel, uint info) {
+    uint ty = (info >> 3) & 7u;
+    uint w = (info >> (8u + 6u * ((sel - 4u) & 3u))) & 63u;
+    if (ty > 1u || sel < 4u || w < 2u || w > 16u) return f16_rtz(asfloat(x));
+    float f = asfloat(x);
+    if (ty == 0u) return norm16_rep((uint)round(saturate(f) * (float)((1u << w) - 1u)), w);
+    uint h = norm16_rep((uint)round(min(abs(f), 1.0f) * (float)((1u << (w - 1u)) - 1u)), w - 1u);
+    return h | select(f < 0.0f, 0x8000u, 0u);
+}
 uint dst_sel(uint4 c, uint sel, bool isint) { return select(sel == 0u, 0u, select(sel == 1u, select(isint, 1u, 0x3F800000u), pick4(c, (sel - 4u) & 3u))); }
 "#;
+
+/// Split wave64: whether the halves of a hardware group of `threads` meet through bounded
+/// arrival counters (`XCL_X_SPIN 1`) rather than a group barrier. Several console waves per
+/// group (more than 64 threads) always use the counters: a group barrier would wait for the
+/// other console waves too, whose control flow may differ. A group of one console wave meets at
+/// a group barrier: its two halves are the whole group and take the same branches (on exchanged,
+/// wave-uniform state), so both reach every exchange, and the barrier costs a fraction of the
+/// counters (#1244). `XCL_WAVE64_SPIN` (`env`) set to anything but `0` forces the counters there
+/// too: a desynchronised pair then gives wrong output instead of hanging the dispatch.
+pub(super) fn x64_spin_for(threads: u32, env: Option<&str>) -> bool {
+    threads > 64 || env.is_some_and(|v| !v.trim().is_empty() && v.trim() != "0")
+}
+
+/// `xcl_x_lw` bits: LDS written, LDS read since the halves last met.
+pub(crate) const LDS_WROTE: u32 = 1;
+pub(crate) const LDS_READ: u32 = 2;
+
+/// Split wave64: how the LDS instruction `name` (lower case) keeps the console wave's order of
+/// LDS accesses across its halves (`xcl_x_lw`): (the bits after which it meets the other half
+/// first, the bits it sets). A load waits for the other half's earlier writes, a store for its
+/// earlier reads (on the console every lane reads before any lane of a later instruction
+/// writes), an atomic (and the `src2` forms, which read LDS too) for both; the cross-lane DS
+/// forms touch no LDS. A store does not wait for the other half's earlier stores.
+pub(crate) fn x64_lds_order(name: &str) -> (u32, u32) {
+    if matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32" | "ds_nop") || !name.starts_with("ds_") {
+        (0, 0)
+    } else if name.starts_with("ds_read") {
+        (LDS_WROTE, LDS_READ)
+    } else if name.starts_with("ds_write") && !name.contains("src2") {
+        (LDS_READ, LDS_WROTE)
+    } else {
+        (LDS_WROTE | LDS_READ, LDS_WROTE | LDS_READ)
+    }
+}
+
+/// Whether the program writes LDS (`x64_lds_order`): without that its split wave64 form
+/// needs no meet for the order of its LDS accesses.
+pub(crate) fn writes_lds(insts: &[Decoded]) -> bool {
+    insts.iter().any(|d| d.enc.name == "ENC_DS" && x64_lds_order(&d.inst.name.to_ascii_lowercase()).1 & LDS_WROTE != 0)
+}
+
+/// Whether the split wave64 form keeps the console wave's order of LDS accesses
+/// (`x64_lds_order`, both translators); `XCL_X_LDS_ORDER=0` leaves it out (the translated
+/// cache's identity tells the two apart).
+pub(crate) fn lds_order_wanted() -> bool {
+    lds_order_for(std::env::var("XCL_X_LDS_ORDER").ok().as_deref())
+}
+
+/// `lds_order_wanted` for the value `env` of `XCL_X_LDS_ORDER`: on unless it is `0`.
+pub(super) fn lds_order_for(env: Option<&str>) -> bool {
+    env.map_or(true, |v| v.trim() != "0")
+}
 
 /// A console wave64 as two hardware wave32 halves of one thread group (docs/wave64-on-wave32.md):
 /// per-lane code is unchanged, and the halves meet ("exchange") wherever a value has to be
@@ -6107,9 +6511,14 @@ const PRELUDE_X64: &str = r#"
 static uint xcl_cw = 0u;
 static uint xcl_xk = 0u;
 static uint xcl_xn = 0u;
-// the other half did not arrive in time (a desynchronised pair): no more exchanges, the
-// wave finishes with its own half's values instead of hanging the GPU
+static const uint XCL_X_FAIL = 0x80000000u;
+// the other half did not arrive in time (a desynchronised pair): the generated program
+// returns after the exchange instead of consuming a placeholder value
 static bool xcl_x_dead = false;
+// LDS written (1) and read (2) since the halves last met: the next LDS read meets first after a
+// write, the next write after a read, so each sees the console wave's LDS as its in-order wave
+// does (`x64_lds_order`)
+static uint xcl_x_lw = 0u;
 // The console thread (index in the group) this hardware thread stands for. The threads of a
 // group are interchangeable, but the console forms its waves from consecutive thread
 // indices and the PC GPU need not (NVIDIA does not for 3-D groups such as 8 x 8 x 4): each
@@ -6133,6 +6542,7 @@ uint xcl_x_get(uint i) { return XCL_XS(xcl_x_at(xcl_half ^ 1u, xcl_xk - 1u) + i)
 bool xcl_x_meet() {
     uint k = xcl_xk;
     xcl_xk = k + 1u;
+    xcl_x_lw = 0u;
     if (xcl_xn == 0u) return false;
 #if XCL_X_SPIN
     // several console waves per group: a group barrier would wait for the other console
@@ -6145,14 +6555,26 @@ bool xcl_x_meet() {
     uint lanes = WaveActiveCountBits(true);
     uint ok = 1u;
     if (WaveIsFirstLane()) {
+        uint own = xcl_cw * 2u + xcl_half;
+        uint other = xcl_cw * 2u + (xcl_half ^ 1u);
         uint o;
-        InterlockedAdd(XCL_XC(xcl_cw * 2u + xcl_half), lanes, o);
+        InterlockedAdd(XCL_XC(own), lanes, o);
         uint need = (k + 1u) * xcl_xn;
-        [loop] for (uint n = 0u; ; n++) {
-            uint c;
-            InterlockedAdd(XCL_XC(xcl_cw * 2u + (xcl_half ^ 1u)), 0u, c);
-            if ((int)(c - need) >= 0) break;
-            if (n >= (1u << 20)) { ok = 0u; break; }
+        if (((o | (o + lanes) | need) & XCL_X_FAIL) != 0u) {
+            ok = 0u;
+        } else {
+            [loop] for (uint n = 0u; ; n++) {
+                uint c;
+                InterlockedAdd(XCL_XC(other), 0u, c);
+                if ((c & XCL_X_FAIL) != 0u) { ok = 0u; break; }
+                if (c >= need) break;
+                if (n >= (1u << 20)) {
+                    uint actual;
+                    InterlockedCompareExchange(XCL_XC(other), c, c | XCL_X_FAIL, actual);
+                    if (actual == c || (actual & XCL_X_FAIL) != 0u) { ok = 0u; break; }
+                    if (actual >= need) break;
+                }
+            }
         }
     }
     if (WaveReadLaneFirst(ok) == 0u) { xcl_x_dead = true; return false; }
@@ -6193,6 +6615,12 @@ uint2 xcl_x_ballot_local(bool b) {
 // DPP16, DPP8, ds_swizzle, v_permlane(x)16: the ISA keeps the source in the reader's half
 uint xcl_x_rla_half(uint v, uint l) { return WaveReadLaneAt(v, l & 31u); }
 "#;
+
+/// Whether a multi-warp Compute / Mesh `s_barrier` gets the early-exit-safe barrier
+/// (`XCL_SAFE_BARRIER=0`: the plain group barrier, in both translators).
+pub(crate) fn safe_barrier_wanted() -> bool {
+    std::env::var("XCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0")
+}
 
 /// Early-exit-safe, bounded workgroup barrier for multi-warp Compute / Mesh `s_barrier`.
 ///
@@ -6255,12 +6683,13 @@ void xcl_s_barrier() {
 }
 "#;
 
-/// Whole-wave reductions of wave32 VS / PS programs (`wave32_reductions`). The console's combine
+/// Whole-wave reductions of graphics programs (`graphics_reductions`). The console combines
 /// the lanes through DPP and permlane steps that pass partial results through lanes that were
 /// never launched (`s_or_saveexec -1` runs them); here those lanes do not exist and the steps
 /// read 0 from them, so a wave that is not full lost the words of live lanes. The lanes of each
-/// half of a 64-lane wave are a console wave of their own. A helper lane is in no wave
-/// operation and gets the result of a live lane of its quad (every quad has one).
+/// half of a 64-lane hardware wave is a wave32 console wave of its own; a wave64 program reduces
+/// the launched hardware wave once. A helper lane is in no wave operation and gets the result of
+/// a live lane of its quad (every quad has one).
 const PRELUDE_REDUCE: &str = r#"
 uint xcl_red_share(uint r) {
 #ifdef XCL_PIXEL
@@ -6288,6 +6717,10 @@ uint xcl_red_min(uint x) {
     uint a = WaveActiveMin(select(xcl_half == 0u, x, 0xFFFFFFFFu)), b = WaveActiveMin(select(xcl_half == 0u, 0xFFFFFFFFu, x));
     return xcl_red_share(select(xcl_half == 0u, a, b));
 }
+uint xcl_red64_or(uint x) { return xcl_red_share(WaveActiveBitOr(x)); }
+uint xcl_red64_max(uint x) { return xcl_red_share(WaveActiveMax(x)); }
+uint xcl_red64_and(uint x) { return xcl_red_share(WaveActiveBitAnd(x)); }
+uint xcl_red64_min(uint x) { return xcl_red_share(WaveActiveMin(x)); }
 "#;
 
 /// Pixel shaders: masks hold the helper lanes (#105). After `s_wqm` the helper pixels of a
@@ -6306,13 +6739,16 @@ const PRELUDE_PIXEL: &str = r#"
 // compare's vector operands, not of its result (`quad_bits`: AMD's compiler crashed on those,
 // #134); elsewhere ballot_px quad-reads the result.
 uint2 ballot_px_quad(uint q) {
-    uint2 m = uint2(0u, 0u);
-    [unroll] for (uint p = 0u; p < 4u; p++) {
-        uint2 w = WaveActiveBallot(((q >> p) & 1u) != 0u).xy;
-        w |= w >> 1;
-        w |= w >> 2;
-        m |= (w & 0x11111111u) << p;
-    }
+    uint2 w0 = WaveActiveBallot(((q >> 0u) & 1u) != 0u).xy;
+    w0 |= w0 >> 1; w0 |= w0 >> 2;
+    uint2 w1 = WaveActiveBallot(((q >> 1u) & 1u) != 0u).xy;
+    w1 |= w1 >> 1; w1 |= w1 >> 2;
+    uint2 w2 = WaveActiveBallot(((q >> 2u) & 1u) != 0u).xy;
+    w2 |= w2 >> 1; w2 |= w2 >> 2;
+    uint2 w3 = WaveActiveBallot(((q >> 3u) & 1u) != 0u).xy;
+    w3 |= w3 >> 1; w3 |= w3 >> 2;
+    uint2 m = ((w0 & 0x11111111u) << 0u) | ((w1 & 0x11111111u) << 1u)
+            | ((w2 & 0x11111111u) << 2u) | ((w3 & 0x11111111u) << 3u);
     return uint2(select(and(xcl_w32, xcl_half != 0u), m.y, m.x), select(xcl_w32, 0u, m.y));
 }
 uint2 ballot_px(bool b) {
@@ -6329,6 +6765,9 @@ uint2 ballot_px_local(bool b) {
     return uint2(select(and(xcl_w32, xcl_half != 0u), m.y, m.x), select(xcl_w32, 0u, m.y));
 }
 "#;
+
+/// How `Em::loop_guard` starts a loop's own pass count (and how `finish` knows of them).
+const LOOP_CAP_INIT: &str = " = xcl_cap;";
 
 const PRELUDE: &str = r#"
 static uint lane_id;
@@ -6442,6 +6881,8 @@ uint lanemask_lt_lo() { return lane_id >= 32u ? 0xFFFFFFFFu : (lane_id == 0u ? 0
 uint lanemask_lt_hi() { return lane_id <= 32u ? 0u : (0xFFFFFFFFu >> (64u - lane_id)); }
 uint wqm(uint m) { uint q = m | (m >> 1); q = q | (q >> 2); q &= 0x11111111u; return q * 15u; }
 float mul_legacy(float a, float b) { return select(or(a == 0.0f, b == 0.0f), 0.0f, a * b); }
+// v_mullit_f32 as RDNA2 runs it: -MAX_FLOAT when c is not above +0 (or NaN) or b is -MAX_FLOAT, -inf or NaN; else a * b with 0 * anything = +0
+float mullit(float a, float b, float c) { uint ub = asuint(b); bool m = (asuint(c) - 1u) >= 0x7F800000u || ub == 0xFF7FFFFFu || ub == 0xFF800000u || (ub & 0x7FFFFFFFu) > 0x7F800000u; return select(m, asfloat(0xFF7FFFFFu), mul_legacy(a, b)); }
 uint absd8(uint a, uint b, uint k) { uint x = (a >> k) & 0xFFu; uint y = (b >> k) & 0xFFu; return max(x, y) - min(x, y); }
 uint absd16(uint a, uint b, uint k) { uint x = (a >> k) & 0xFFFFu; uint y = (b >> k) & 0xFFFFu; return max(x, y) - min(x, y); }
 uint sad_u8(uint a, uint b) { return absd8(a, b, 0u) + absd8(a, b, 8u) + absd8(a, b, 16u) + absd8(a, b, 24u); }
@@ -6454,6 +6895,10 @@ uint sat_i32(int64_t r) { return select(r > (int64_t)0x7FFFFFFF, 0x7FFFFFFFu, se
 float div_fixup(float q, float d, float n) { return select(or(or(isnan(d), isnan(n)), or(d == 0.0f, or(isinf(d), isinf(n)))), n / d, q); }
 float fma_legacy(float a, float b, float c) { return (a == 0.0f || b == 0.0f) ? c : mad(a, b, c); }
 float mad_nf(float a, float b, float c) { precise float p = a * b; precise float r = p + c; return r; }
+// DXC fast math may erase -0 in an f16 product. Restore its sign from the operand bits only if the rounded result is zero.
+uint f16_mul_zero_sign(uint r, uint a, uint b, uint flip) {
+    return (r & 0x7FFFu) == 0u ? ((a ^ b ^ flip) & 0x8000u) : r;
+}
 // IEEE-754 binary32 -> binary16 under RDNA2 MODE[3:2]: 0 = RNE, 1 = +inf, 2 = -inf, 3 = RTZ.
 uint f32_to_f16_rm(float f, uint rm) {
     uint x = asuint(f);
@@ -6718,7 +7163,19 @@ uint fclass64(double f) {
 
 #[cfg(test)]
 mod tests {
-    use super::{PRELUDE, PRELUDE_MEM};
+    use super::{mem_accessors, PRELUDE, PRELUDE_MEM};
+
+    #[test]
+    fn heap_window_loads_and_stores_use_null_descriptors_without_branches() {
+        let h = mem_accessors(4, Some("globallycoherent "));
+        let load = format!("select(xcl_o, {}u,", super::super::MEM_NULL_LOAD);
+        let store = format!("select(xcl_o, {}u,", super::super::MEM_NULL_STORE);
+        assert!(h.contains(&load), "load accessor did not select the null-load UAV:\n{h}");
+        assert!(h.contains(&store), "store accessor did not select the null-store UAV:\n{h}");
+        assert!(h.contains("xcl_mInterlockedAdd(uint a, uint v, out uint o) { [branch] if"), "atomic guard was removed:\n{h}");
+        assert!(!h.contains("xcl_mLoad(uint a) { [branch]"), "ordinary load kept a divergent guard:\n{h}");
+        assert!(!h.contains("xcl_mStore(uint a, uint v) { [branch]"), "ordinary store kept a divergent guard:\n{h}");
+    }
 
     #[test]
     fn format_helpers_select_uint4_components_without_runtime_indexing() {
@@ -6847,5 +7304,15 @@ mod tests {
                 assert_eq!(p, [want_x, want_y, 1.0, 1.0], "pixel ({x}, {y}) mismatch: {p:?}");
             }
         }
+    }
+
+    #[test]
+    fn quad_ballot_pixel_helper_has_no_loop_for_dxc_to_unroll() {
+        let pixel = super::PRELUDE_PIXEL;
+        let start = pixel.find("uint2 ballot_px_quad(uint q) {").expect("ballot_px_quad in PRELUDE_PIXEL");
+        let rest = &pixel[start..];
+        let quad = &rest[..rest.find("\n}\n").expect("ballot_px_quad closing brace") + 2];
+        let looped = quad.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| ["for", "while", "unroll"].contains(&w));
+        assert!(!looped, "a loop remains in ballot_px_quad():\n{quad}");
     }
 }

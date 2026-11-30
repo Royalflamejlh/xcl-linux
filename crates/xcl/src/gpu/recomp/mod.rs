@@ -81,9 +81,19 @@ mod link_tests;
 /// (`console_heap::null_views`).
 pub const MEM_HEAP_BASE: u32 = 4;
 
+/// Null raw-UAV descriptors just after all window slots. Heap-window loads outside the active
+/// layout read zero from `MEM_NULL_LOAD`; stores are redirected to `MEM_NULL_STORE` and dropped.
+pub const MEM_NULL_LOAD: u32 = MEM_HEAP_BASE + crate::gpu::uma::MAX_HEAP_WINDOWS as u32;
+pub const MEM_NULL_STORE: u32 = MEM_NULL_LOAD + 1;
+
 /// Flag in a memory-windows count (`pso::mem_windows`, the translation caches' keys):
 /// `Options::heap_windows`. `translate` takes it out of `mem_windows`.
 pub const HEAP_WINDOWS: u32 = 0x100;
+
+/// Flag in a memory-windows count next to `HEAP_WINDOWS` (`pso::mem_windows`, the caches' keys):
+/// the direct DXIL translator reads the heap windows of compute stages without a branch
+/// (`Lw::with_mem_i32s`). The HLSL path ignores it.
+pub const HEAP_FLAT: u32 = 0x200;
 
 pub(crate) fn valid_window_count(windows: usize, heap: bool) -> bool {
     windows <= crate::gpu::uma::MAX_WINDOWS
@@ -155,6 +165,189 @@ pub struct PsInterface {
     pub attrs: Option<Vec<PsAttr>>,
 }
 
+/// Whether a DXGI_FORMAT value has 32-bit per-channel components (`R32*`, `R32G32*`,
+/// `R32G32B32*`, `R32G32B32A32*`).
+pub fn is_rt32_format(dxgi_fmt: u32) -> bool {
+    matches!(dxgi_fmt, 1..=8 | 15..=18 | 39 | 41..=43)
+}
+
+/// Bitmask of render targets 0..8 whose DXGI format has 32-bit per-channel components.
+pub fn rt32_mask_from_formats(formats: &[u32]) -> u8 {
+    let mut mask = 0u8;
+    for (i, &fmt) in formats.iter().take(8).enumerate() {
+        if is_rt32_format(fmt) {
+            mask |= 1u8 << i;
+        }
+    }
+    mask
+}
+
+/// Patch a console pixel shader's default FP16 compressed export epilogue (`v_cvt_pkrtz_f16_f32`
+/// + `exp mrtK ... compr`) into an uncompressed 32-bit export for every MRT `K` whose bit is set
+/// in `rt32_mask`. Both the HLSL and direct-DXIL backends run this right after decoding.
+pub(crate) fn patch_ps_32bit_exports(insts: &mut [Decoded], rt32_mask: u8) {
+    if rt32_mask == 0 || insts.is_empty() {
+        return;
+    }
+    let mut branch_targets = BTreeSet::new();
+    for d in insts.iter() {
+        if let Some(t) = rdna2::branch_target(d) {
+            branch_targets.insert(t);
+        }
+    }
+    let pkrtz_srcs = |d: &Decoded| -> Option<(u64, u64)> {
+        if d.inst.name != "V_CVT_PKRTZ_F16_F32" {
+            return None;
+        }
+        let f = |n: &str| rdna2::field_value(d.enc, &d.words, n).unwrap_or(0);
+        match d.enc.name {
+            "ENC_VOP2" => {
+                let s0 = f("SRC0");
+                let s1 = f("VSRC1");
+                ((256..512).contains(&s0) && s1 < 256).then(|| (s0 - 256, s1))
+            }
+            "ENC_VOP3" => {
+                if f("ABS") != 0 || f("NEG") != 0 || f("CLMP") != 0 || f("OMOD") != 0 {
+                    return None;
+                }
+                let s0 = f("SRC0");
+                let s1 = f("SRC1");
+                ((256..512).contains(&s0) && (256..512).contains(&s1)).then(|| (s0 - 256, s1 - 256))
+            }
+            _ => None,
+        }
+    };
+    let find_pkrtz = |insts: &[Decoded], exp_idx: usize, dst_vgpr: u64| -> Option<(usize, u64, u64)> {
+        let mut j = exp_idx;
+        while j > 0 {
+            if branch_targets.contains(&insts[j].pc) {
+                break;
+            }
+            j -= 1;
+            let d = &insts[j];
+            if rdna2::branch_target(d).is_some() || d.inst.flags & rdna2::F_TERMINATOR != 0 {
+                break;
+            }
+            let (_, writes) = rdna2::vgpr_uses(d);
+            if writes.contains(&dst_vgpr) {
+                let (a, b) = pkrtz_srcs(d)?;
+                return Some((j, a, b));
+            }
+        }
+        None
+    };
+
+    for i in 0..insts.len() {
+        if insts[i].enc.name != "ENC_EXP" {
+            continue;
+        }
+        let f = |n: &str| rdna2::field_value(insts[i].enc, &insts[i].words, n).unwrap_or(0);
+        let (en, tgt, compr) = (f("EN"), f("TGT"), f("COMPR") != 0);
+        if tgt >= 8 || !compr || (rt32_mask >> tgt) & 1 == 0 {
+            continue;
+        }
+        let (vsrc0, vsrc1) = (f("VSRC0"), f("VSRC1"));
+        let need_lo = (en & 0x3) != 0;
+        let need_hi = (en & 0xC) != 0;
+        let lo = if need_lo {
+            match find_pkrtz(&insts, i, vsrc0) {
+                Some(m) => Some(m),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        let hi = if need_hi {
+            match find_pkrtz(&insts, i, vsrc1) {
+                Some(m) => Some(m),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        let lo_idx = lo.map(|(idx, _, _)| idx);
+        let hi_idx = hi.map(|(idx, _, _)| idx);
+        let clobbered = |def_idx: usize, a: u64, b: u64| -> bool {
+            ((def_idx + 1)..i).any(|k| {
+                if Some(k) == lo_idx || Some(k) == hi_idx {
+                    return false;
+                }
+                let (_, writes) = rdna2::vgpr_uses(&insts[k]);
+                writes.contains(&a) || writes.contains(&b)
+            })
+        };
+        if let Some((idx, a, b)) = lo {
+            if clobbered(idx, a, b) {
+                continue;
+            }
+        }
+        if let Some((idx, a, b)) = hi {
+            if clobbered(idx, a, b) {
+                continue;
+            }
+        }
+
+        let (c0, c1) = lo.map_or((0, 0), |(_, a, b)| (a, b));
+        let (c2, c3) = hi.map_or((0, 0), |(_, a, b)| (a, b));
+        let used_srcs = [c0, c1, c2, c3];
+
+        // Check liveness of every matched v_cvt_pkrtz_f16_f32 destination before mutating the
+        // export. If a conversion overwrote an input VGPR needed by the raw export AND a later
+        // instruction still reads the packed destination, decline the patch so neither consumer
+        // sees the wrong value.
+        let mut to_nop = Vec::new();
+        let mut unsafe_alias = false;
+        for (idx, dst_v) in [lo_idx.map(|x| (x, vsrc0)), hi_idx.map(|x| (x, vsrc1))].into_iter().flatten() {
+            if insts[idx].inst.name != "V_CVT_PKRTZ_F16_F32" {
+                continue;
+            }
+            let overwrites_src = (need_lo && (dst_v == used_srcs[0] || dst_v == used_srcs[1]))
+                || (need_hi && (dst_v == used_srcs[2] || dst_v == used_srcs[3]));
+            let mut read_elsewhere = false;
+            for k in (idx + 1)..insts.len() {
+                if branch_targets.contains(&insts[k].pc) {
+                    read_elsewhere = true;
+                    break;
+                }
+                if k == i || Some(k) == lo_idx || Some(k) == hi_idx {
+                    continue;
+                }
+                let (reads, writes) = rdna2::vgpr_uses(&insts[k]);
+                if reads.contains(&dst_v) {
+                    read_elsewhere = true;
+                    break;
+                }
+                if writes.contains(&dst_v) || insts[k].inst.flags & rdna2::F_TERMINATOR != 0 {
+                    break;
+                }
+                if rdna2::branch_target(&insts[k]).is_some() {
+                    read_elsewhere = true;
+                    break;
+                }
+            }
+            if overwrites_src && read_elsewhere {
+                unsafe_alias = true;
+                break;
+            }
+            if !read_elsewhere {
+                to_nop.push(idx);
+            }
+        }
+        if unsafe_alias {
+            continue;
+        }
+
+        insts[i].words[0] &= !(1u32 << 10); // clear COMPR
+        insts[i].words[1] = (c0 as u32) | ((c1 as u32) << 8) | ((c2 as u32) << 16) | ((c3 as u32) << 24);
+        for idx in to_nop {
+            let (pc, len) = (insts[idx].pc, insts[idx].len);
+            let mut nop = rdna2::decode(&0xBF80_0000u32.to_le_bytes(), pc).expect("decode s_nop");
+            nop.len = len;
+            insts[idx] = nop;
+        }
+    }
+}
+
 /// Mesh (NGG) shader interface.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MsInterface {
@@ -204,6 +397,34 @@ pub const GS_PRIMS_PER_GROUP: u32 = 21;
 pub const IO_GS_PRIMS: usize = 110;
 pub const IO_GS_VERTICES: usize = 111;
 pub const IO_UMA_BASE_HI: usize = 112;
+/// io slot of a compute dispatch's loop budget (`dispatch_loop_budget`): the passes the lanes
+/// of one of its thread groups may run together in one entry of a loop, 0 = not known (an
+/// indirect dispatch, a test: 65 536 a lane, as the lane's whole budget).
+pub const IO_LOOP_BUDGET: usize = 113;
+/// io slot (trap-temp range) of a compute dispatch whose groups were folded: the console's group
+/// count in X, 0 when not folded. The console takes up to 2^32 − 1 groups a dimension, D3D12
+/// 65 535 – a dispatch of more in X (and 1 in Y) runs as 65 535 × ⌈n / 65 535⌉ groups, and
+/// the translated program takes `gid.x + gid.y · 65 535` as its group in X, leaving out the
+/// groups at or past `n` (a retail game's 72 512 × 1 × 1 hung the GPU).
+pub const IO_GROUP_LIMIT: usize = 114;
+/// Groups a folded dispatch has in X.
+pub const FOLD_X: u32 = 65_535;
+/// High dword `s_getpc_b64` gives a program that has constant data in its code region
+/// (`Options::rodata`) and several memory windows: its code addresses are then above every
+/// address a title can have (user space ends at 0x7FFF_FFFF_FFFF), so a load from the data is
+/// told from a load of the title's memory at the same low dword (descriptor tables in window 0).
+pub const CODE_ADDRESS_HI: u32 = 0xC0DE;
+/// io slots (trap-temp range, after `IO_GROUP_LIMIT`) of a `DispatchX` with thread dimensions
+/// (flag 0x20): the thread count of each axis when it is not a whole number of groups (0: the
+/// last group is whole), so the program can leave the lanes past it out of EXEC. Written by
+/// D3D12.X; every compute prologue reads the three at once (one 12-byte load: they must stay
+/// consecutive) and leaves a lane out of its EXEC when its thread along an axis (the console's
+/// group, unfolded, times the group size plus its thread in the group) is at or past the count.
+pub const IO_THREAD_LIMIT: [usize; 3] = [115, 116, 117];
+const _: () = assert!(IO_THREAD_LIMIT[1] == IO_THREAD_LIMIT[0] + 1 && IO_THREAD_LIMIT[2] == IO_THREAD_LIMIT[0] + 2);
+
+/// First console mesh group in this dispatch slice. Record indices always start at zero.
+pub const IO_MESH_GROUP_BASE: usize = 118;
 
 impl GsInterface {
     /// bytes of one ES vertex in LDS (ESGS item: 16 per ES output register)
@@ -528,11 +749,22 @@ pub struct Options {
     /// structured control flow when the program allows it (false, or `XCL_RECOMP_NO_STRUCTURED`:
     /// always the guarded block chain)
     pub structured: bool,
+    /// constant data the console compiler put in the code region after the program
+    /// (`xbox::Fssm::rodata`): (address from the program's start, dwords). The program finds
+    /// it with `s_getpc_b64` and reads it with `s_load` / `global_load`; the title's memory does
+    /// not hold the code, so a load at a code address in one of these ranges takes the dwords
+    /// from the shader (`CODE_ADDRESS_HI`)
+    pub rodata: Vec<(u32, Vec<u32>)>,
+    /// force the console-sized form used when an indirect dispatch cannot scale GPU arguments
+    pub no_remap: bool,
+    /// Pixel shader only: bitmask of render targets 0..8 whose PSO format has 32-bit per-channel
+    /// components (`R32*`, `R32G32*`, `R32G32B32*`, `R32G32B32A32*`).
+    pub ps_rt32_mask: u8,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { mode: Mode::Kernel, wave64: true, hw_wave: 0, split_wave64: false, static_sampler_base: 0, mem_windows: 1, heap_windows: false, structured: true }
+        Options { mode: Mode::Kernel, wave64: true, hw_wave: 0, split_wave64: false, static_sampler_base: 0, mem_windows: 1, heap_windows: false, structured: true, rodata: Vec::new(), no_remap: false, ps_rt32_mask: 0 }
     }
 }
 
@@ -552,6 +784,8 @@ pub struct Translation {
     /// console root signature's static samplers): (S#, comparison), register
     /// `static_sampler_base + i` in space 1
     pub static_samplers: Vec<([u32; 4], bool)>,
+    /// `(hardware groups per console group, scaled dimension)` for wave-local split-wave64 compute
+    pub dispatch_remap: Option<(u32, u32)>,
 }
 
 impl Translation {
@@ -567,9 +801,12 @@ struct Ctx<'a> {
     loops: &'a [(u64, u64)],
     /// every branch: (address of the branch, target)
     edges: &'a [(u64, u64)],
-    /// split wave64 geometry mode: the ES's s_setpc ends the ES phase and `gs_start` is the GS
-    /// phase's entry, so no structured stretch may run across it
-    phase_split: bool,
+    /// geometry mode: the ES's unresolved s_setpc ends the ES (into the GS, or the end), so no
+    /// structured stretch may run across it, in any wave form
+    geometry: bool,
+    /// geometry mode: the GS's first instruction, entered from the ES's s_setpc (an edge
+    /// `edges` does not hold), so no structured stretch may start before it and run across it
+    gs_entry: Option<u64>,
     /// `structurable_to` results: (lo, hi, exit) → targets leaving the range
     memo: std::cell::RefCell<std::collections::HashMap<MemoKey, Option<BTreeSet<u64>>>>,
 }
@@ -641,11 +878,31 @@ impl Conts {
 }
 
 /// At the top of every emitted loop: a lane's loop iterations are capped (`xcl_budget`, in
-/// the prelude: 65 536) – console code that loops on what XCL passed it wrong (an address, a
+/// the prelude: 65 536; in a compute program each entry of a loop besides, by the dispatch's
+/// size: `Em::loop_guard`, `dispatch_loop_budget`) – console code that loops on what XCL passed it wrong (an address, a
 /// count) must not keep the PC GPU busy for minutes (a process with such work in flight cannot
 /// even be terminated). Once the budget is spent every loop
 /// leaves at its next iteration and the program runs to its end.
 const LOOP_GUARD: &str = "if (xcl_budget == 0u) break; xcl_budget--;";
+
+/// The passes all the lanes of one compute dispatch may run together in one entry of a loop
+/// before the loop is ended (`Em::loop_guard`). 65 536 passes a lane keep a small dispatch
+/// busy for a moment and a large one for far longer than Windows waits for the GPU (2 s, then
+/// the device is removed): a retail program of 4 x 4 x 4 threads given a loop count that never
+/// comes, dispatched as 16 x 16 x 16 groups on an RTX 3060 Ti, measured 0.47 ms a pass – 31 s
+/// for 65 536 of them, 0.5 s for the 1024 a lane that this many passes in all leave it.
+pub const DISPATCH_LOOP_PASSES: u64 = 1 << 28;
+/// The passes of one entry of a loop a lane has however large its dispatch is: a working
+/// program's loop is not cut short because many threads run it.
+pub const DISPATCH_LOOP_PASSES_MIN: u32 = 1024;
+
+/// What a compute dispatch of `groups` thread groups puts into `IO_LOOP_BUDGET`: its share of
+/// `DISPATCH_LOOP_PASSES` for one group. The program divides it by its threads per group
+/// (between `DISPATCH_LOOP_PASSES_MIN` and 65 536 a lane); never 0, which means "not known".
+pub fn dispatch_loop_budget(groups: [u32; 3]) -> u32 {
+    let n: u64 = groups.iter().map(|&g| g.max(1) as u64).product();
+    (DISPATCH_LOOP_PASSES / n).clamp(1, u32::MAX as u64) as u32
+}
 
 /// Structured code longer than this many bytes per byte of program falls back to the `pc` form.
 /// Each guard of the structured form lists every pending skip flag, so it grows with the
@@ -957,20 +1214,35 @@ fn structurable_uncached(c: &Ctx, lo: u64, hi: u64, exit: Option<u64>, nest: usi
     Some(pending)
 }
 
-/// The whole-wave reductions of a wave32 program (`wave32_reductions`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReductionScope {
+    Half32,
+    Whole64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Reduction {
+    pub seed: u64,
+    pub accum: u64,
+    pub op: &'static str,
+    pub scope: ReductionScope,
+}
+
+/// The compiler's whole-wave reductions in vertex and pixel shaders.
 #[derive(Default)]
 pub struct Reductions {
     /// pc of a `v_cndmask` that starts one → the VGPR it writes
-    pub seeds: std::collections::BTreeMap<u64, u64>,
-    /// pc of the `v_readlane` that ends one → (its seed's pc, the operation: `xcl_red_<op>`)
-    pub reads: std::collections::BTreeMap<u64, (u64, &'static str)>,
+    pub(crate) seeds: std::collections::BTreeMap<u64, u64>,
+    /// pc of the `v_readlane` that ends one → its reduction
+    pub(crate) reads: std::collections::BTreeMap<u64, Reduction>,
 }
 
-/// The reductions the console's compiler makes over the lanes of a wave32 wave:
+/// The reductions the console's compiler makes over the lanes of a graphics wave:
 /// `s_or_saveexec_b32 s, -1` (every lane runs, launched or not), `v_cndmask v, identity, value,
 /// mask`, three DPP8 steps (within 2, 4 and 8 lanes), a DPP row mirror, `v_permlanex16 w, v`, one more
-/// step and `v_readlane s, v, 0` – nothing else in between, all in one basic block.
-fn wave32_reductions(insts: &[Decoded], leaders: &std::collections::BTreeSet<u64>) -> Reductions {
+/// step and `v_readlane s, v, 0`. Wave64 adds a read of lane 32 and one last combine before that
+/// read. Nothing else is in between and the sequence is all in one basic block.
+pub(crate) fn graphics_reductions(insts: &[Decoded], leaders: &std::collections::BTreeSet<u64>, wave64: bool) -> Reductions {
     let op_of = |d: &Decoded| match d.inst.name {
         "V_OR_B32" => Some(("or", 128)),
         "V_MAX_U32" => Some(("max", 128)),
@@ -980,6 +1252,11 @@ fn wave32_reductions(insts: &[Decoded], leaders: &std::collections::BTreeSet<u64
     };
     let f = |d: &Decoded, n: &str| rdna2::field_value(d.enc, &d.words, n);
     let ext = |d: &Decoded, n: &str| emit::ext_encoding(d).and_then(|e| rdna2::field_value(e, &d.words, n));
+    let unmodified = |d: &Decoded| {
+        ["ABS", "NEG", "CLAMP", "OMOD", "OP_SEL", "SRC0_ABS", "SRC0_NEG", "SRC1_ABS", "SRC1_NEG"]
+            .iter()
+            .all(|n| f(d, n).or_else(|| ext(d, n)).unwrap_or(0) == 0)
+    };
     // (the steps' waits and nops are not part of it)
     let idle = |d: &Decoded| matches!(d.inst.name, "S_NOP" | "S_WAITCNT" | "V_NOP" | "S_WAITCNT_DEPCTR" | "S_INST_PREFETCH");
     // step k takes its value from the other half of the 2^(k+1) lanes a lane is in (all lanes of a
@@ -987,14 +1264,38 @@ fn wave32_reductions(insts: &[Decoded], leaders: &std::collections::BTreeSet<u64
     let other_half = |k: usize, n: u64, sel: Option<u64>| sel.is_some_and(|s| s >> (k + 1) == n >> (k + 1) && (s ^ n) >> k & 1 == 1);
     let mut out = Reductions::default();
     for (i, seed) in insts.iter().enumerate() {
-        if seed.inst.name != "V_CNDMASK_B32" || seed.variant != rdna2::Variant::Plain {
+        if seed.inst.name != "V_CNDMASK_B32" || seed.variant != rdna2::Variant::Plain || !unmodified(seed) {
             continue;
         }
         // the every-lane section it is in, with no other EXEC write before the end
-        let Some(open) = insts[..i].iter().rev().take(6).position(|d| d.inst.name == "S_OR_SAVEEXEC_B32" && f(d, "SSRC0") == Some(193)) else { continue };
+        let opener = if wave64 { "S_OR_SAVEEXEC_B64" } else { "S_OR_SAVEEXEC_B32" };
+        let Some(open) = insts[..i].iter().rev().take(6).position(|d| d.inst.name == opener && f(d, "SSRC0") == Some(193)) else { continue };
         let open = i - 1 - open;
-        let steps: Vec<&Decoded> = insts[i + 1..].iter().filter(|d| !idle(d)).take(7).collect();
-        let [a, b, c, mirror, cross, last, read] = steps[..] else { continue };
+        // In a wave64 reduction the select mask is the old EXEC, optionally narrowed further.
+        // Proving that makes every never-launched lane's seed the identity.
+        if wave64 {
+            let (Some(saved), Some(mask)) = (f(&insts[open], "SDST"), f(seed, "SRC2")) else { continue };
+            let Some(narrow) = (open + 1..i).rev().find(|&j| !idle(&insts[j])) else { continue };
+            let narrow_inst = &insts[narrow];
+            if narrow_inst.inst.name != "S_AND_B64"
+                || f(narrow_inst, "SDST") != Some(mask)
+                || ![f(narrow_inst, "SSRC0"), f(narrow_inst, "SSRC1")].contains(&Some(saved))
+            {
+                continue;
+            }
+            let overwrites = |d: &Decoded, pair: u64| rdna2::sgpr_uses(d).1.iter().any(|&s| s == pair || s == pair + 1);
+            if insts[open + 1..narrow].iter().any(|d| overwrites(d, saved))
+                || insts[narrow + 1..i].iter().any(|d| overwrites(d, mask))
+            {
+                continue;
+            }
+        }
+        let n = if wave64 { 9 } else { 7 };
+        let steps: Vec<&Decoded> = insts[i + 1..].iter().filter(|d| !idle(d)).take(n).collect();
+        if steps.len() != n {
+            continue;
+        }
+        let (a, b, c, mirror, cross, last) = (steps[0], steps[1], steps[2], steps[3], steps[4], steps[5]);
         let Some((op, identity)) = op_of(a) else { continue };
         let (_, w) = rdna2::vgpr_uses(seed);
         let [v] = w[..] else { continue };
@@ -1003,30 +1304,83 @@ fn wave32_reductions(insts: &[Decoded], leaders: &std::collections::BTreeSet<u64
         }
         let same = |d: &Decoded, variant: rdna2::Variant| {
             let (r, w) = rdna2::vgpr_uses(d);
-            op_of(d).map(|o| o.0) == Some(op) && d.variant == variant && w == vec![v] && r.contains(&v)
+            op_of(d).map(|o| o.0) == Some(op)
+                && d.variant == variant
+                && unmodified(d)
+                && w == vec![v]
+                && r.contains(&v)
         };
-        let dpp8 = [a, b, c].iter().enumerate().all(|(k, d)| same(d, rdna2::Variant::Dpp8) && (0..8).all(|n| other_half(k, n, ext(d, &format!("LANE_SEL_{n}")))));
-        let crossed = {
-            let (r, w) = rdna2::vgpr_uses(cross);
-            cross.inst.name == "V_PERMLANEX16_B32" && r.contains(&v) && w.len() == 1
+        let reads_only_v = |d: &Decoded| {
+            let r = rdna2::vgpr_uses(d).0;
+            !r.is_empty() && r.iter().all(|&x| x == v)
         };
-        if !dpp8 || !same(mirror, rdna2::Variant::Dpp16) || ext(mirror, "DPP_CTRL") != Some(0x140) || !crossed || !same(last, rdna2::Variant::Plain) {
+        let dpp8 = [a, b, c]
+            .iter()
+            .enumerate()
+            .all(|(k, d)| same(d, rdna2::Variant::Dpp8) && reads_only_v(d) && (0..8).all(|n| other_half(k, n, ext(d, &format!("LANE_SEL_{n}")))));
+        let (cr, cw) = rdna2::vgpr_uses(cross);
+        let (lr, _) = rdna2::vgpr_uses(last);
+        let crossed = cross.inst.name == "V_PERMLANEX16_B32"
+            && unmodified(cross)
+            && cr == vec![v]
+            && cw.len() == 1
+            && cw[0] != v
+            && f(cross, "SRC1") == Some(128)
+            && f(cross, "SRC2") == Some(128);
+        let last_exact = crossed && same(last, rdna2::Variant::Plain) && lr.len() == 2 && lr.contains(&v) && lr.contains(&cw[0]);
+        if !dpp8
+            || !same(mirror, rdna2::Variant::Dpp16)
+            || !reads_only_v(mirror)
+            || ext(mirror, "DPP_CTRL") != Some(0x140)
+            || ext(mirror, "ROW_MASK") != Some(0xf)
+            || ext(mirror, "BANK_MASK") != Some(0xf)
+            || ext(mirror, "BOUND_CTRL").unwrap_or(0) != 0
+            || ext(mirror, "FI").unwrap_or(0) != 0
+            || !crossed
+            || !last_exact
+        {
             continue;
         }
+        let read = if wave64 {
+            let (upper, whole, read) = (steps[6], steps[7], steps[8]);
+            let (r, _) = rdna2::vgpr_uses(upper);
+            let Some(bridge) = f(upper, "VDST") else { continue };
+            if upper.inst.name != "V_READLANE_B32"
+                || !unmodified(upper)
+                || r != vec![v]
+                || f(upper, "SRC1") != Some(160)
+                || !same(whole, rdna2::Variant::Plain)
+                || !reads_only_v(whole)
+                || f(whole, "SRC0") != Some(bridge)
+            {
+                continue;
+            }
+            read
+        } else {
+            steps[6]
+        };
         let (r, _) = rdna2::vgpr_uses(read);
-        if read.inst.name != "V_READLANE_B32" || !r.contains(&v) || f(read, "SRC1") != Some(128) {
+        if read.inst.name != "V_READLANE_B32" || !unmodified(read) || r != vec![v] || f(read, "SRC1") != Some(128) {
             continue;
         }
         // one basic block, and EXEC kept all ones from the section's start
         let end = insts.iter().position(|d| d.pc == read.pc).unwrap_or(i);
         let inside = &insts[open + 1..=end];
         let straight = inside.iter().all(|d| !leaders.contains(&d.pc) && d.inst.flags & rdna2::F_TERMINATOR == 0 && rdna2::branch_target(d).is_none());
-        let exec = inside.iter().any(|d| d.inst.name.contains("SAVEEXEC") || (d.enc.name.starts_with("ENC_SOP") && f(d, "SDST").is_some_and(|x| (126..=127).contains(&x))));
+        let exec = inside.iter().any(|d| {
+            d.inst.name.contains("SAVEEXEC")
+                || d.inst.name.contains("WREXEC")
+                || d.inst.name.starts_with("V_CMPX")
+                || rdna2::sgpr_uses(d).1.iter().any(|&s| (126..=127).contains(&s))
+        });
         if !straight || exec {
             continue;
         }
         out.seeds.insert(seed.pc, v);
-        out.reads.insert(read.pc, (seed.pc, op));
+        out.reads.insert(
+            read.pc,
+            Reduction { seed: seed.pc, accum: v, op, scope: if wave64 { ReductionScope::Whole64 } else { ReductionScope::Half32 } },
+        );
     }
     out
 }
@@ -1098,7 +1452,11 @@ fn emit_structured(
         }
         let raised: BTreeSet<u64> = match it {
             Item::Loop { a, b, latch, entry } => {
-                body.push_str(&format!("{ipad}[loop] for (;;) {{\n{ipad}    {LOOP_GUARD}\n"));
+                let (before, guard) = em.loop_guard();
+                if !before.is_empty() {
+                    body.push_str(&format!("{ipad}{before}\n"));
+                }
+                body.push_str(&format!("{ipad}[loop] for (;;) {{\n{ipad}    {guard}\n"));
                 let (lcont, lin) = if entry.is_none() { (cont.enter(Some(a)), &inner) } else { (cont.enter(None), &none) };
                 let mut r = emit_structured(c, em, body, entry.unwrap_or(a), latch, None, nest + 1, &lcont, lin, d + 1, blocks, flags);
                 for &t in &r {
@@ -1191,7 +1549,10 @@ fn structured_span(c: &Ctx, i: usize, hi: u64) -> Option<u64> {
     let mut j = i;
     while j < c.leaders.len() && c.leaders[j] < hi {
         let (s, e) = (c.leaders[j], block_end(c, j));
-        if c.phase_split && insts_in(c, s, e).last().is_some_and(|d| d.inst.name == "S_SETPC_B64" && d.far_target.is_none()) {
+        if j > i && c.gs_entry == Some(s) {
+            break;
+        }
+        if c.geometry && insts_in(c, s, e).last().is_some_and(|d| d.inst.name == "S_SETPC_B64" && d.far_target.is_none()) {
             break;
         }
         match term(c, s, e) {
@@ -1219,7 +1580,11 @@ fn emit_range(c: &Ctx, em: &mut emit::Em, body: &mut String, lo: u64, hi: u64, d
         let start = c.leaders[i];
         let inner = c.loops.iter().filter(|&&(a, b)| a == start && b <= hi && (a, b) != (lo, hi)).max_by_key(|x| x.1).copied();
         if let Some((a, b)) = inner {
-            body.push_str(&format!("{pad}[loop] while (pc >= {a}u && pc < {b}u) {{\n{pad}    {LOOP_GUARD}\n"));
+            let (before, guard) = em.loop_guard();
+            if !before.is_empty() {
+                body.push_str(&format!("{pad}{before}\n"));
+            }
+            body.push_str(&format!("{pad}[loop] while (pc >= {a}u && pc < {b}u) {{\n{pad}    {guard}\n"));
             emit_range(c, em, body, a, b, depth + 1, blocks, flags);
             body.push_str(&format!("{pad}}}\n"));
             i = c.leaders.partition_point(|&l| l < b);
@@ -1425,46 +1790,121 @@ fn scalar_constant(d: &Decoded, code: u64) -> Option<u32> {
 }
 
 /// S# built from constants in the code – how the console compiler places the static
-/// samplers of a root signature: for each MIMG instruction whose four sampler SGPRs were all
-/// set by s_mov / s_movk / s_brev with constants earlier in its block, those words.
-pub(crate) fn constant_samplers(insts: &[Decoded], leaders: &BTreeSet<u64>) -> BTreeMap<u64, [u32; 4]> {
-    let mut known: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
-    let mut out = BTreeMap::new();
-    for d in insts {
-        if leaders.contains(&d.pc) {
-            known.clear();
-        }
-        let f = |n: &str| rdna2::field_value(d.enc, &d.words, n);
-        if d.enc.name == "ENC_MIMG" {
-            if let Some(s) = f("SSAMP").map(|v| v * rdna2::register_scale("SSAMP")) {
-                if let (Some(a), Some(b), Some(c), Some(e)) = (known.get(&s), known.get(&(s + 1)), known.get(&(s + 2)), known.get(&(s + 3))) {
-                    out.insert(d.pc, [*a, *b, *c, *e]);
+/// samplers of a root signature: for each MIMG instruction whose four sampler SGPRs hold
+/// constants set by s_mov / s_movk / s_brev on every path that reaches it, those words.
+///
+/// The constants are followed through the program's branches (the compiler sets an S# before a
+/// loop or an `if` and samples inside it): a register is a constant at a block's start when
+/// every block that leads there leaves it with the same one. A program with a branch whose
+/// target is not known is read block by block, as nothing is known at a block's start then.
+///
+/// `follow`: the stages that draw (vertex and pixel programs). The other programs are read
+/// block by block as before: on a retail title, compute programs read this way gave garbage
+/// counts to `ExecuteIndirect` (2 055 in 75 s, none before) and the device hung.
+pub(crate) fn constant_samplers(insts: &[Decoded], leaders: &BTreeSet<u64>, follow: bool) -> BTreeMap<u64, [u32; 4]> {
+    type Known = std::collections::HashMap<u64, u32>;
+    // one block's instructions on `known`; the S# of its MIMG instructions into `out`
+    fn run(block: &[Decoded], known: &mut Known, mut out: Option<&mut BTreeMap<u64, [u32; 4]>>) {
+        for d in block {
+            let f = |n: &str| rdna2::field_value(d.enc, &d.words, n);
+            if d.enc.name == "ENC_MIMG" {
+                if let (Some(out), Some(s)) = (out.as_deref_mut(), f("SSAMP").map(|v| v * rdna2::register_scale("SSAMP"))) {
+                    if let (Some(a), Some(b), Some(c), Some(e)) = (known.get(&s), known.get(&(s + 1)), known.get(&(s + 2)), known.get(&(s + 3))) {
+                        out.insert(d.pc, [*a, *b, *c, *e]);
+                    }
                 }
             }
-        }
-        let set: Vec<(u64, u32)> = match d.inst.name {
-            "S_MOV_B32" => f("SDST").zip(f("SSRC0").and_then(|c| scalar_constant(d, c))).map(|(r, v)| vec![(r, v)]).unwrap_or_default(),
-            "S_MOVK_I32" => f("SDST").zip(f("SIMM16")).map(|(r, v)| vec![(r, v as u16 as i16 as i32 as u32)]).unwrap_or_default(),
-            // a constant with only high bits set, as the compiler writes it: `s_brev_b32 s66, 40`
-            "S_BREV_B32" => f("SDST").zip(f("SSRC0").and_then(|c| scalar_constant(d, c))).map(|(r, v)| vec![(r, v.reverse_bits())]).unwrap_or_default(),
-            // 64-bit moves of inline integers (sign-extended): S# words that are 0 / -1
-            "S_MOV_B64" => match (f("SDST"), f("SSRC0")) {
-                (Some(r), Some(c @ 128..=208)) => {
-                    let v = scalar_constant(d, c).unwrap() as i32 as i64;
-                    vec![(r, v as u32), (r + 1, (v >> 32) as u32)]
-                }
+            let set: Vec<(u64, u32)> = match d.inst.name {
+                "S_MOV_B32" => f("SDST").zip(f("SSRC0").and_then(|c| scalar_constant(d, c))).map(|(r, v)| vec![(r, v)]).unwrap_or_default(),
+                "S_MOVK_I32" => f("SDST").zip(f("SIMM16")).map(|(r, v)| vec![(r, v as u16 as i16 as i32 as u32)]).unwrap_or_default(),
+                // a constant with only high bits set, as the compiler writes it: `s_brev_b32 s66, 40`
+                "S_BREV_B32" => f("SDST").zip(f("SSRC0").and_then(|c| scalar_constant(d, c))).map(|(r, v)| vec![(r, v.reverse_bits())]).unwrap_or_default(),
+                // 64-bit moves of inline integers (sign-extended): S# words that are 0 / -1
+                "S_MOV_B64" => match (f("SDST"), f("SSRC0")) {
+                    (Some(r), Some(c @ 128..=208)) => {
+                        let v = scalar_constant(d, c).unwrap() as i32 as i64;
+                        vec![(r, v as u32), (r + 1, (v >> 32) as u32)]
+                    }
+                    // a 32-bit literal, zero-extended: `s_mov_b64 s[18:19], 0x18500000`
+                    (Some(r), Some(255)) => d.literal.map(|v| vec![(r, v), (r + 1, 0)]).unwrap_or_default(),
+                    _ => Vec::new(),
+                },
+                // a run of set bits: `s_bfm_b32 s17, 12, 12` is 0x00fff000
+                "S_BFM_B32" => match (f("SDST"), f("SSRC0").and_then(|c| scalar_constant(d, c)), f("SSRC1").and_then(|c| scalar_constant(d, c))) {
+                    (Some(r), Some(a), Some(b)) => vec![(r, ((1u32 << (a & 31)) - 1) << (b & 31))],
+                    _ => Vec::new(),
+                },
                 _ => Vec::new(),
-            },
-            _ => Vec::new(),
-        };
-        for w in rdna2::sgpr_uses(d).1 {
-            known.remove(&w);
-        }
-        for (r, v) in set {
-            if r < 106 {
-                known.insert(r, v);
+            };
+            for w in rdna2::sgpr_uses(d).1 {
+                known.remove(&w);
+            }
+            for (r, v) in set {
+                if r < 106 {
+                    known.insert(r, v);
+                }
             }
         }
+    }
+    // the blocks, in address order
+    let mut starts: Vec<usize> = insts.iter().enumerate().filter(|(i, d)| *i == 0 || leaders.contains(&d.pc)).map(|(i, _)| i).collect();
+    starts.push(insts.len());
+    let blocks: Vec<&[Decoded]> = starts.windows(2).map(|w| &insts[w[0]..w[1]]).filter(|b| !b.is_empty()).collect();
+    let at: std::collections::HashMap<u64, usize> = blocks.iter().enumerate().map(|(k, b)| (b[0].pc, k)).collect();
+    // where each block goes on; None: somewhere that is not known
+    let next: Option<Vec<Vec<usize>>> = blocks
+        .iter()
+        .enumerate()
+        .map(|(k, b)| {
+            let d = b.last().unwrap();
+            let after = (k + 1 < blocks.len()).then_some(k + 1);
+            Some(match (rdna2::branch_target(d), d.inst.name) {
+                (Some(t), n) if n.starts_with("S_CBRANCH") => after.into_iter().chain([*at.get(&t)?]).collect(),
+                (Some(t), "S_BRANCH" | "S_SETPC_B64") => vec![*at.get(&t)?],
+                (Some(_), _) => return None,
+                (None, "S_ENDPGM") => Vec::new(),
+                (None, _) if d.inst.flags & rdna2::F_TERMINATOR != 0 => return None,
+                _ => after.into_iter().collect(),
+            })
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    let Some(next) = next.filter(|_| follow) else {
+        for b in &blocks {
+            run(b, &mut Known::new(), Some(&mut out));
+        }
+        return out;
+    };
+    // what is known at each block's start (None: not reached yet): what every way in agrees on
+    let mut start: Vec<Option<Known>> = vec![None; blocks.len()];
+    let mut work: Vec<usize> = Vec::new();
+    if !blocks.is_empty() {
+        start[0] = Some(Known::new());
+        work.push(0);
+    }
+    while let Some(k) = work.pop() {
+        let mut known = start[k].clone().unwrap_or_default();
+        run(blocks[k], &mut known, None);
+        for &n in &next[k] {
+            let changed = match &mut start[n] {
+                slot @ None => {
+                    *slot = Some(known.clone());
+                    true
+                }
+                Some(have) => {
+                    let before = have.len();
+                    have.retain(|r, v| known.get(r) == Some(v));
+                    have.len() != before
+                }
+            };
+            if changed {
+                work.push(n);
+            }
+        }
+    }
+    for (k, b) in blocks.iter().enumerate() {
+        // (a block nothing leads to: nothing known at its start)
+        run(b, &mut start[k].clone().unwrap_or_default(), Some(&mut out));
     }
     out
 }
@@ -1497,11 +1937,17 @@ pub(crate) fn needs_coherent_mem(insts: &[Decoded]) -> bool {
     })
 }
 
+#[inline]
 pub fn translate(code: &[u8], opt: &Options) -> Result<Translation, String> {
+    let _stall = crate::stall::span(crate::stall::StallKind::ShaderTranslation);
+    translate_inner(code, opt)
+}
+
+fn translate_inner(code: &[u8], opt: &Options) -> Result<Translation, String> {
     let program = code;
     let normalized;
     let opt = if opt.mem_windows & HEAP_WINDOWS != 0 {
-        normalized = Options { mem_windows: opt.mem_windows & !HEAP_WINDOWS, heap_windows: true, ..opt.clone() };
+        normalized = Options { mem_windows: opt.mem_windows & !(HEAP_WINDOWS | HEAP_FLAT), heap_windows: true, ..opt.clone() };
         &normalized
     } else {
         opt
@@ -1517,6 +1963,9 @@ pub fn translate(code: &[u8], opt: &Options) -> Result<Translation, String> {
         insts.push(d);
     }
     rdna2::resolve_far_jumps(&mut insts);
+    if matches!(opt.mode, Mode::Pixel(_)) {
+        patch_ps_32bit_exports(&mut insts, opt.ps_rt32_mask);
+    }
     let starts: BTreeSet<u64> = insts.iter().map(|d| d.pc).collect();
     let mut leaders: BTreeSet<u64> = BTreeSet::from([0]);
     let mut branches = 0usize;
@@ -1549,26 +1998,36 @@ pub fn translate(code: &[u8], opt: &Options) -> Result<Translation, String> {
     let mut em = emit::Em::new(opt.clone());
     em.coherent_mem = matches!(opt.mode, Mode::Compute(_)) && needs_coherent_mem(&insts);
     em.configure_round_modes(&insts, branches == 0);
-    em.static_ss = constant_samplers(&insts, &leaders);
+    em.writes_lds = emit::lds_order_wanted() && emit::writes_lds(&insts);
+    em.static_ss = constant_samplers(&insts, &leaders, matches!(opt.mode, Mode::Vertex(_) | Mode::Pixel(_)));
     // split wave64: masks only read lane by lane skip the halves' exchange (geometry mode
     // continues from the ES into the GS through s_setpc: left as it is); pixel shaders: they
     // skip the quad reads that give the helper lanes' bits
     if opt.wave64 && opt.split_wave64 && matches!(opt.mode, Mode::Kernel | Mode::Compute(_) | Mode::Mesh(_)) && std::env::var_os("XCL_X64_ALL_MASKS").is_none() {
-        em.mask_whole_live = x64_masks::by_pc(&insts, matches!(opt.mode, Mode::Kernel));
+        em.full_mask_destinations = x64_masks::full_mask_destinations(&insts, matches!(opt.mode, Mode::Kernel), true);
     } else if matches!(opt.mode, Mode::Pixel(_)) {
-        em.mask_whole_live = x64_masks::by_pc(&insts, false);
+        em.full_mask_destinations = x64_masks::full_mask_destinations(&insts, false, opt.wave64);
     }
-    // a wave64 VS / PS on a GPU that can run 32-lane waves: what lanes 32..63 hold where the
-    // program reads them (the driver may still pick 64 lanes: decided at run time); only a
-    // program with a read to change gets the form
-    if opt.wave64 && opt.split_wave64 && matches!(opt.mode, Mode::Vertex(_) | Mode::Pixel(_)) {
-        let a = upper_lanes::analyze(&insts);
-        if a.reads.values().any(|r| matches!(r, upper_lanes::Read::Const(_) | upper_lanes::Read::Shadow)) {
+    // Wave64 VS / PS: absent upper lanes on a 32-lane GPU, and v_writelane slots whose target
+    // lane may not have been launched in a partial wave. Constants only need the 32-lane form;
+    // spill shadows are needed at either hardware wave size.
+    if opt.wave64 && matches!(opt.mode, Mode::Vertex(_) | Mode::Pixel(_)) {
+        let mut a = upper_lanes::analyze(&insts);
+        let shadow = a.reads.values().any(|r| matches!(r, upper_lanes::Read::Shadow));
+        let split_const = opt.split_wave64 && a.reads.values().any(|r| matches!(r, upper_lanes::Read::Const(_)));
+        if shadow || split_const {
+            if !opt.split_wave64 {
+                for r in a.reads.values_mut() {
+                    if matches!(r, upper_lanes::Read::Const(_)) {
+                        *r = upper_lanes::Read::Native;
+                    }
+                }
+            }
             em.upper = Some(a);
         }
     }
-    if !opt.wave64 && matches!(opt.mode, Mode::Vertex(_) | Mode::Pixel(_)) {
-        em.reductions = wave32_reductions(&insts, &leaders);
+    if matches!(opt.mode, Mode::Vertex(_) | Mode::Pixel(_)) {
+        em.reductions = graphics_reductions(&insts, &leaders, opt.wave64);
     }
     em.max_vgpr = insts
         .iter()
@@ -1598,18 +2057,18 @@ pub fn translate(code: &[u8], opt: &Options) -> Result<Translation, String> {
         let leaders: Vec<u64> = leaders.into_iter().filter(|l| starts.contains(l)).collect();
         let loops = loop_ranges(&insts);
         let edges: Vec<(u64, u64)> = insts.iter().filter_map(|d| rdna2::branch_target(d).map(|t| (d.pc, t))).collect();
-        let phase_split = gs_jump.is_some_and(|t| t.is_some()) && opt.split_wave64 && opt.wave64;
-        let ctx = Ctx { insts: &insts, starts: &starts, leaders: &leaders, loops: &loops, edges: &edges, phase_split, memo: Default::default() };
+        let (geometry, gs_entry) = (gs_jump.is_some(), gs_jump.flatten());
+        let ctx = Ctx { insts: &insts, starts: &starts, leaders: &leaders, loops: &loops, edges: &edges, geometry, gs_entry, memo: Default::default() };
         let mut flags = BTreeSet::new();
         let mut code = String::new();
         let nested = nested_loop_ranges(&insts);
-        let sctx = Ctx { insts: &insts, starts: &starts, leaders: &leaders, loops: &nested, edges: &edges, phase_split, memo: Default::default() };
+        let sctx = Ctx { insts: &insts, starts: &starts, leaders: &leaders, loops: &nested, edges: &edges, geometry, gs_entry, memo: Default::default() };
         if gs_jump.is_none() && opt.structured && std::env::var_os("XCL_RECOMP_NO_STRUCTURED").is_none() && structurable(&sctx, 0, u64::MAX).is_some() {
             // structured control flow: plain if / loops, no block dispatch on `pc` (much
             // smaller for DXC and the driver on big programs)
             emit_structured(&sctx, &mut em, &mut code, 0, u64::MAX, None, 0, &Conts::default(), &BTreeSet::new(), 1, &mut blocks, &mut flags);
             if code.len() > STRUCTURED_BYTES_PER_CODE_BYTE * program.len() {
-                return translate(program, &Options { structured: false, ..opt.clone() });
+                return translate_inner(program, &Options { structured: false, ..opt.clone() });
             }
         } else {
             if gs_jump.is_some() && opt.split_wave64 && opt.wave64 {
@@ -1626,7 +2085,8 @@ pub fn translate(code: &[u8], opt: &Options) -> Result<Translation, String> {
     }
     let hlsl = em.finish(&body);
     let static_samplers = em.static_used.clone();
-    Ok(Translation { hlsl, unsupported: em.unsupported, unsupported_why: em.unsupported_why, ignored: em.ignored, instructions: insts.len(), blocks, static_samplers })
+    let dispatch_remap = em.remap().map(|(ratio, dim, _)| (ratio, dim as u32));
+    Ok(Translation { hlsl, unsupported: em.unsupported, unsupported_why: em.unsupported_why, ignored: em.ignored, instructions: insts.len(), blocks, static_samplers, dispatch_remap })
 }
 
 #[cfg(test)]

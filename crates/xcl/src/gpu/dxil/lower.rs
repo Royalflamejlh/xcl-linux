@@ -25,15 +25,24 @@ pub const VAR_BUDGET: u32 = 128 + 256;
 pub const VAR_FP16_RM: u32 = VAR_BUDGET + 1;
 /// the memory window the next access uses (`xcl_w`)
 pub const VAR_WIN: u32 = VAR_BUDGET + 2;
-/// split form, several console waves per group: exchanges so far, and the "partner never
-/// arrived" flag (`xcl_xk`, `xcl_x_dead`)
+/// split form, the spin exchange (compute and mesh groups): exchanges so far, and the "partner
+/// never arrived" flag (`xcl_xk`, `xcl_x_dead`)
 pub const VAR_XK: u32 = VAR_BUDGET + 3;
 pub const VAR_XDEAD: u32 = VAR_BUDGET + 4;
+/// multi-wave safe barrier: whether this hardware wave is still counted in `XCL_BAR_ALIVE`
+pub const VAR_BAR_ALIVE: u32 = VAR_BUDGET + 7;
+/// split form: LDS written since the halves last met (the recompiler's `xcl_x_lw`, `Lw::lds_in_order`)
+pub const VAR_XLW: u32 = VAR_BUDGET + 6;
 /// `tw0 + 1` of the last image store / atomic through the k-th T# of `Lw::img_writes` (16
 /// slots; the recompiler's `xcl_iw{srsrc}`)
 pub const VAR_IMG_WRITE: u32 = VAR_BUDGET + 8;
-/// loop iterations a lane may run (the recompiler's `xcl_budget`)
+/// loop iterations a lane may run (the recompiler's `xcl_budget`). The plain form of a compute
+/// program also counts each entry of a loop (`VAR_LOOP_PASSES`, `kernel::loop_passes`); the
+/// compact form (`compact`) and the per-lane form (`recomp::lower_dxil`) keep this budget alone.
 pub const LOOP_BUDGET: u32 = 1 << 16;
+/// the passes left to the current entry of the loop whose header is CFG block `b`:
+/// `VAR_LOOP_PASSES + b` (above the temporaries and `reload::VAR_RELOAD`'s variables)
+pub const VAR_LOOP_PASSES: u32 = 1 << 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dst {
@@ -64,6 +73,10 @@ pub struct MeshCtx {
     pub rec: Value,
     pub vtx: Value,
     pub prm: Value,
+    /// this thread has a vertex slot / a primitive slot in the record (its index is below the
+    /// record's `max_vertices` / `max_primitives`): a thread past either exports nothing
+    pub vok: Value,
+    pub pok: Value,
     pub outputs: Vec<crate::gpu::dxbc::SigElement>,
 }
 
@@ -100,10 +113,13 @@ impl Init {
         }
         let v = self.first(s, var);
         let cur = s.m.current_block();
-        let before = s.m.set_insert_before_term(false);
+        let before = s.m.set_insert_before_term(true);
         s.m.set_block(self.entry);
         let i32 = s.m.i32();
         let p = s.m.alloca(i32, 4);
+        // The slot lives in entry, but a DispatchX EXEC mask is defined at the
+        // prologue join. Initialize there so the store sees the selected mask.
+        s.m.set_block(s.m.def_block(v).unwrap_or(self.entry));
         s.m.store(p, v, 4);
         s.m.set_block(cur);
         s.m.set_insert_before_term(before);
@@ -118,7 +134,10 @@ impl Init {
         if var == super::lower_round::VAR_F32_MODE {
             return s.m.i32c(super::lower_round::MODE_INIT);
         }
-        if var == VAR_FP16_RM || var == VAR_WIN || var == VAR_XK || var == VAR_XDEAD || (VAR_IMG_WRITE..VAR_IMG_WRITE + 16).contains(&var) {
+        if var == VAR_BAR_ALIVE {
+            return s.m.i32c(1);
+        }
+        if var == VAR_FP16_RM || var == VAR_WIN || var == VAR_XK || var == VAR_XDEAD || var == VAR_XLW || (VAR_IMG_WRITE..VAR_IMG_WRITE + 16).contains(&var) {
             return s.m.i32c(0);
         }
         if var >= super::lower_mem::VAR_TMP {
@@ -133,6 +152,7 @@ impl Init {
             }
         }
         let cur = s.m.current_block();
+        let before = s.m.set_insert_before_term(true);
         s.m.set_block(self.entry);
         self.touched.insert(var);
         let io = self.io.expect("io");
@@ -146,17 +166,60 @@ impl Init {
             s.raw_load(io, off, 1)[0]
         };
         s.m.set_block(cur);
+        s.m.set_insert_before_term(before);
         v
+    }
+}
+
+#[cfg(test)]
+mod init_tests {
+    use super::{Init, VAR_BUDGET};
+    use crate::gpu::dxil::{container::Stage, shader::Shader};
+    use std::collections::{BTreeSet, HashMap};
+
+    fn after_terminated_entry() -> (Shader, Init) {
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let io = s.raw_uav(0, 0);
+        let entry = s.m.current_block();
+        let body = s.m.new_block();
+        s.m.br(body);
+        s.m.set_block(body);
+        let init = Init {
+            io: Some(io),
+            compute: None,
+            vgpr_base: None,
+            entry,
+            touched: BTreeSet::new(),
+            slots: HashMap::new(),
+            mem: None,
+        };
+        (s, init)
+    }
+
+    #[test]
+    fn lazy_register_load_precedes_an_entry_terminator() {
+        let (mut s, mut init) = after_terminated_entry();
+        let _ = init.first(&mut s, 4);
+        s.m.ret();
+        s.try_finish([1, 1, 1], None).expect("lazy register load after an entry branch");
+    }
+
+    #[test]
+    fn compact_register_slot_precedes_an_entry_terminator() {
+        let (mut s, mut init) = after_terminated_entry();
+        let _ = init.slot(&mut s, VAR_BUDGET);
+        s.m.ret();
+        s.try_finish([1, 1, 1], None).expect("compact register slot after an entry branch");
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Partner {
     Present,
-    /// several console waves per group: the halves pair up through arrival counters
+    /// a compute or mesh group (one console wave or several): the halves pair up through
+    /// arrival counters
     Spin,
     Missing,
-    Unsupported(&'static str),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -187,9 +250,16 @@ pub struct Lw {
     /// the windows come from the descriptor heap (`lower_window`; `mems` only counts them):
     /// Some(globallycoherent)
     pub heap_mem: Option<bool>,
+    /// Heap windows read without a branch (`recomp::HEAP_FLAT`; compute programs only).
+    pub heap_flat: bool,
     pub res: Option<RawUav>,
     /// the buffer format table (`FMT_INFO`), created on first use
     pub fmt_table: Option<Value>,
+    /// constant data after the program in the code region (`recomp::Options::rodata`:
+    /// (address from the program's start, dwords)) and its table, created on first use
+    /// (`rodata_loads`)
+    pub rodata: Vec<(u32, Vec<u32>)>,
+    pub rodata_table: Option<Value>,
     /// cached decoded format descriptors hoisted to `d3`'s defining block
     pub fmt_desc_cache: HashMap<(Value, Option<u32>), super::lower_mem::FmtDesc>,
     /// cached single-component format decode parameters hoisted to `d3`'s defining block
@@ -216,20 +286,35 @@ pub struct Lw {
     pub has_f64_round_op: bool,
     /// the T# SGPRs of the program's image stores and atomics (`recomp::emit::image_write_srsrcs`)
     pub img_writes: Vec<u64>,
+    /// highest VGPR index referenced by the program (for `v_movrel*` outside `Entry::Kernel`)
+    pub max_vgpr: u64,
     /// static samplers bound so far: (S#, comparison, handle) at `s<i>, space1`
     pub static_used: Vec<([u32; 4], bool, super::ops::Sampler)>,
     pub sampler_base: u32,
     pub exec_cache: HashMap<(Block, Value, Value), Value>,
+    /// dynamic block-start PC `(blk_pc_val, rep_blk_pc)` when lowering compact `S_GETPC_B64` blocks
+    pub compact_blk_pc: Option<(Value, u64)>,
+    /// dynamic 32-bit literal value when lowering a single-literal parameterized compact block
+    pub compact_lit: Option<Value>,
     /// groupshared exchange words of the split form
     /// split form: the halves' exchange words (storage, first index) and the lane counter
     pub xs: Option<(super::ops::GroupShared, u32)>,
     pub xw: Option<(super::ops::GroupShared, u32)>,
     /// arrival counters of the spin exchange (two per console wave)
     pub xc: Option<(super::ops::GroupShared, u32)>,
+    /// hardware waves of a compute or mesh thread group (None: another kind of entry), as the
+    /// HLSL emitter's `compute_or_mesh_hw_waves`
+    pub barrier_waves: Option<u32>,
+    /// multi-wave early-exit-safe `s_barrier` counters: `(groupshared, base)` where `base` is
+    /// `XCL_BAR_ALIVE` and `base + 1` is `XCL_BAR_STATE` (`(gen: 20, arrived: 12)`).
+    pub safe_bar: Option<(super::ops::GroupShared, u32)>,
     /// console waves per group, this thread's console wave and its partner half's lanes
     pub waves: u32,
     pub cw: Value,
     pub xn: Value,
+    /// a compute program whose lanes outside the launch EXEC have left (`kernel::compute_gate`):
+    /// that EXEC (lo, hi), every running lane's bit of which is set
+    pub live_exec: Option<(Value, Value)>,
     /// words per half in an exchange
     pub xslot: u32,
     /// the program's LDS (`xcl_lds`, 8192 dwords) and its last usable dword
@@ -264,6 +349,9 @@ pub struct Lw {
     /// when it is never read whole. Set by a caller that reads back only each lane's own bit
     /// (the per-lane form's bridge), so no exchange meets the other half.
     pub local_masks: bool,
+    /// split form: the program writes LDS (`recomp::emit::writes_lds`), so its LDS reads and
+    /// atomics keep the console wave's order (`VAR_XLW`)
+    pub writes_lds: bool,
 }
 
 impl Lw {
@@ -685,6 +773,10 @@ impl Lw {
     }
 
     /// 32-bit value of a scalar source code (0..255) or VALU source (256+ = VGPR).
+    fn lit_c(&mut self, lit: u32) -> Value {
+        self.compact_lit.unwrap_or_else(|| self.c(lit))
+    }
+
     pub fn code32(&mut self, code: u64, lit: Option<u32>, f16: bool) -> Option<Value> {
         Some(match code {
             0..=124 | 126 | 127 => self.sreg(code),
@@ -708,7 +800,7 @@ impl Lw {
                 self.u(z)
             }
             253 => self.scc(),
-            255 => self.c(lit?),
+            255 => self.lit_c(lit?),
             256..=511 => self.vreg(code - 256),
             235..=238 => self.c(0),
             239 => self.c(0x7FFF_FFFF),
@@ -732,9 +824,9 @@ impl Lw {
             251 | 252 | 253 => (self.code32(code, None, false)?, self.c(0)),
             255 => {
                 if f64 {
-                    (self.c(0), self.c(lit?))
+                    (self.c(0), self.lit_c(lit?))
                 } else {
-                    (self.c(lit?), self.c(0))
+                    (self.lit_c(lit?), self.c(0))
                 }
             }
             256..=510 => (self.vreg(code - 256), self.vreg(code - 255)),
@@ -751,7 +843,7 @@ impl Lw {
 
     pub fn read(&mut self, d: &Decoded, o: &Operand, f16: bool) -> Option<Value> {
         match o.field {
-            Some("LITERAL") => Some(self.c(d.literal?)),
+            Some("LITERAL") => Some(self.lit_c(d.literal?)),
             Some(f) => {
                 let v = Self::field(d, f);
                 let width = d.enc.field_width(f);
@@ -760,7 +852,7 @@ impl Lw {
                 }
                 match o.ty {
                     "OPR_SIMM16" => Some(self.c(v as u32)),
-                    "OPR_SIMM32" => Some(self.c(d.literal?)),
+                    "OPR_SIMM32" => Some(self.lit_c(d.literal?)),
                     _ => self.code32(v, d.literal, f16),
                 }
             }
@@ -1016,7 +1108,17 @@ impl Lw {
     fn sopp(&mut self, d: &Decoded, name: &str) -> LResult<()> {
         match name {
             "s_barrier" => {
-                self.s.barrier(super::ops::barrier::GROUP_SYNC);
+                // A compute or mesh group of several hardware waves uses the early-exit-safe,
+                // bounded LDS arrival barrier (`safe_barrier_sync`, matching `PRELUDE_SAFE_BARRIER`),
+                // so a console wave that left early (`s_endpgm` / loop budget) or skipped a barrier
+                // never hangs the remaining waves on PC hardware.
+                if self.safe_bar.is_some() {
+                    self.safe_barrier_sync();
+                } else {
+                    self.s.barrier(super::ops::barrier::GROUP_SYNC);
+                }
+                // (split form: both halves made their LDS writes before it)
+                self.lds_met();
                 Ok(())
             }
             "s_round_mode" => {
@@ -1305,8 +1407,17 @@ impl Lw {
             return err(d, "indirect branch");
         }
         if name == "s_getpc_b64" {
-            let pc = d.pc + d.len as u64;
-            let (lo, hi) = (self.c(pc as u32), self.c(0));
+            // the code region is addressed from 0 – with constant data after the program and
+            // several memory windows, above them all (`rodata_loads`), as the HLSL kernel
+            let lo = match self.compact_blk_pc {
+                Some((blk_pc, rep_blk_pc)) => {
+                    let rel = (d.pc + d.len as u64).wrapping_sub(rep_blk_pc) as u32;
+                    if rel == 0 { blk_pc } else { self.addc(blk_pc, rel) }
+                }
+                None => self.c((d.pc + d.len as u64) as u32),
+            };
+            let code_hi = if self.rodata.is_empty() || !self.windowed() { 0 } else { crate::gpu::recomp::CODE_ADDRESS_HI };
+            let hi = self.c(code_hi);
             self.write64(&dst, lo, hi);
             return Ok(());
         }
@@ -1538,13 +1649,28 @@ impl Lw {
         match scc {
             Scc::No => {}
             Scc::Nz => {
-                let c = self.nz(res);
+                let v = if self.ps_mask_live_scc(d, name) {
+                    let (lv, _) = self.live_lanes();
+                    self.and(res, lv)
+                } else {
+                    res
+                };
+                let c = self.nz(v);
                 self.set_scc(c);
             }
             Scc::Is(c) => self.set_scc(c),
         }
         self.write32(&dst, res);
         Ok(())
+    }
+
+    /// Whether a pixel-shader `s_and*` / `s_andn2*` operates on a lane mask (`VCC` / `EXEC`),
+    /// so its `SCC` should test live lanes only (parity with HLSL `mask_live` in `recomp/emit.rs`).
+    fn ps_mask_live_scc(&self, d: &Decoded, name: &str) -> bool {
+        self.is_pixel()
+            && d.enc.name == "ENC_SOP2"
+            && matches!(name, "s_and_b32" | "s_andn2_b32" | "s_and_b64" | "s_andn2_b64")
+            && ["SSRC0", "SSRC1", "SDST"].iter().any(|f| matches!(Self::field(d, f), 106 | 126))
     }
 
     fn smovrel(&mut self, d: &Decoded, name: &str) -> LResult<()> {
@@ -1703,20 +1829,20 @@ impl Lw {
             }
             "s_bfm_b64" => {
                 nz = false;
-                let wdt = self.andc(al, 63);
-                let off = self.andc(bl, 63);
-                let all = self.c64(u64::MAX);
-                let k64 = self.c(64);
-                let sh = self.sub(k64, wdt);
-                let sh = self.andc(sh, 63);
-                let sh = self.zext64(sh);
-                let m = self.bin(BinOp::LShr, all, sh);
-                let wz = self.cmpc(Pred::Eq, wdt, 0);
-                let z64 = self.c64(0);
-                let m = self.sel(wz, z64, m);
-                let off = self.zext64(off);
-                let r = self.bin(BinOp::Shl, m, off);
-                self.unpack64(r)
+                if let (Some(av), Some(bv)) = (self.s.m.const_u64(al), self.s.m.const_u64(bl)) {
+                    let r = ((1u64 << (av & 63)).wrapping_sub(1)) << (bv & 63);
+                    (self.c(r as u32), self.c((r >> 32) as u32))
+                } else {
+                    let wdt = self.andc(al, 63);
+                    let off = self.andc(bl, 63);
+                    let one = self.c64(1);
+                    let w64 = self.zext64(wdt);
+                    let bit = self.bin(BinOp::Shl, one, w64);
+                    let m = self.sub(bit, one);
+                    let o64 = self.zext64(off);
+                    let r = self.bin(BinOp::Shl, m, o64);
+                    self.unpack64(r)
+                }
             }
             "s_bfe_u64" | "s_bfe_i64" => {
                 let v = self.pack64(al, ah);
@@ -1780,6 +1906,12 @@ impl Lw {
         if nz {
             let c = if one_word {
                 self.nz(lo)
+            } else if self.ps_mask_live_scc(d, name) {
+                let (lv_lo, lv_hi) = self.live_lanes();
+                let ml = self.and(lo, lv_lo);
+                let mh = self.and(hi, lv_hi);
+                let o = self.or(ml, mh);
+                self.nz(o)
             } else {
                 let o = self.or(lo, hi);
                 self.nz(o)
@@ -1804,22 +1936,22 @@ impl Lw {
         self.trunc32(h)
     }
     pub fn bfm(&mut self, a: Value, b: Value) -> Value {
-        let w = self.andc(a, 31);
-        let wz = self.cmpc(Pred::Eq, w, 0);
-        let k = self.c(32);
-        let s = self.sub(k, w);
-        let s = self.andc(s, 31);
-        let all = self.c(u32::MAX);
-        let m = self.bin(BinOp::LShr, all, s);
-        let m = self.selc(wz, 0, m);
-        self.shl(m, b)
+        let m = if let Some(av) = self.s.m.const_u64(a) {
+            self.c((1u32 << (av & 31)).wrapping_sub(1))
+        } else {
+            let w = self.andc(a, 31);
+            let one = self.c(1);
+            let bit = self.bin(BinOp::Shl, one, w);
+            self.sub(bit, one)
+        };
+        if let (Some(mv), Some(bv)) = (self.s.m.const_u64(m), self.s.m.const_u64(b)) {
+            self.c((mv as u32) << (bv & 31))
+        } else {
+            self.shl(m, b)
+        }
     }
     pub fn ffbh_i(&mut self, v: Value) -> Value {
-        let z = self.c(0);
-        let neg = self.cmp(Pred::SLt, v, z);
-        let n = self.not(v);
-        let x = self.sel(neg, n, v);
-        self.lzcnt(x)
+        self.s.bit_count(BitCount::FirstbitSHi, v)
     }
     pub fn sbfe_u(&mut self, v: Value, c: Value) -> Value {
         let o = self.andc(c, 31);
@@ -2192,5 +2324,138 @@ mod saveexec_tests {
         assert_eq!(r.sgpr[126], 0xF000_FF00, "final EXEC_LO");
         assert_eq!(r.sgpr[127], 0xCAFE_BABE, "EXEC_HI must remain untouched in wave32");
         assert_eq!(r.scc, 1, "SCC = (final EXEC_LO != 0)");
+    }
+}
+
+#[cfg(test)]
+mod bfm_ffbh_tests {
+    use super::super::kernel::{self, KernelOptions};
+    use super::super::validate;
+    use crate::gpu::rdna2::encode;
+    use crate::gpu::recomp::runner;
+
+    fn prog(insns: &[(&str, &str, &[(&str, u64)])]) -> Vec<u8> {
+        let mut code = Vec::new();
+        for &(name, enc, fields) in insns {
+            code.extend(encode(name, enc, fields, None).unwrap_or_else(|e| panic!("{name}: {e}")));
+        }
+        code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        code
+    }
+
+    #[test]
+    fn bfm_and_ffbh_i_ir_and_gpu_parity() {
+        let ko = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+
+        // 1. Constant S_BFM_B64 folds with zero i64 ops and zero Int64Ops flag.
+        // Inline integers: 128 + k (k in 0..=64) => 160 = 32, 144 = 16, 128 = 0.
+        let const_bfm64 = prog(&[
+            ("S_BFM_B64", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 160), ("SSRC1", 144)]),
+            ("S_BFM_B64", "ENC_SOP2", &[("SDST", 2), ("SSRC0", 128), ("SSRC1", 144)]),
+        ]);
+        let dxil_const64 = kernel::translate(&const_bfm64, ko).expect("translate const s_bfm_b64");
+        validate::validate(&dxil_const64).expect("validate const s_bfm_b64");
+        let dis_const64 = validate::disassemble(&dxil_const64).expect("disasm const s_bfm_b64");
+        assert!(!dis_const64.contains("64-Bit integer"), "const s_bfm_b64 must not require Int64Ops:\n{dis_const64}");
+
+        // 2. V_FFBH_I32 / S_FLBIT_I32 lower directly to dx.op.unaryBits.i32(34, ...) (FirstbitSHi).
+        let ffbh_code = prog(&[
+            ("V_FFBH_I32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 256)]),
+            ("S_FLBIT_I32", "ENC_SOP1", &[("SDST", 1), ("SSRC0", 0)]),
+        ]);
+        let dxil_ffbh = kernel::translate(&ffbh_code, ko).expect("translate ffbh_i");
+        validate::validate(&dxil_ffbh).expect("validate ffbh_i");
+        let dis_ffbh = validate::disassemble(&dxil_ffbh).expect("disasm ffbh_i");
+        assert!(dis_ffbh.contains("call i32 @dx.op.unaryBits.i32(i32 34,"), "ffbh_i must emit FirstbitSHi:\n{dis_ffbh}");
+        assert!(!dis_ffbh.contains("icmp slt"), "ffbh_i must not emit manual sign-bit branch/select:\n{dis_ffbh}");
+
+        // 3. Dynamic V_BFM_B32 / S_BFM_B32 / S_BFM_B64 lower without icmp/select.
+        let bfm_code = prog(&[
+            ("V_BFM_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", 256), ("SRC1", 257)]),
+            ("S_BFM_B32", "ENC_SOP2", &[("SDST", 4), ("SSRC0", 2), ("SSRC1", 3)]),
+            ("S_BFM_B64", "ENC_SOP2", &[("SDST", 6), ("SSRC0", 2), ("SSRC1", 3)]),
+        ]);
+        let dxil_bfm = kernel::translate(&bfm_code, ko).expect("translate dynamic bfm");
+        validate::validate(&dxil_bfm).expect("validate dynamic bfm");
+        let dis_bfm = validate::disassemble(&dxil_bfm).expect("disasm dynamic bfm");
+        assert!(!dis_bfm.contains("select i32"), "bfm must not emit select:\n{dis_bfm}");
+        assert!(!dis_bfm.contains("select i64"), "s_bfm_b64 must not emit select:\n{dis_bfm}");
+
+        // 4. GPU parity across edge cases.
+        if !matches!(runner::wave32_supported(), Ok(true)) {
+            runner::skip_test("no wave32");
+            return;
+        }
+        // Constant s_bfm_b64 GPU check.
+        let r0 = runner::run(&dxil_const64, &runner::KernelState::default(), &[]).expect("run const s_bfm_b64");
+        let want_const64 = ((1u64 << 32) - 1) << 16;
+        assert_eq!(r0.sgpr[0], want_const64 as u32);
+        assert_eq!(r0.sgpr[1], (want_const64 >> 32) as u32);
+        assert_eq!((r0.sgpr[2], r0.sgpr[3]), (0, 0));
+
+        // V_FFBH_I32 / S_FLBIT_I32 GPU check.
+        let ffbh_vals: [u32; 12] = [
+            0,
+            u32::MAX,
+            1,
+            (-2i32) as u32,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0x0000_0080,
+            0xFFFF_FF7F,
+            0x0001_0000,
+            0xFFFE_FFFF,
+            0x4000_0000,
+            0xBFFF_FFFF,
+        ];
+        let mut st_f = runner::KernelState::default();
+        st_f.sgpr[0] = 0xFFFF_FF7F;
+        for (l, &v) in ffbh_vals.iter().enumerate() {
+            st_f.vgpr[l][0] = v;
+        }
+        let rf = runner::run(&dxil_ffbh, &st_f, &[]).expect("run ffbh_i");
+        let ref_ffbh_i = |v: u32| -> u32 {
+            let x = if (v as i32) < 0 { !v } else { v };
+            if x == 0 { u32::MAX } else { x.leading_zeros() }
+        };
+        for (l, &v) in ffbh_vals.iter().enumerate() {
+            assert_eq!(rf.vgpr[l][1], ref_ffbh_i(v), "v_ffbh_i32({v:#010x})");
+        }
+        assert_eq!(rf.sgpr[1], ref_ffbh_i(st_f.sgpr[0]), "s_flbit_i32");
+
+        // Dynamic V_BFM_B32 / S_BFM_B32 / S_BFM_B64 GPU check.
+        let pairs: [(u32, u32); 12] = [
+            (0, 0),
+            (0, 17),
+            (1, 0),
+            (1, 31),
+            (16, 8),
+            (31, 0),
+            (31, 1),
+            (32, 0),
+            (35, 33),
+            (63, 0),
+            (63, 1),
+            (64, 15),
+        ];
+        let mut st_b = runner::KernelState::default();
+        for (l, &(w, o)) in pairs.iter().enumerate() {
+            st_b.vgpr[l][0] = w;
+            st_b.vgpr[l][1] = o;
+        }
+        for &(sw, so) in &[(0u32, 16u32), (31, 1), (32, 32), (63, 1), (64, 5)] {
+            st_b.sgpr[2] = sw;
+            st_b.sgpr[3] = so;
+            let rb = runner::run(&dxil_bfm, &st_b, &[]).expect("run bfm");
+            for (l, &(w, o)) in pairs.iter().enumerate() {
+                let want32 = ((1u32 << (w & 31)).wrapping_sub(1)) << (o & 31);
+                assert_eq!(rb.vgpr[l][2], want32, "v_bfm_b32({w}, {o})");
+            }
+            let want_s32 = ((1u32 << (sw & 31)).wrapping_sub(1)) << (so & 31);
+            assert_eq!(rb.sgpr[4], want_s32, "s_bfm_b32({sw}, {so})");
+            let want_s64 = ((1u64 << (sw & 63)).wrapping_sub(1)) << (so & 63);
+            assert_eq!(rb.sgpr[6], want_s64 as u32, "s_bfm_b64 lo({sw}, {so})");
+            assert_eq!(rb.sgpr[7], (want_s64 >> 32) as u32, "s_bfm_b64 hi({sw}, {so})");
+        }
     }
 }

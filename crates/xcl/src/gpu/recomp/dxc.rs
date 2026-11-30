@@ -9,18 +9,20 @@
 //! kept for `report.json` ([`toolchain`]).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use windows::core::{Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Graphics::Direct3D::Dxc::{
     CLSID_DxcCompiler, CLSID_DxcLinker, CLSID_DxcUtils, DxcBuffer, IDxcBlob, IDxcBlobEncoding, IDxcCompiler3, IDxcLinker, IDxcResult, IDxcUtils, DXC_CP, DXC_CP_UTF8,
 };
+use windows::Win32::System::Com::{IMalloc, IMalloc_Impl};
 
 type CreateInstance = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+type CreateInstance2 = unsafe extern "system" fn(*mut c_void, *const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
 
 /// A dotted version, `10.0.26100.0` or `1.9.2602.17`, as four numbers (missing ones are 0).
 fn parse_version(s: &str) -> Option<[u32; 4]> {
@@ -193,7 +195,7 @@ unsafe fn library(create: CreateInstance, class: &GUID, file: &Path) -> Library 
     lib
 }
 
-static LIB: OnceLock<Result<(PathBuf, usize), String>> = OnceLock::new();
+static LIB: OnceLock<Result<(PathBuf, usize, Option<usize>), String>> = OnceLock::new();
 static TOOLCHAIN: OnceLock<Toolchain> = OnceLock::new();
 
 /// The DXC in use; empty while none is loaded (asking does not load it).
@@ -307,10 +309,10 @@ mod version_tests {
 
 /// Folder with dxcompiler.dll (+ dxil.dll) that will be used.
 pub fn location() -> Result<&'static Path, String> {
-    load().map(|(p, _)| p.as_path())
+    load().map(|(p, ..)| p.as_path())
 }
 
-fn load() -> Result<&'static (PathBuf, usize), String> {
+fn load() -> Result<&'static (PathBuf, usize, Option<usize>), String> {
     LIB.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
         for dir in candidates() {
@@ -326,6 +328,7 @@ fn load() -> Result<&'static (PathBuf, usize), String> {
                     continue;
                 }
                 if let Some(f) = GetProcAddress(h, b"DxcCreateInstance\0".as_ptr()) {
+                    let f2 = GetProcAddress(h, b"DxcCreateInstance2\0".as_ptr()).map(|f| f as usize);
                     let mut t = Toolchain { dir: dir.display().to_string(), ..Default::default() };
                     t.dxcompiler = library(std::mem::transmute::<usize, CreateInstance>(f as usize), &CLSID_DxcCompiler, &dxc);
                     if let Some(g) = if signer.is_null() { None } else { GetProcAddress(signer, b"DxcCreateInstance\0".as_ptr()) } {
@@ -337,7 +340,7 @@ fn load() -> Result<&'static (PathBuf, usize), String> {
                         crate::xlog_warn!("DXC {} is older than {}.{}: {OUTDATED_COST}; {OUTDATED_FIX}", t.dxcompiler, RECOMMENDED.0, RECOMMENDED.1);
                     }
                     let _ = TOOLCHAIN.set(t);
-                    return Ok((dir, f as usize));
+                    return Ok((dir, f as usize, f2));
                 }
             }
         }
@@ -349,12 +352,88 @@ fn load() -> Result<&'static (PathBuf, usize), String> {
 
 /// The PC compiler's DxcCreateInstance (for titles that use the console's `dxcompiler_xs.dll`).
 pub fn create_instance() -> Option<usize> {
-    load().ok().map(|&(_, f)| f)
+    load().ok().map(|&(_, f, _)| f)
 }
 
 fn create_fn() -> Result<CreateInstance, String> {
-    let &(_, f) = load()?;
+    let &(_, f, _) = load()?;
     Ok(unsafe { std::mem::transmute::<usize, CreateInstance>(f) })
+}
+
+fn create2_fn() -> Result<Option<CreateInstance2>, String> {
+    let &(_, _, f) = load()?;
+    Ok(f.map(|f| unsafe { std::mem::transmute::<usize, CreateInstance2>(f) }))
+}
+
+/// A serialized process heap for one DXC compiler. DXC allocates heavily through `IMalloc`;
+/// one private heap per compiler keeps its workers off the process heap's global lock.
+/// The heap is never destroyed: a block DXC keeps after its compiler and allocator are gone
+/// (lazily made global state, freed later through another compiler) must stay valid.
+/// Pool workers never exit, so their heaps live until the process ends anyway.
+#[windows::core::implement(IMalloc)]
+struct DxcMalloc {
+    heap: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// DXC may allocate and release through the interface on its own internal threads. The heap is
+// serialized and the handle never changes, so sharing the COM object is safe.
+unsafe impl Send for DxcMalloc {}
+unsafe impl Sync for DxcMalloc {}
+
+impl DxcMalloc {
+    fn new() -> Result<Self, String> {
+        let heap = unsafe { windows_sys::Win32::System::Memory::HeapCreate(0, 0, 0) };
+        if heap.is_null() {
+            Err(format!("HeapCreate for DXC: {}", std::io::Error::last_os_error()))
+        } else {
+            Ok(Self { heap })
+        }
+    }
+}
+
+impl IMalloc_Impl for DxcMalloc_Impl {
+    fn Alloc(&self, cb: usize) -> *mut c_void {
+        unsafe { windows_sys::Win32::System::Memory::HeapAlloc(self.heap, 0, cb) }
+    }
+
+    fn Realloc(&self, pv: *const c_void, cb: usize) -> *mut c_void {
+        unsafe {
+            if pv.is_null() {
+                return windows_sys::Win32::System::Memory::HeapAlloc(self.heap, 0, cb);
+            }
+            if cb == 0 {
+                let _ = windows_sys::Win32::System::Memory::HeapFree(self.heap, 0, pv);
+                return std::ptr::null_mut();
+            }
+            windows_sys::Win32::System::Memory::HeapReAlloc(self.heap, 0, pv, cb)
+        }
+    }
+
+    fn Free(&self, pv: *const c_void) {
+        if !pv.is_null() {
+            let _ = unsafe { windows_sys::Win32::System::Memory::HeapFree(self.heap, 0, pv) };
+        }
+    }
+
+    fn GetSize(&self, pv: *const c_void) -> usize {
+        if pv.is_null() {
+            usize::MAX
+        } else {
+            unsafe { windows_sys::Win32::System::Memory::HeapSize(self.heap, 0, pv) }
+        }
+    }
+
+    fn DidAlloc(&self, pv: *const c_void) -> i32 {
+        if pv.is_null() {
+            -1
+        } else {
+            (unsafe { windows_sys::Win32::System::Memory::HeapValidate(self.heap, 0, pv) } != 0) as i32
+        }
+    }
+
+    fn HeapMinimize(&self) {
+        unsafe { windows_sys::Win32::System::Memory::HeapCompact(self.heap, 0) };
+    }
 }
 
 thread_local! {
@@ -366,16 +445,190 @@ fn compiler() -> Result<IDxcCompiler3, String> {
         if let Some(x) = c.borrow().as_ref() {
             return Ok(x.clone());
         }
-        let create = create_fn()?;
-        let mut p = std::ptr::null_mut();
-        let hr = unsafe { create(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut p) };
-        if hr.is_err() || p.is_null() {
-            return Err(format!("DxcCreateInstance: {hr:?}"));
-        }
-        let x = unsafe { IDxcCompiler3::from_raw(p) };
+        let (x, _) = new_compiler(create2_fn()?, create_fn()?)?;
         *c.borrow_mut() = Some(x.clone());
         Ok(x)
     })
+}
+
+/// A compiler on a private heap through `create2` (true), or, when that path fails in any way
+/// (no heap, an error HRESULT, no object), through `create` on the process heap (false).
+fn new_compiler(create2: Option<CreateInstance2>, create: CreateInstance) -> Result<(IDxcCompiler3, bool), String> {
+    let mut p = std::ptr::null_mut();
+    if let Some(create2) = create2 {
+        let private = DxcMalloc::new().and_then(|m| {
+            let malloc: IMalloc = m.into();
+            let hr = unsafe { create2(malloc.as_raw(), &CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut p) };
+            if hr.is_ok() && !p.is_null() {
+                Ok(())
+            } else {
+                Err(format!("DxcCreateInstance2: {hr:?}"))
+            }
+        });
+        match private {
+            Ok(()) => {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    crate::xlog_info!("DXC: compiler workers use private heaps");
+                }
+                return Ok((unsafe { IDxcCompiler3::from_raw(p) }, true));
+            }
+            Err(e) => {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    crate::xlog_warn!("DXC: no compiler on a private heap ({e}); using DxcCreateInstance");
+                }
+                p = std::ptr::null_mut();
+            }
+        }
+    }
+    let hr = unsafe { create(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut p) };
+    if hr.is_err() || p.is_null() {
+        return Err(format!("DxcCreateInstance: {hr:?}"));
+    }
+    Ok((unsafe { IDxcCompiler3::from_raw(p) }, false))
+}
+
+#[cfg(test)]
+mod private_heap_tests {
+    use super::*;
+
+    #[test]
+    fn private_dxc_allocator_obeys_imalloc_contract() {
+        let malloc: IMalloc = DxcMalloc::new().unwrap().into();
+        unsafe {
+            let zero = malloc.Alloc(0);
+            assert!(!zero.is_null());
+            assert_eq!(malloc.DidAlloc(Some(zero)), 1);
+            malloc.Free(Some(zero));
+
+            let p = malloc.Alloc(16);
+            assert!(!p.is_null());
+            for i in 0..16 {
+                p.cast::<u8>().add(i).write(i as u8);
+            }
+            assert!(malloc.GetSize(Some(p)) >= 16);
+            assert_eq!(malloc.DidAlloc(Some(p)), 1);
+
+            let grown = malloc.Realloc(Some(p), 64);
+            assert!(!grown.is_null());
+            for i in 0..16 {
+                assert_eq!(grown.cast::<u8>().add(i).read(), i as u8);
+            }
+            assert!(malloc.Realloc(Some(grown), 0).is_null());
+
+            let from_null = malloc.Realloc(None, 8);
+            assert!(!from_null.is_null());
+            malloc.Free(Some(from_null));
+            malloc.Free(None);
+        }
+    }
+
+    #[test]
+    fn private_allocators_compile_on_two_threads() {
+        if location().is_err() {
+            crate::gpu::recomp::runner::skip_test("no DXC");
+            return;
+        }
+        if create2_fn().ok().flatten().is_none() {
+            crate::gpu::recomp::runner::skip_test("DXC has no DxcCreateInstance2");
+            return;
+        }
+        let start = Arc::new(std::sync::Barrier::new(3));
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = [1, 2]
+                .into_iter()
+                .map(|x| {
+                    let start = start.clone();
+                    scope.spawn(move || {
+                        start.wait();
+                        let src = format!("[numthreads({x}, 1, 1)] void main() {{}}");
+                        compile_here(&src, "main", "cs_6_6", &[])
+                    })
+                })
+                .collect();
+            start.wait();
+            for thread in threads {
+                let dxil = thread.join().unwrap().unwrap();
+                assert!(valid_dxil_container(&dxil));
+            }
+        });
+    }
+
+    #[test]
+    fn private_dxc_heap_outlives_its_allocator() {
+        // a block DXC keeps after the compiler and its allocator are released (e.g. lazily made
+        // global state) is still memory: the heap is not destroyed with the allocator
+        let malloc: IMalloc = DxcMalloc::new().unwrap().into();
+        let p = unsafe { malloc.Alloc(4096) }.cast::<u8>();
+        assert!(!p.is_null());
+        unsafe { std::ptr::write_bytes(p, 0x5a, 4096) };
+        drop(malloc);
+        assert!((0..4096).all(|i| unsafe { p.add(i).read() } == 0x5a));
+    }
+
+    unsafe extern "system" fn no_interface(_: *mut c_void, _: *const GUID, _: *const GUID, p: *mut *mut c_void) -> HRESULT {
+        unsafe { *p = std::ptr::null_mut() };
+        HRESULT(0x8000_4002u32 as i32) // E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn class_not_registered(_: *mut c_void, _: *const GUID, _: *const GUID, p: *mut *mut c_void) -> HRESULT {
+        unsafe { *p = std::ptr::null_mut() };
+        HRESULT(0x8004_0154u32 as i32) // REGDB_E_CLASSNOTREG
+    }
+
+    unsafe extern "system" fn ok_without_object(_: *mut c_void, _: *const GUID, _: *const GUID, p: *mut *mut c_void) -> HRESULT {
+        unsafe { *p = std::ptr::null_mut() };
+        HRESULT(0)
+    }
+
+    #[test]
+    fn failed_private_heap_compiler_falls_back_to_dxc_create_instance() {
+        if location().is_err() {
+            crate::gpu::recomp::runner::skip_test("no DXC");
+            return;
+        }
+        let create = create_fn().unwrap();
+        for create2 in [no_interface as CreateInstance2, class_not_registered, ok_without_object] {
+            let (c, private) = new_compiler(Some(create2), create).unwrap();
+            assert!(!private);
+            let dxil = compile_with(&c, "[numthreads(4, 1, 1)] void main() {}", "main", "cs_6_6", &[]).unwrap();
+            assert!(valid_dxil_container(&dxil));
+        }
+    }
+
+    #[test]
+    fn private_heap_compiler_gives_the_same_dxil_as_the_process_heap() {
+        if location().is_err() {
+            crate::gpu::recomp::runner::skip_test("no DXC");
+            return;
+        }
+        let Some(create2) = create2_fn().unwrap() else {
+            crate::gpu::recomp::runner::skip_test("DXC has no DxcCreateInstance2");
+            return;
+        };
+        let create = create_fn().unwrap();
+        let (private, on_private) = new_compiler(Some(create2), create).unwrap();
+        let (plain, on_plain) = new_compiler(None, create).unwrap();
+        assert!(on_private && !on_plain);
+        let src = r#"
+            Texture2D<float4> t : register(t0);
+            SamplerState s : register(s0);
+            cbuffer c : register(b0) { float4 k[8]; uint n; };
+            float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+                float4 acc = 0;
+                [loop] for (uint i = 0; i < n; i++) {
+                    float4 x = t.Sample(s, uv + k[i & 7].xy);
+                    acc = x.a > 0.5 ? acc + x * k[i & 7] : max(acc, x.zyxw);
+                }
+                return acc * rsqrt(dot(acc, acc) + 1e-6);
+            }
+        "#;
+        let a = compile_with(&private, src, "main", "ps_6_6", &[]).unwrap();
+        let b = compile_with(&plain, src, "main", "ps_6_6", &[]).unwrap();
+        assert!(valid_dxil_container(&a));
+        assert_eq!(a, b);
+    }
 }
 
 /// Stack of the thread DXC runs on: its LLVM passes recurse along long dependency chains of
@@ -391,10 +644,105 @@ struct Job {
     reply: std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
     /// one of the title's threads waits for it
     wanted: Wanted,
+    /// time from submission until a worker admits this compile under the memory limit
+    queue_stall: Option<crate::stall::Span<'static>>,
+}
+
+struct CompileQueue {
+    jobs: Mutex<VecDeque<Job>>,
+    changed: Condvar,
+    workers: AtomicUsize,
+}
+
+impl CompileQueue {
+    fn new() -> Self {
+        Self { jobs: Mutex::new(VecDeque::new()), changed: Condvar::new(), workers: AtomicUsize::new(0) }
+    }
+
+    fn push(&self, job: Job) -> Result<(), Job> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if self.workers.load(Ordering::Acquire) == 0 {
+            return Err(job);
+        }
+        jobs.push_back(job);
+        drop(jobs);
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    fn take(&self) -> Job {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = take_next_job(&mut jobs) {
+                return job;
+            }
+            jobs = self.changed.wait(jobs).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct CompileWorker(Arc<CompileQueue>);
+
+impl Drop for CompileWorker {
+    fn drop(&mut self) {
+        if self.0.workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.jobs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+}
+
+/// Wanted jobs overtake unwanted ones; both classes remain FIFO.
+fn take_next_job(jobs: &mut VecDeque<Job>) -> Option<Job> {
+    let position = jobs.iter().position(|job| (job.wanted)()).unwrap_or(0);
+    jobs.remove(position)
 }
 
 /// Whether one of the title's threads waits for a compile (asked again while it is held back).
 pub type Wanted = Box<dyn Fn() -> bool + Send>;
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn job(name: &str, wanted: Wanted) -> Job {
+        let (reply, _) = std::sync::mpsc::channel();
+        Job {
+            src: name.into(),
+            entry: String::new(),
+            profile: String::new(),
+            extra: Vec::new(),
+            reply,
+            wanted,
+            queue_stall: None,
+        }
+    }
+
+    #[test]
+    fn wanted_dxc_jobs_overtake_background_fifo() {
+        let mut jobs = VecDeque::from([
+            job("background-1", Box::new(|| false)),
+            job("wanted-1", Box::new(|| true)),
+            job("wanted-2", Box::new(|| true)),
+            job("background-2", Box::new(|| false)),
+        ]);
+        let order: Vec<_> = (0..4).map(|_| take_next_job(&mut jobs).unwrap().src).collect();
+        assert_eq!(order, ["wanted-1", "wanted-2", "background-1", "background-2"]);
+    }
+
+    #[test]
+    fn queued_job_is_rechecked_after_foreground_promotion() {
+        let wanted = Arc::new(AtomicBool::new(false));
+        let check = wanted.clone();
+        let mut jobs = VecDeque::from([
+            job("background", Box::new(|| false)),
+            job("promoted", Box::new(move || check.load(Ordering::Acquire))),
+        ]);
+        wanted.store(true, Ordering::Release);
+        assert_eq!(take_next_job(&mut jobs).unwrap().src, "promoted");
+        assert_eq!(take_next_job(&mut jobs).unwrap().src, "background");
+    }
+}
 
 /// Compiles the title waits for that go on at once however little commit is left (each takes
 /// 0.1 – 0.7 GB).
@@ -424,15 +772,60 @@ pub fn set_memory_reserve(gb: u64) {
 }
 
 /// Compiles running on the DXC workers (`wait_for_memory` lets them in).
-static WORKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct MemoryGate {
+    gate: Mutex<()>,
+    working: std::sync::atomic::AtomicUsize,
+}
+
+impl MemoryGate {
+    const fn new() -> Self {
+        Self { gate: Mutex::new(()), working: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    /// Evaluates commit headroom and `WANTED_AT_ONCE` atomically with `working` admission so
+    /// concurrent worker wakeups cannot admit a burst past either cap.
+    fn try_admit(&self, reserve_bytes: u64, avail: impl FnOnce() -> Option<u64>, timed_out: bool, wanted: &Wanted) -> bool {
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.working.load(Ordering::Acquire);
+        let need = reserve_bytes.saturating_add((cur as u64) << 30);
+        let plenty = avail().is_none_or(|a| a >= need);
+        if plenty || timed_out || cur == 0 || (cur < WANTED_AT_ONCE && wanted()) {
+            self.working.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+
+    /// Waits until [`Self::try_admit`] grants a slot, sleeping outside the gate mutex.
+    fn wait_with(&self, reserve_bytes: u64, mut avail: impl FnMut() -> Option<u64>, timeout: std::time::Duration, wanted: &Wanted) {
+        let start = std::time::Instant::now();
+        while !self.try_admit(reserve_bytes, &mut avail, start.elapsed() >= timeout, wanted) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn release(&self) {
+        self.working.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+static MEMORY_GATE: MemoryGate = MemoryGate::new();
 
 /// A compile let in by `wait_for_memory`, until it is dropped.
 pub struct MemorySlot;
 
 impl Drop for MemorySlot {
     fn drop(&mut self) {
-        WORKING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        MEMORY_GATE.release();
     }
+}
+
+/// Available page-file commit bytes from Windows, or `None` if the query fails.
+fn avail_page_file() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile)
 }
 
 /// Before a compile: with 6 GB of commit left or more, plus 1 GB for every compile already
@@ -444,55 +837,55 @@ impl Drop for MemorySlot {
 /// of its threads waited for cold compiles, four of which stood in this queue, until its watchdog
 /// ended it.
 pub fn wait_for_memory(wanted: &Wanted) -> MemorySlot {
-    use std::sync::atomic::Ordering;
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let start = std::time::Instant::now();
-    loop {
-        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        let need = (RESERVE_GB.load(Ordering::Relaxed) << 30) + ((WORKING.load(Ordering::Acquire) as u64) << 30);
-        let plenty = unsafe { GlobalMemoryStatusEx(&mut m) } == 0 || m.ullAvailPageFile >= need;
-        if plenty || start.elapsed().as_secs() >= 60 || (WORKING.load(Ordering::Acquire) < WANTED_AT_ONCE && wanted()) {
-            WORKING.fetch_add(1, Ordering::AcqRel);
-            return MemorySlot;
-        }
-        if WORKING.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            return MemorySlot;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    MEMORY_GATE.wait_with(RESERVE_GB.load(Ordering::Relaxed) << 30, avail_page_file, std::time::Duration::from_secs(60), wanted);
+    MemorySlot
 }
 
 /// DXC workers (`compile_threads`, each with its own compiler and a `DXC_STACK` stack), started
 /// on first use; callers wait for their job.
-fn pool() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<Job>> {
-    static POOL: OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+fn pool() -> &'static Arc<CompileQueue> {
+    static POOL: OnceLock<Arc<CompileQueue>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let queue = Arc::new(CompileQueue::new());
         for k in 0..compile_threads() {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new().name(format!("xcl-dxc-{k}")).stack_size(DXC_STACK).spawn(move || loop {
-                let job = match rx.lock().unwrap().recv() {
-                    Ok(j) => j,
-                    Err(_) => return,
-                };
-                let _slot = wait_for_memory(&job.wanted);
-                let extra: Vec<&str> = job.extra.iter().map(|s| s.as_str()).collect();
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile_here(&job.src, &job.entry, &job.profile, &extra)))
-                    .unwrap_or_else(|_| Err("DXC: panic in the compile thread".into()));
-                let _ = job.reply.send(r);
-            });
+            let worker_queue = queue.clone();
+            queue.workers.fetch_add(1, Ordering::Release);
+            if std::thread::Builder::new().name(format!("xcl-dxc-{k}")).stack_size(DXC_STACK).spawn(move || {
+                let _worker = CompileWorker(worker_queue.clone());
+                loop {
+                    let job = worker_queue.take();
+                    let Job { src, entry, profile, extra, reply, wanted, queue_stall } = job;
+                    let _slot = wait_for_memory(&wanted);
+                    drop(queue_stall);
+                    let extra: Vec<&str> = extra.iter().map(|s| s.as_str()).collect();
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _stall = crate::stall::span(crate::stall::StallKind::DxcCompile);
+                        compile_here(&src, &entry, &profile, &extra)
+                    }))
+                        .unwrap_or_else(|_| Err("DXC: panic in the compile thread".into()));
+                    let _ = reply.send(r);
+                }
+            }).is_err() {
+                queue.workers.fetch_sub(1, Ordering::AcqRel);
+            }
         }
-        std::sync::Mutex::new(tx)
+        queue
     })
 }
 
 /// Compile HLSL to signed DXIL. `profile` e.g. "cs_6_6"; `extra` are dxc arguments.
 pub fn compile(src: &str, entry: &str, profile: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
     let (reply, rx) = std::sync::mpsc::channel();
-    let job = Job { src: src.into(), entry: entry.into(), profile: profile.into(), extra: extra.iter().map(|s| s.to_string()).collect(), reply, wanted: crate::hle::d3d12x::pso_async::wanted_here() };
-    pool().lock().unwrap().send(job).map_err(|_| "DXC: no compile threads".to_string())?;
+    let job = Job {
+        src: src.into(),
+        entry: entry.into(),
+        profile: profile.into(),
+        extra: extra.iter().map(|s| s.to_string()).collect(),
+        reply,
+        wanted: crate::hle::d3d12x::pso_async::wanted_here(),
+        queue_stall: crate::stall::span(crate::stall::StallKind::DxcQueue),
+    };
+    pool().push(job).map_err(|_| "DXC: no compile threads".to_string())?;
     rx.recv().map_err(|_| "DXC: the compile thread exited".to_string())?
 }
 
@@ -505,15 +898,11 @@ fn compile_here(src: &str, entry: &str, profile: &str, extra: &[&str]) -> Result
     // linear this way (`emit::linked_form`). Anything wrong with it: as one program, as before.
     if profile.starts_with("cs_") && linking() {
         if let Some((program, library)) = super::emit::linked_form(src, LINK_MIN_ACCESSES) {
-            match compile_linked(&program, &library, entry, profile, extra) {
-                Ok(dxil) => return Ok(dxil),
-                Err(e) => {
-                    // the same DXC fails the same way for the next program: stop trying
-                    if LINK_GATE.close() {
-                        crate::xlog_warn!("DXC: a program could not be linked with its memory accessors, compiled whole, and no more programs are linked: {e}");
-                    }
-                }
-            }
+            return compile_linked_or_fallback(
+                &LINK_GATE,
+                || compile_linked(&program, &library, entry, profile, extra),
+                || compile_whole(src, entry, profile, extra),
+            );
         }
     }
     compile_whole(src, entry, profile, extra)
@@ -544,6 +933,47 @@ impl LinkGate {
 
 static LINK_GATE: LinkGate = LinkGate::new();
 
+pub(crate) fn is_oom_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("0x8007000e") || lower.contains("e_outofmemory")
+}
+
+/// Try `linked()` while `gate` is open; transient OOM propagates without closing `gate` or
+/// falling back to the heavier `whole()`, while deterministic failures close `gate` and retry whole.
+fn compile_linked_or_fallback(
+    gate: &LinkGate,
+    linked: impl FnOnce() -> Result<Vec<u8>, String>,
+    whole: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    if !gate.open() {
+        return whole();
+    }
+    match linked() {
+        Ok(dxil) => Ok(dxil),
+        Err(e) if is_oom_error(&e) => Err(e),
+        Err(e) => {
+            // the same DXC fails the same way for the next program: stop trying
+            if gate.close() {
+                crate::xlog_warn!("DXC: a program could not be linked with its memory accessors, compiled whole, and no more programs are linked: {e}");
+            }
+            whole()
+        }
+    }
+}
+
+fn link_opt_args<'a>(src_len: usize, extra: &'a [&'a str]) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(extra.len() + 3);
+    if !extra.iter().any(|a| a.starts_with("-O") || *a == "-Od") {
+        if src_len > UNOPTIMISED_ABOVE {
+            args.extend(["-O0", "-opt-disable", "debug-nops"]);
+        } else if src_len > 1024 * 1024 {
+            args.push("-O1");
+        }
+    }
+    args.extend(extra.iter().copied());
+    args
+}
+
 /// `XCL_LINK_MEM=0`: every program is compiled whole (into the same cache: compare with
 /// another `XCL_DXIL_CACHE`).
 fn linking() -> bool {
@@ -568,6 +998,7 @@ fn kept_once<T: Clone>(map: &Mutex<Option<HashMap<String, Arc<Mutex<Option<T>>>>
 /// Compile `program` and `library` (its memory accessors, kept once compiled) as libraries and
 /// link them to `profile`.
 fn compile_linked(program: &str, library: &str, entry: &str, profile: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
+    let program_src_len = program.len();
     let model = profile.split_once('_').map_or("6_6", |(_, m)| m);
     let lib = format!("lib_{model}");
     let accessors = {
@@ -584,17 +1015,20 @@ fn compile_linked(program: &str, library: &str, entry: &str, profile: &str, extr
         }
         Ok(p)
     };
+    let link_args_w: Vec<Vec<u16>> = link_opt_args(program_src_len, extra).into_iter().map(crate::util::wide).collect();
+    let link_ptrs: Vec<PCWSTR> = link_args_w.iter().map(|a| PCWSTR(a.as_ptr())).collect();
     unsafe {
         let linker = IDxcLinker::from_raw(instance(&CLSID_DxcLinker, &IDxcLinker::IID)?);
         let utils = IDxcUtils::from_raw(instance(&CLSID_DxcUtils, &IDxcUtils::IID)?);
         let names = [crate::util::wide("program"), crate::util::wide("accessors")];
         for (name, dxil) in names.iter().zip([&program, &*accessors]) {
-            let blob = utils.CreateBlob(dxil.as_ptr() as *const c_void, dxil.len() as u32, DXC_CP(0)).map_err(|e| format!("CreateBlob: {e}"))?;
+            let len = u32::try_from(dxil.len()).map_err(|_| "DXIL library larger than 4 GiB".to_string())?;
+            let blob = utils.CreateBlob(dxil.as_ptr() as *const c_void, len, DXC_CP(0)).map_err(|e| format!("CreateBlob: {e}"))?;
             linker.RegisterLibrary(PCWSTR(name.as_ptr()), &blob).map_err(|e| format!("RegisterLibrary: {e}"))?;
         }
         let (entry, profile) = (crate::util::wide(entry), crate::util::wide(profile));
         let r = linker
-            .Link(PCWSTR(entry.as_ptr()), PCWSTR(profile.as_ptr()), &names.each_ref().map(|n| PCWSTR(n.as_ptr())), None)
+            .Link(PCWSTR(entry.as_ptr()), PCWSTR(profile.as_ptr()), &names.each_ref().map(|n| PCWSTR(n.as_ptr())), (!link_ptrs.is_empty()).then_some(link_ptrs.as_slice()))
             .map_err(|e| format!("Link: {e}"))?;
         output(r.GetStatus(), r.GetErrorBuffer(), r.GetResult())
     }
@@ -623,7 +1057,11 @@ unsafe fn output(status: windows::core::Result<HRESULT>, errors: windows::core::
 }
 
 fn compile_whole(src: &str, entry: &str, profile: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
-    let c = compiler()?;
+    compile_with(&compiler()?, src, entry, profile, extra)
+}
+
+/// `compile_whole` through the compiler `c`.
+fn compile_with(c: &IDxcCompiler3, src: &str, entry: &str, profile: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
     let mut args: Vec<Vec<u16>> = ["-E", entry, "-T", profile, "-HV", "2021"].iter().map(|a| crate::util::wide(a)).collect();
     // DXC's optimiser was superlinear on translated programs full of short-circuit `?:` /
     // `&&` / `if` per instruction (a 1589-instruction console CS: ~6 min and > 30 GB at -O3).
@@ -679,19 +1117,119 @@ pub(super) fn toolchain_identity() -> &'static str {
     })
 }
 
-/// FNV-1a 64 of the inputs that determine the DXIL.
+/// Generated sources shorter than this are keyed without comments and indentation. Above this
+/// threshold source length also selects DXC optimization flags, so the exact text stays in the key.
+const KEY_CODE_LINES_BELOW: usize = 1024 * 1024 - 64 * 1024;
+
 fn cache_key_for_toolchain(src: &str, entry: &str, profile: &str, toolchain: &str) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for part in [env!("CARGO_PKG_VERSION"), toolchain, profile, entry, src] {
-        for b in part.bytes().chain([0u8]) {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
+    key_for_toolchain(src, entry, profile, toolchain, src.len() < KEY_CODE_LINES_BELOW && code_lines_keyable(src))
+}
+
+fn exact_key_for_toolchain(src: &str, entry: &str, profile: &str, toolchain: &str) -> u64 {
+    key_for_toolchain(src, entry, profile, toolchain, false)
+}
+
+fn code_lines_keyable(src: &str) -> bool {
+    if src.contains("__LINE__") || src.contains("??/") {
+        return false;
+    }
+    if src.lines().any(|line| line.trim_start().strip_prefix('#').is_some_and(|rest| rest.trim_start().starts_with("line"))) {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    !bytes.iter().enumerate().any(|(i, &byte)| {
+        byte == b'\\' && {
+            let next = bytes[i + 1..].iter().position(|&n| !matches!(n, b' ' | b'\t' | 0x0b | 0x0c));
+            next.is_none_or(|n| matches!(bytes[i + 1 + n], b'\n' | b'\r'))
         }
+    })
+}
+
+fn key_for_toolchain(src: &str, entry: &str, profile: &str, toolchain: &str, code_lines: bool) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for part in [env!("CARGO_PKG_VERSION"), toolchain, profile, entry] {
+        h = fnv_bytes(h, part.bytes().chain([0]));
+    }
+    if code_lines {
+        h = fnv_bytes(h, b"code lines\0".iter().copied());
+        hash_code_lines(h, src)
+    } else {
+        fnv_bytes(h, src.bytes().chain([0]))
+    }
+}
+
+fn fnv_bytes(mut h: u64, bytes: impl Iterator<Item = u8>) -> u64 {
+    for byte in bytes {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
     }
     h
 }
 
-fn cache_key(src: &str, entry: &str, profile: &str) -> u64 {
+fn hash_code_lines(mut h: u64, src: &str) -> u64 {
+    let mut line = Vec::with_capacity(256);
+    let (mut block, mut string) = (false, false);
+    let flush = |h: &mut u64, line: &mut Vec<u8>| {
+        if let (Some(start), Some(end)) = (
+            line.iter().position(|b| !b.is_ascii_whitespace()),
+            line.iter().rposition(|b| !b.is_ascii_whitespace()),
+        ) {
+            *h = fnv_bytes(*h, line[start..=end].iter().copied().chain([b'\n']));
+        }
+        line.clear();
+    };
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if block {
+            if byte == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                block = false;
+                line.push(b' ');
+                i += 2;
+                continue;
+            }
+            if byte == b'\n' { flush(&mut h, &mut line); }
+            i += 1;
+            continue;
+        }
+        if string {
+            line.push(byte);
+            if byte == b'\\' {
+                if let Some(&next) = bytes.get(i + 1) {
+                    line.push(next);
+                    i += 2;
+                    continue;
+                }
+            } else if byte == b'"' || byte == b'\n' {
+                string = false;
+                if byte == b'\n' { line.pop(); flush(&mut h, &mut line); }
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+                line.push(b' ');
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => { block = true; i += 2; continue; }
+            b'"' => { string = true; line.push(byte); }
+            b'\n' => flush(&mut h, &mut line),
+            _ => line.push(byte),
+        }
+        i += 1;
+    }
+    flush(&mut h, &mut line);
+    h
+}
+
+pub(crate) fn cache_key(src: &str, entry: &str, profile: &str) -> u64 {
+    exact_key_for_toolchain(src, entry, profile, toolchain_identity())
+}
+
+pub(crate) fn generated_cache_key(src: &str, entry: &str, profile: &str) -> u64 {
     cache_key_for_toolchain(src, entry, profile, toolchain_identity())
 }
 
@@ -839,7 +1377,9 @@ fn process_cache_lock(file: &Path) -> Result<ProcessCacheLock, String> {
     if handle.is_null() {
         return Err("DXIL cache: cannot create the cross-process mutex".into());
     }
+    let wait_stall = crate::stall::span(crate::stall::StallKind::LockContention);
     let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+    drop(wait_stall);
     if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
         unsafe { CloseHandle(handle) };
         return Err(format!("DXIL cache: waiting for the cross-process mutex failed ({wait:#x})"));
@@ -848,7 +1388,11 @@ fn process_cache_lock(file: &Path) -> Result<ProcessCacheLock, String> {
 }
 
 fn cached_file(file: &Path) -> Option<Vec<u8>> {
-    if let Ok(b) = std::fs::read(&file) {
+    let read = {
+        let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+        std::fs::read(file)
+    };
+    if let Ok(b) = read {
         if valid_dxil_container(&b) {
             return Some(b);
         }
@@ -901,7 +1445,7 @@ fn compile_cached_in_with<F>(dir: &Path, src: &str, entry: &str, profile: &str, 
 where
     F: FnOnce() -> Result<Vec<u8>, String>,
 {
-    compile_cached_in_observed(dir, src, entry, profile, cache_counters(), compile_one)
+    compile_cached_keyed(dir, src, cache_key(src, entry, profile), entry, profile, cache_counters(), compile_one)
 }
 
 const ERR_MAGIC: &[u8; 8] = b"XCLDXCE1";
@@ -914,7 +1458,10 @@ fn is_cacheable_dxc_error(raw: &str) -> bool {
 }
 
 fn cached_error_file(file: &Path, key: u64, src_len: usize) -> Option<String> {
-    let b = std::fs::read(file).ok()?;
+    let b = {
+        let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+        std::fs::read(file)
+    }.ok()?;
     let rest = b.strip_prefix(ERR_MAGIC.as_slice())?;
     let (k_bytes, rest) = rest.split_first_chunk::<8>()?;
     let (len_bytes, rest) = rest.split_first_chunk::<8>()?;
@@ -944,11 +1491,21 @@ fn store_error_file(file: &Path, key: u64, src_len: usize, reason: &str) {
     b.extend_from_slice(&(reason.len() as u32).to_le_bytes());
     b.extend_from_slice(reason.as_bytes());
     let tmp = file.with_extension(format!("err.tmp{}", std::process::id()));
-    if std::fs::write(&tmp, &b).is_ok() && std::fs::rename(&tmp, file).is_err() {
+    let written = {
+        let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+        std::fs::write(&tmp, &b).is_ok()
+    };
+    let renamed = written && {
+        let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+        std::fs::rename(&tmp, file).is_ok()
+    };
+    if written && !renamed {
+        let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
         let _ = std::fs::remove_file(&tmp);
     }
 }
 
+#[cfg(test)]
 fn compile_cached_in_observed<F>(
     dir: &Path,
     src: &str,
@@ -960,7 +1517,21 @@ fn compile_cached_in_observed<F>(
 where
     F: FnOnce() -> Result<Vec<u8>, String>,
 {
-    let key = cache_key(src, entry, profile);
+    compile_cached_keyed(dir, src, cache_key(src, entry, profile), entry, profile, counters, compile_one)
+}
+
+fn compile_cached_keyed<F>(
+    dir: &Path,
+    src: &str,
+    key: u64,
+    entry: &str,
+    profile: &str,
+    counters: &CacheCounters,
+    compile_one: F,
+) -> Result<(Vec<u8>, bool), String>
+where
+    F: FnOnce() -> Result<Vec<u8>, String>,
+{
     let dir = normalized_cache_dir(dir);
     let file = dir.join(format!("{key:016x}.dxil"));
     let err_file = dir.join(format!("{key:016x}.err"));
@@ -993,6 +1564,7 @@ where
     // A corrupt target must be removed before the atomic rename on Windows;
     // rename does not replace an existing file there.
     if file.is_file() {
+        let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
         let _ = std::fs::remove_file(&file);
     }
     counters.compilations.fetch_add(1, Ordering::Relaxed);
@@ -1022,12 +1594,22 @@ where
         }
     };
     if err_file.is_file() {
+        let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
         let _ = std::fs::remove_file(&err_file);
     }
     if std::fs::create_dir_all(&dir).is_ok() {
         // write to a temporary name first: another thread / process may be reading
         let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-        if std::fs::write(&tmp, &b).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+        let written = {
+            let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+            std::fs::write(&tmp, &b).is_ok()
+        };
+        let renamed = written && {
+            let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+            std::fs::rename(&tmp, &file).is_ok()
+        };
+        if written && !renamed {
+            let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -1096,7 +1678,43 @@ pub fn in_cached_only() -> bool {
 }
 
 pub fn compile_cached(src: &str, entry: &str, profile: &str) -> Result<(Vec<u8>, bool), String> {
-    compile_cached_in(&cache_dir(), src, entry, profile)
+    compile_generated_in(&cache_dir(), src, entry, profile)
+}
+
+fn compile_generated_in(dir: &Path, src: &str, entry: &str, profile: &str) -> Result<(Vec<u8>, bool), String> {
+    compile_generated_in_with(dir, src, entry, profile, || compile(src, entry, profile, &[]))
+}
+
+fn compile_generated_in_with<F>(dir: &Path, src: &str, entry: &str, profile: &str, compile_one: F) -> Result<(Vec<u8>, bool), String>
+where
+    F: FnOnce() -> Result<Vec<u8>, String>,
+{
+    let key = generated_cache_key(src, entry, profile);
+    let legacy = cache_key(src, entry, profile);
+    if key != legacy {
+        let dir = normalized_cache_dir(dir);
+        let file = dir.join(format!("{key:016x}.dxil"));
+        let legacy_file = dir.join(format!("{legacy:016x}.dxil"));
+        let flight = cache_flight((dir.clone(), key));
+        let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(_process_guard) = process_cache_lock(&file) {
+            if let Some(bytes) = cached_file(&file).or_else(|| {
+                let bytes = cached_file(&legacy_file)?;
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let temporary = file.with_extension(format!("promote.tmp{}", std::process::id()));
+                    if std::fs::write(&temporary, &bytes).is_ok() {
+                        let _ = std::fs::rename(&temporary, &file);
+                    }
+                    let _ = std::fs::remove_file(temporary);
+                }
+                Some(bytes)
+            }) {
+                cache_counters().hits.fetch_add(1, Ordering::Relaxed);
+                return Ok((bytes, true));
+            }
+        }
+    }
+    compile_cached_keyed(dir, src, key, entry, profile, cache_counters(), compile_one)
 }
 
 #[cfg(test)]
@@ -1219,6 +1837,52 @@ mod cache_tests {
         assert_eq!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-a/signer-a"));
         assert_ne!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-b/signer-a"));
         assert_ne!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-a/signer-b"));
+    }
+
+    #[test]
+    fn generated_cache_keys_ignore_only_comments_and_outer_indentation() {
+        let key = |src: &str| cache_key_for_toolchain(src, "main", "cs_6_6", "tc");
+        let a = "// generated\n[numthreads(1,1,1)]\nvoid main() {\n    // pc: 0000\n    uint x = 1; /* note */\n}\n";
+        let b = "// another header\n[numthreads(1,1,1)]\nvoid main() {\n  uint x = 1;\n}\n";
+        assert_eq!(key(a), key(b));
+        assert_ne!(key(a), key(&a.replace("uint x = 1", "uint x = 2")));
+        assert_ne!(key(a), key(&a.replace("uint x", "uint  x")), "spaces inside a code line remain semantic");
+        assert_ne!(exact_key_for_toolchain(a, "main", "cs_6_6", "tc"), exact_key_for_toolchain(b, "main", "cs_6_6", "tc"));
+    }
+
+    #[test]
+    fn generated_cache_keys_keep_line_sensitive_sources_exact() {
+        for source in [
+            "uint x = __LINE__;\n",
+            "#line 40\nuint x = 1;\n",
+            "uint x = 1; // continued \\\nuint y = 2;\n",
+            "uint x = 1; // trigraph ??/\nuint y = 2;\n",
+        ] {
+            assert!(!code_lines_keyable(source));
+            assert_ne!(cache_key_for_toolchain(source, "main", "cs_6_6", "tc"), cache_key_for_toolchain(&format!("// other\n{source}"), "main", "cs_6_6", "tc"));
+        }
+    }
+
+    #[test]
+    fn generated_cache_promotes_an_exact_legacy_entry_without_compiling() {
+        let dir = std::env::temp_dir().join(format!("xcl-dxil-key-promotion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source = "[numthreads(1,1,1)] void main() { /* old key */ }";
+        let expected = synthetic_dxil(31);
+        let (_, old_hit) = compile_cached_in_with(&dir, source, "main", "cs_6_6", || Ok(expected.clone())).unwrap();
+        assert!(!old_hit);
+        let calls = AtomicUsize::new(0);
+        let (promoted, hit) = compile_generated_in_with(&dir, source, "main", "cs_6_6", || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(synthetic_dxil(32))
+        }).unwrap();
+        assert!(hit);
+        assert_eq!(promoted, expected);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let twin = source.replace("old key", "different comment");
+        let (shared, hit) = compile_generated_in_with(&dir, &twin, "main", "cs_6_6", || panic!("comment twin recompiled")).unwrap();
+        assert!(hit && shared == expected);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1618,5 +2282,179 @@ mod accessor_library_tests {
         assert!(gate.close());
         assert!(!gate.open());
         assert!(!gate.close());
+    }
+
+    #[test]
+    fn compile_linked_or_fallback_keeps_gate_open_on_oom() {
+        let gate = LinkGate::new();
+        for oom in ["dxc (0x8007000E): out of memory", "Link: HRESULT(0x8007000e)", "CreateBlob: E_OUTOFMEMORY"] {
+            let mut whole_ran = false;
+            let err = compile_linked_or_fallback(&gate, || Err(oom.into()), || { whole_ran = true; Ok(vec![1]) }).unwrap_err();
+            assert_eq!(err, oom);
+            assert!(gate.open() && !whole_ran, "OOM must keep LinkGate open and skip whole fallback: {oom}");
+        }
+        // Deterministic non-OOM failure closes the gate and falls back to whole; subsequent calls skip linked.
+        let mut whole_runs = 0usize;
+        let ok = compile_linked_or_fallback(&gate, || Err("dxc: unsupported WaveSize on library".into()), || { whole_runs += 1; Ok(vec![42]) }).unwrap();
+        assert_eq!((ok, gate.open(), whole_runs), (vec![42], false, 1));
+        let ok = compile_linked_or_fallback(&gate, || panic!("linked must not run once gate is closed"), || { whole_runs += 1; Ok(vec![99]) }).unwrap();
+        assert_eq!((ok, whole_runs), (vec![99], 2));
+    }
+
+    #[test]
+    fn link_opt_args_selects_tier_and_preserves_extra() {
+        assert_eq!(link_opt_args(1024 * 1024, &[]), Vec::<&str>::new());
+        assert_eq!(link_opt_args(1024 * 1024 + 1, &[]), vec!["-O1"]);
+        assert_eq!(link_opt_args(UNOPTIMISED_ABOVE, &[]), vec!["-O1"]);
+        assert_eq!(link_opt_args(UNOPTIMISED_ABOVE + 1, &[]), vec!["-O0", "-opt-disable", "debug-nops"]);
+        assert_eq!(link_opt_args(UNOPTIMISED_ABOVE + 1, &["-O2"]), vec!["-O2"]);
+        assert_eq!(link_opt_args(UNOPTIMISED_ABOVE + 1, &["-Od"]), vec!["-Od"]);
+        assert_eq!(link_opt_args(512, &["-Gis"]), vec!["-Gis"]);
+        assert_eq!(link_opt_args(1024 * 1024 + 1, &["-Gis"]), vec!["-O1", "-Gis"]);
+        assert_eq!(link_opt_args(UNOPTIMISED_ABOVE + 1, &["-Gis"]), vec!["-O0", "-opt-disable", "debug-nops", "-Gis"]);
+    }
+
+    #[test]
+    fn compile_linked_forwards_opt_and_extra_args_to_dxc_linker() {
+        if location().is_err() {
+            return super::super::runner::skip_test("no DXC");
+        }
+        let library = "RWByteAddressBuffer res : register(u0);\nexport uint helper_add(uint a, uint b) { return a + b; }\n";
+        let program = "RWByteAddressBuffer res : register(u0);\nuint helper_add(uint a, uint b);\n[shader(\"compute\")]\n[numthreads(64, 1, 1)]\nvoid main(uint gi : SV_GroupIndex) {\n    float x = asfloat(res.Load(gi * 4u));\n    float y = (x + 1.0) - 1.0;\n    res.Store(gi * 4u, helper_add(asuint(y), gi));\n}\n";
+        let run = |args: &[&str]| -> String {
+            let dxil = compile_linked(program, library, "main", "cs_6_6", args).unwrap_or_else(|e| panic!("args={args:?}: {e}"));
+            super::super::super::dxil::validate::validate(&dxil).unwrap_or_else(|e| panic!("validate args={args:?}: {e}"));
+            disassemble(&dxil).unwrap_or_else(|e| panic!("disasm args={args:?}: {e}"))
+        };
+        let d_def = run(&[]);
+        assert!(!d_def.contains("fadd "), "default link should optimize (x + 1) - 1 away:\n{d_def}");
+        let _ = run(&["-O1"]);
+        let d_o0 = run(&["-O0", "-opt-disable", "debug-nops"]);
+        assert!(d_o0.contains("fadd fast float") && d_o0.contains("mul i32 ") && !d_o0.contains("dx.op.nop"), "-O0 link must skip -O3 folding and debug-nops:\n{d_o0}");
+        let d_gis = run(&["-Gis"]);
+        assert!(d_gis.contains("fadd float ") && !d_gis.contains("fadd fast "), "-Gis must keep strict IEEE fadd:\n{d_gis}");
+        // Also check auto -O1 / -O0 when program.len() > 1 MiB (while library is small).
+        let big_prog = format!("{program}// {}\n", "a".repeat(1024 * 1024 + 16));
+        let dxil_big = compile_linked(&big_prog, library, "main", "cs_6_6", &[]).unwrap();
+        super::super::super::dxil::validate::validate(&dxil_big).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod memory_gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    #[test]
+    fn tight_commit_headroom_bounds_concurrent_admissions() {
+        let gate = MemoryGate::new();
+        let reserve = 6u64 << 30;
+        let avail_gb = 7u64 << 30; // fits working == 0 (6 GiB) and working == 1 (7 GiB), not 2 (8 GiB)
+        let threads = 16;
+        let barrier = Barrier::new(threads);
+        let admitted = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let wanted: Wanted = Box::new(|| false);
+                    barrier.wait();
+                    if gate.try_admit(
+                        reserve,
+                        || {
+                            std::thread::sleep(Duration::from_millis(2));
+                            Some(avail_gb)
+                        },
+                        false,
+                        &wanted,
+                    ) {
+                        admitted.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(admitted.load(Ordering::SeqCst), 2, "burst admitted more compiles than commit headroom allows");
+        assert_eq!(gate.working.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn wanted_burst_never_exceeds_wanted_at_once() {
+        let gate = MemoryGate::new();
+        let reserve = 6u64 << 30;
+        let low_avail = 1u64 << 30;
+        let threads = 16;
+        let barrier = Barrier::new(threads);
+        let admitted = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let wanted: Wanted = Box::new(|| {
+                        std::thread::sleep(Duration::from_millis(2));
+                        true
+                    });
+                    barrier.wait();
+                    if gate.try_admit(reserve, || Some(low_avail), false, &wanted) {
+                        admitted.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(admitted.load(Ordering::SeqCst), WANTED_AT_ONCE, "wanted burst exceeded WANTED_AT_ONCE");
+        assert_eq!(gate.working.load(Ordering::SeqCst), WANTED_AT_ONCE);
+    }
+
+    #[test]
+    fn wait_for_memory_drains_concurrent_waiters_within_cap() {
+        let gate = MemoryGate::new();
+        let reserve = 6u64 << 30;
+        let low_avail = 1u64 << 30;
+        let threads = 12;
+        let barrier = Barrier::new(threads);
+        let active = AtomicUsize::new(0);
+        let max_active = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let wanted: Wanted = Box::new(|| true);
+                    barrier.wait();
+                    gate.wait_with(reserve, || Some(low_avail), Duration::from_secs(60), &wanted);
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(25));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    gate.release();
+                });
+            }
+        });
+        let peak = max_active.load(Ordering::SeqCst);
+        assert!(peak <= WANTED_AT_ONCE, "peak concurrent slots {peak} exceeded WANTED_AT_ONCE ({WANTED_AT_ONCE})");
+        assert_eq!(gate.working.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn low_commit_unwanted_admits_only_one_progress_slot() {
+        let gate = MemoryGate::new();
+        let reserve = 6u64 << 30;
+        let low_avail = 1u64 << 30;
+        let threads = 8;
+        let barrier = Barrier::new(threads);
+        let admitted = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let wanted: Wanted = Box::new(|| false);
+                    barrier.wait();
+                    if gate.try_admit(reserve, || Some(low_avail), false, &wanted) {
+                        admitted.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(admitted.load(Ordering::SeqCst), 1, "only one progress compile may run when commit is short and unwanted");
+        assert_eq!(gate.working.load(Ordering::SeqCst), 1);
+        let wanted: Wanted = Box::new(|| false);
+        assert!(gate.try_admit(reserve, || Some(low_avail), true, &wanted), "timed-out waiter must still admit");
+        assert_eq!(gate.working.load(Ordering::SeqCst), 2);
     }
 }

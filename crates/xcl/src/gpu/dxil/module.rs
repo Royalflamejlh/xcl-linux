@@ -13,9 +13,11 @@
 
 use std::collections::HashMap;
 
-use super::bitstream::{signed, BitWriter};
+use super::bitstream::{signed, AbbrevOp, BitWriter};
 
 mod opt;
+#[cfg(test)]
+pub(crate) use opt::NO_SELECT_FOLD;
 pub(super) mod split;
 
 // ---------------------------------------------------------------- types
@@ -58,6 +60,9 @@ enum ConstDef {
     Undef(Ty),
     Null(Ty),
     Aggregate(Ty, Vec<Value>),
+    /// Packed `i32` constant array (`CST_CODE_DATA = 22`), avoiding per-element `CST_CODE_INTEGER`
+    /// interning for large lookup tables (e.g. `compact.rs`).
+    DataI32(Ty, Vec<u32>),
 }
 
 #[derive(Clone)]
@@ -254,6 +259,7 @@ pub struct Module {
     insts: Vec<InstDef>,
     def_block: Vec<Block>,
     blocks: Vec<Vec<u32>>,
+    preserve_block_boundary: Vec<bool>,
     cur: Block,
     insert_before_term: bool,
     md: Vec<MdDef>,
@@ -282,6 +288,7 @@ impl Module {
             insts: Vec::new(),
             def_block: Vec::new(),
             blocks: vec![Vec::new()],
+            preserve_block_boundary: vec![false],
             cur: Block(0),
             insert_before_term: false,
             md: Vec::new(),
@@ -458,6 +465,16 @@ impl Module {
         self.constant(ConstDef::Aggregate(ty, elems.to_vec()))
     }
 
+    /// Packed `[N x i32]` constant data array (`CST_CODE_DATA`), avoiding interning each element.
+    pub fn const_data_i32(&mut self, words: &[u32]) -> Value {
+        let i32 = self.i32();
+        let at = self.array(words.len() as u64, i32);
+        if words.is_empty() {
+            return self.null(at);
+        }
+        self.constant(ConstDef::DataI32(at, words.to_vec()))
+    }
+
     // ---- functions and globals
 
     /// Declares (or finds) a function by name.
@@ -507,7 +524,12 @@ impl Module {
                 self.ptr(t, 0)
             }
             Value::Const(c) => match &self.consts[c as usize] {
-                ConstDef::Int(t, _) | ConstDef::Float(t, _) | ConstDef::Undef(t) | ConstDef::Null(t) | ConstDef::Aggregate(t, _) => *t,
+                ConstDef::Int(t, _)
+                | ConstDef::Float(t, _)
+                | ConstDef::Undef(t)
+                | ConstDef::Null(t)
+                | ConstDef::Aggregate(t, _)
+                | ConstDef::DataI32(t, _) => *t,
             },
             Value::Inst(i) => self.insts[i as usize].ty,
         }
@@ -517,7 +539,12 @@ impl Module {
 
     pub fn new_block(&mut self) -> Block {
         self.blocks.push(Vec::new());
+        self.preserve_block_boundary.push(false);
         Block(self.blocks.len() as u32 - 1)
+    }
+    /// Prevents CFG simplification from merging this block into its predecessor.
+    pub fn preserve_block_boundary(&mut self, b: Block) {
+        self.preserve_block_boundary[b.0 as usize] = true;
     }
     pub fn entry_block(&self) -> Block {
         Block(0)
@@ -815,6 +842,31 @@ impl Module {
         self.try_to_bitcode(triple, datalayout).unwrap_or_else(|e| panic!("DXIL builder: {e}"))
     }
 
+    /// Static resource ranges referenced by reachable `createHandleFromBinding`
+    /// calls. A dynamic binding descriptor makes the result unknowable.
+    pub(super) fn referenced_bindings(&self) -> Option<Vec<(u8, u32, u32, u32)>> {
+        let (order, _) = self.block_layout();
+        let mut refs = Vec::new();
+        for &block in &order {
+            for &inst in &self.blocks[block] {
+                let Op::Call(func, args) = &self.insts[inst as usize].op else { continue };
+                if self.funcs[*func as usize].name != "dx.op.createHandleFromBinding" {
+                    continue;
+                }
+                let Some(&Value::Const(bind)) = args.get(1) else { return None };
+                let ConstDef::Aggregate(_, fields) = &self.consts[bind as usize] else { return None };
+                let [lower, upper, space, class] = fields.as_slice() else { return None };
+                refs.push((
+                    self.const_u64(*class)? as u8,
+                    self.const_u64(*space)? as u32,
+                    self.const_u64(*lower)? as u32,
+                    self.const_u64(*upper)? as u32,
+                ));
+            }
+        }
+        Some(refs)
+    }
+
     fn write_bitcode(&mut self, triple: &str, datalayout: &str) -> Vec<u8> {
         // Every type the writer references must exist before the type table:
         // pointers to the declared functions (call / metadata operands).
@@ -827,37 +879,10 @@ impl Module {
         // are dropped. Value numbering follows that order.
         let (order, pos) = self.block_layout();
 
-        // Global variables nothing references (e.g. an exchange array the code never
-        // needed) are left out: the validator rejects unused internal declarations.
-        // Likewise declarations of functions no longer called (after `optimize`).
-        let mut gused = vec![false; self.globals.len()];
-        let mut fused: Vec<bool> = self.funcs.iter().map(|f| f.defined).collect();
-        {
-            let mut mark = |v: Value| match v {
-                Value::Global(g) => gused[g as usize] = true,
-                Value::Func(f) => fused[f as usize] = true,
-                _ => {}
-            };
-            for &b in &order {
-                for &i in &self.blocks[b] {
-                    let op = &self.insts[i as usize].op;
-                    if let Op::Call(f, _) = op {
-                        mark(Value::Func(*f));
-                    }
-                    op.for_each_operand(&mut mark);
-                }
-            }
-            for c in &self.consts {
-                if let ConstDef::Aggregate(_, e) = c {
-                    e.iter().copied().for_each(&mut mark);
-                }
-            }
-            for m in &self.md {
-                if let MdDef::Val(_, v) = m {
-                    mark(*v);
-                }
-            }
-        }
+        // Global variables, declarations, and module constants nothing references
+        // are left out: the validator rejects unused internal declarations, and
+        // pruning dead constants keeps BLOCK_CONSTANTS compact after `optimize`.
+        let (gused, fused, cused) = self.live_values(&order, &pos);
         let mut gmap: Vec<Option<u64>> = vec![None; self.globals.len()];
         let mut n_globals = 0u64;
         for (g, used) in gused.iter().enumerate() {
@@ -876,7 +901,11 @@ impl Module {
             }
         }
         let fmap = &fmap;
-        let n_consts = self.consts.len() as u64;
+        let (mut cmap, mut n_consts) = (vec![None; self.consts.len()], 0u64);
+        for (c, &used) in cused.iter().enumerate() {
+            if used { cmap[c] = Some(n_consts); n_consts += 1; }
+        }
+        let cmap = &cmap;
         let const_base = n_globals + n_funcs;
         let inst_base = const_base + n_consts;
 
@@ -897,7 +926,7 @@ impl Module {
             match v {
                 Value::Global(g) => gmap[g as usize].expect("use of a dropped global"),
                 Value::Func(f) => n_globals + fmap[f as usize].expect("use of a dropped function"),
-                Value::Const(c) => const_base + c as u64,
+                Value::Const(c) => const_base + cmap[c as usize].expect("use of a dropped constant"),
                 Value::Inst(i) => inst_ids[i as usize].unwrap_or_else(|| {
                     self.fail(format!("use of a void instruction %{i}"));
                     0
@@ -952,25 +981,41 @@ impl Module {
         }
 
         // Module-level constants.
-        if !self.consts.is_empty() {
+        if n_consts > 0 {
+            const ABBREV_CST_INT: &[AbbrevOp] = &[AbbrevOp::Literal(CST_CODE_INTEGER as u64), AbbrevOp::Vbr(6)];
+            const ABBREV_CST_F32: &[AbbrevOp] = &[AbbrevOp::Literal(CST_CODE_FLOAT as u64), AbbrevOp::Fixed(32)];
+            const ABBREV_CST_DATA: &[AbbrevOp] = &[AbbrevOp::Literal(CST_CODE_DATA as u64), AbbrevOp::ArrayFixed(32)];
             w.enter_block(BLOCK_CONSTANTS);
+            let ab_int = w.define_abbrev(ABBREV_CST_INT);
+            let ab_f32 = w.define_abbrev(ABBREV_CST_F32);
+            let ab_data = w.define_abbrev(ABBREV_CST_DATA);
             let mut cur_ty = None;
-            for c in &self.consts {
+            for c in self.consts.iter().enumerate().filter(|(i, _)| cused[*i]).map(|x| x.1) {
                 let t = match c {
-                    ConstDef::Int(t, _) | ConstDef::Float(t, _) | ConstDef::Undef(t) | ConstDef::Null(t) | ConstDef::Aggregate(t, _) => *t,
+                    ConstDef::Int(t, _)
+                    | ConstDef::Float(t, _)
+                    | ConstDef::Undef(t)
+                    | ConstDef::Null(t)
+                    | ConstDef::Aggregate(t, _)
+                    | ConstDef::DataI32(t, _) => *t,
                 };
                 if cur_ty != Some(t) {
                     w.record(CST_CODE_SETTYPE, &[t.0 as u64]);
                     cur_ty = Some(t);
                 }
                 match c {
-                    ConstDef::Int(_, v) => w.record(CST_CODE_INTEGER, &[signed(*v)]),
+                    ConstDef::Int(_, v) => w.emit_abbrev(ab_int, ABBREV_CST_INT, &[signed(*v)]),
+                    ConstDef::Float(_, bits) if *bits <= u32::MAX as u64 => w.emit_abbrev(ab_f32, ABBREV_CST_F32, &[*bits]),
                     ConstDef::Float(_, bits) => w.record(CST_CODE_FLOAT, &[*bits]),
                     ConstDef::Undef(_) => w.record(CST_CODE_UNDEF, &[]),
                     ConstDef::Null(_) => w.record(CST_CODE_NULL, &[]),
                     ConstDef::Aggregate(_, e) => {
                         let ops: Vec<u64> = e.iter().map(|&v| abs(v)).collect();
                         w.record(CST_CODE_AGGREGATE, &ops)
+                    }
+                    ConstDef::DataI32(_, words) => {
+                        let ops: Vec<u64> = words.iter().map(|&x| x as u64).collect();
+                        w.emit_abbrev(ab_data, ABBREV_CST_DATA, &ops);
                     }
                 }
             }
@@ -1012,15 +1057,16 @@ impl Module {
         }
         w.end_block();
 
-        // The entry's body.
-        w.enter_block(BLOCK_FUNCTION);
+        // The entry's body (abbrev width 4 -> 12 user abbreviations for hot DXIL opcodes).
+        w.enter_block_with_width(BLOCK_FUNCTION, 4);
+        let ab = FuncAbbrevs::define(&mut w);
         w.record(FUNC_CODE_DECLAREBLOCKS, &[order.len() as u64]);
         let mut inst_id = inst_base;
         let mut operands = Vec::new();
         for &b in &order {
             for k in 0..self.blocks[b].len() {
                 let i = self.blocks[b][k] as usize;
-                self.write_inst(&mut w, i, inst_id, &abs, &pos, &mut operands);
+                self.write_inst(&mut w, &ab, i, inst_id, &abs, &pos, &mut operands);
                 if !self.is_void(self.insts[i].ty) {
                     inst_id += 1;
                 }
@@ -1034,6 +1080,51 @@ impl Module {
 
     fn is_void(&self, t: Ty) -> bool {
         matches!(self.types[t.0 as usize], TypeDef::Void)
+    }
+
+    /// `(gused, fused, cused)` liveness over reachable blocks (`order`) and metadata.
+    fn live_values(&self, order: &[usize], pos: &[Option<u32>]) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+        let mut gused = vec![false; self.globals.len()];
+        let mut fused: Vec<bool> = self.funcs.iter().map(|f| f.defined).collect();
+        let mut cused = vec![false; self.consts.len()];
+        let mut work = Vec::new();
+        let mark = |v: Value, g: &mut [bool], f: &mut [bool], c: &mut [bool], w: &mut Vec<Value>| match v {
+            Value::Global(i) if !g[i as usize] => { g[i as usize] = true; w.push(v); }
+            Value::Func(i) => f[i as usize] = true,
+            Value::Const(i) if !c[i as usize] => { c[i as usize] = true; w.push(v); }
+            _ => {}
+        };
+        for &b in order {
+            for &i in &self.blocks[b] {
+                match &self.insts[i as usize].op {
+                    Op::Call(f, args) => {
+                        mark(Value::Func(*f), &mut gused, &mut fused, &mut cused, &mut work);
+                        args.iter().for_each(|&a| mark(a, &mut gused, &mut fused, &mut cused, &mut work));
+                    }
+                    Op::Phi(inc) => for &(v, pred) in inc {
+                        if pos.get(pred.0 as usize).copied().flatten().is_some() {
+                            mark(v, &mut gused, &mut fused, &mut cused, &mut work);
+                        }
+                    },
+                    op => op.for_each_operand(|v| mark(v, &mut gused, &mut fused, &mut cused, &mut work)),
+                }
+            }
+        }
+        for m in &self.md {
+            if let MdDef::Val(_, v) = m { mark(*v, &mut gused, &mut fused, &mut cused, &mut work); }
+        }
+        while let Some(v) = work.pop() {
+            match v {
+                Value::Global(g) => if let Some(init) = self.globals[g as usize].init {
+                    mark(init, &mut gused, &mut fused, &mut cused, &mut work);
+                },
+                Value::Const(c) => if let ConstDef::Aggregate(_, elems) = &self.consts[c as usize] {
+                    elems.iter().for_each(|&e| mark(e, &mut gused, &mut fused, &mut cused, &mut work));
+                },
+                _ => {}
+            }
+        }
+        (gused, fused, cused)
     }
 
     fn write_types(&self, w: &mut BitWriter) {
@@ -1174,6 +1265,7 @@ impl Module {
     fn write_inst(
         &self,
         w: &mut BitWriter,
+        ab: &FuncAbbrevs,
         i: usize,
         inst_id: u64,
         abs: &dyn Fn(Value) -> u64,
@@ -1199,21 +1291,22 @@ impl Module {
         ops.clear();
         match &self.insts[i].op {
             Op::Bin(op, a, b, flags) => {
-                ops.extend_from_slice(&[rel(*a), rel(*b), *op as u64]);
-                if *flags != 0 {
-                    ops.push(*flags);
+                if *flags == 0 {
+                    w.emit_abbrev(ab.binop, ABBREV_BINOP, &[rel(*a), rel(*b), *op as u64]);
+                } else {
+                    ops.extend_from_slice(&[rel(*a), rel(*b), *op as u64, *flags]);
+                    w.record(FUNC_CODE_INST_BINOP, ops);
                 }
-                w.record(FUNC_CODE_INST_BINOP, ops)
             }
-            Op::Cast(op, v, t) => w.record(FUNC_CODE_INST_CAST, &[rel(*v), t.0 as u64, *op as u64]),
-            Op::Cmp(p, a, b) => w.record(FUNC_CODE_INST_CMP2, &[rel(*a), rel(*b), *p as u64]),
-            Op::Select(c, t, f) => w.record(FUNC_CODE_INST_VSELECT, &[rel(*t), rel(*f), rel(*c)]),
-            Op::Extract(a, idx) => w.record(FUNC_CODE_INST_EXTRACTVAL, &[rel(*a), *idx as u64]),
+            Op::Cast(op, v, t) => w.emit_abbrev(ab.cast, ABBREV_CAST, &[rel(*v), t.0 as u64, *op as u64]),
+            Op::Cmp(p, a, b) => w.emit_abbrev(ab.cmp2, ABBREV_CMP2, &[rel(*a), rel(*b), *p as u64]),
+            Op::Select(c, t, f) => w.emit_abbrev(ab.vselect, ABBREV_VSELECT, &[rel(*t), rel(*f), rel(*c)]),
+            Op::Extract(a, idx) => w.emit_abbrev(ab.extract, ABBREV_EXTRACT, &[rel(*a), *idx as u64]),
             Op::Call(f, args) => {
                 let fd = &self.funcs[*f as usize];
-                ops.extend_from_slice(&[0, 1 << 15, fd.ty.0 as u64, rel(Value::Func(*f))]);
+                ops.extend_from_slice(&[fd.ty.0 as u64, rel(Value::Func(*f))]);
                 ops.extend(args.iter().map(|&a| rel(a)));
-                w.record(FUNC_CODE_INST_CALL, ops)
+                w.emit_abbrev(ab.call, ABBREV_CALL, ops);
             }
             Op::Phi(inc) => {
                 ops.push(self.insts[i].ty.0 as u64);
@@ -1222,22 +1315,30 @@ impl Module {
                     ops.push(signed(inst_id as i64 - abs(v) as i64));
                     ops.push(bb(b));
                 }
-                w.record(FUNC_CODE_INST_PHI, ops)
+                w.emit_abbrev(ab.phi, ABBREV_PHI, ops);
             }
             Op::Load(p, align) => {
                 let a = if *align == 0 { 0 } else { align.trailing_zeros() as u64 + 1 };
-                w.record(FUNC_CODE_INST_LOAD, &[rel(*p), self.insts[i].ty.0 as u64, a, 0])
+                if a == 3 {
+                    w.emit_abbrev(ab.load, ABBREV_LOAD, &[rel(*p), self.insts[i].ty.0 as u64]);
+                } else {
+                    w.record(FUNC_CODE_INST_LOAD, &[rel(*p), self.insts[i].ty.0 as u64, a, 0]);
+                }
             }
             Op::Store(p, v, align) => {
                 let a = if *align == 0 { 0 } else { align.trailing_zeros() as u64 + 1 };
-                w.record(FUNC_CODE_INST_STORE, &[rel(*p), rel(*v), a, 0])
+                if a == 3 {
+                    w.emit_abbrev(ab.store, ABBREV_STORE, &[rel(*p), rel(*v)]);
+                } else {
+                    w.record(FUNC_CODE_INST_STORE, &[rel(*p), rel(*v), a, 0]);
+                }
             }
             Op::Gep(p, idx) => {
                 let pt = self.value_ty(*p);
                 let (src, _) = self.pointee_of(pt).unwrap_or((pt, 0));
-                ops.extend_from_slice(&[1, src.0 as u64, rel(*p)]);
+                ops.extend_from_slice(&[src.0 as u64, rel(*p)]);
                 ops.extend(idx.iter().map(|&v| rel(v)));
-                w.record(FUNC_CODE_INST_GEP, ops)
+                w.emit_abbrev(ab.gep, ABBREV_GEP, ops);
             }
             Op::AtomicRmw(op, p, v) => {
                 // [ptr, val, op, vol, ordering, synchscope (crossthread = 1)]
@@ -1253,8 +1354,8 @@ impl Module {
                 let a = align.trailing_zeros() as u64 + 1;
                 w.record(FUNC_CODE_INST_ALLOCA, &[t.0 as u64, i32t.0 as u64, abs(*n), a | 1 << 6])
             }
-            Op::Br(b) => w.record(FUNC_CODE_INST_BR, &[bb(*b)]),
-            Op::CondBr(c, t, f) => w.record(FUNC_CODE_INST_BR, &[bb(*t), bb(*f), rel(*c)]),
+            Op::Br(b) => w.emit_abbrev(ab.br, ABBREV_BR, &[bb(*b)]),
+            Op::CondBr(c, t, f) => w.emit_abbrev(ab.condbr, ABBREV_CONDBR, &[bb(*t), bb(*f), rel(*c)]),
             Op::Switch(v, d, cases) => {
                 ops.extend_from_slice(&[self.value_ty(*v).0 as u64, rel(*v), bb(*d)]);
                 for &(c, b) in cases {
@@ -1274,7 +1375,12 @@ impl Module {
             Value::Global(g) => self.globals[g as usize].ptr,
             Value::Func(f) => self.type_ids[&TypeDef::Ptr(self.funcs[f as usize].ty, 0)],
             Value::Const(c) => match &self.consts[c as usize] {
-                ConstDef::Int(t, _) | ConstDef::Float(t, _) | ConstDef::Undef(t) | ConstDef::Null(t) | ConstDef::Aggregate(t, _) => *t,
+                ConstDef::Int(t, _)
+                | ConstDef::Float(t, _)
+                | ConstDef::Undef(t)
+                | ConstDef::Null(t)
+                | ConstDef::Aggregate(t, _)
+                | ConstDef::DataI32(t, _) => *t,
             },
             Value::Inst(i) => self.insts[i as usize].ty,
         }
@@ -1333,6 +1439,7 @@ const CST_CODE_UNDEF: u32 = 3;
 const CST_CODE_INTEGER: u32 = 4;
 const CST_CODE_FLOAT: u32 = 6;
 const CST_CODE_AGGREGATE: u32 = 7;
+const CST_CODE_DATA: u32 = 22;
 
 const METADATA_STRING: u32 = 1;
 const METADATA_VALUE: u32 = 2;
@@ -1361,6 +1468,66 @@ const FUNC_CODE_INST_GEP: u32 = 43;
 const FUNC_CODE_INST_STORE: u32 = 44;
 const FUNC_CODE_INST_CMPXCHG: u32 = 46;
 
+const ABBREV_BINOP: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_BINOP as u64), AbbrevOp::Vbr(5), AbbrevOp::Vbr(5), AbbrevOp::Fixed(4)];
+const ABBREV_CAST: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_CAST as u64), AbbrevOp::Vbr(5), AbbrevOp::Vbr(5), AbbrevOp::Fixed(4)];
+const ABBREV_CMP2: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_CMP2 as u64), AbbrevOp::Vbr(5), AbbrevOp::Vbr(5), AbbrevOp::Fixed(6)];
+const ABBREV_VSELECT: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_VSELECT as u64), AbbrevOp::Vbr(5), AbbrevOp::Vbr(5), AbbrevOp::Vbr(5)];
+const ABBREV_EXTRACT: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_EXTRACTVAL as u64), AbbrevOp::Vbr(5), AbbrevOp::Vbr(4)];
+const ABBREV_LOAD: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_LOAD as u64), AbbrevOp::Vbr(6), AbbrevOp::Vbr(5), AbbrevOp::Literal(3), AbbrevOp::Literal(0)];
+const ABBREV_STORE: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_STORE as u64), AbbrevOp::Vbr(6), AbbrevOp::Vbr(5), AbbrevOp::Literal(3), AbbrevOp::Literal(0)];
+const ABBREV_BR: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_BR as u64), AbbrevOp::Vbr(6)];
+const ABBREV_CONDBR: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_BR as u64), AbbrevOp::Vbr(6), AbbrevOp::Vbr(6), AbbrevOp::Vbr(5)];
+const ABBREV_CALL: &[AbbrevOp] = &[
+    AbbrevOp::Literal(FUNC_CODE_INST_CALL as u64),
+    AbbrevOp::Literal(0),
+    AbbrevOp::Literal(1 << 15),
+    AbbrevOp::Vbr(5),
+    AbbrevOp::Vbr(6),
+    AbbrevOp::ArrayVbr(5),
+];
+const ABBREV_PHI: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_PHI as u64), AbbrevOp::Vbr(5), AbbrevOp::ArrayVbr(6)];
+const ABBREV_GEP: &[AbbrevOp] = &[
+    AbbrevOp::Literal(FUNC_CODE_INST_GEP as u64),
+    AbbrevOp::Literal(1),
+    AbbrevOp::Vbr(5),
+    AbbrevOp::Vbr(5),
+    AbbrevOp::ArrayVbr(5),
+];
+
+struct FuncAbbrevs {
+    binop: u32,
+    cast: u32,
+    cmp2: u32,
+    vselect: u32,
+    extract: u32,
+    load: u32,
+    store: u32,
+    br: u32,
+    condbr: u32,
+    call: u32,
+    phi: u32,
+    gep: u32,
+}
+
+impl FuncAbbrevs {
+    fn define(w: &mut BitWriter) -> Self {
+        Self {
+            binop: w.define_abbrev(ABBREV_BINOP),
+            cast: w.define_abbrev(ABBREV_CAST),
+            cmp2: w.define_abbrev(ABBREV_CMP2),
+            vselect: w.define_abbrev(ABBREV_VSELECT),
+            extract: w.define_abbrev(ABBREV_EXTRACT),
+            load: w.define_abbrev(ABBREV_LOAD),
+            store: w.define_abbrev(ABBREV_STORE),
+            br: w.define_abbrev(ABBREV_BR),
+            condbr: w.define_abbrev(ABBREV_CONDBR),
+            call: w.define_abbrev(ABBREV_CALL),
+            phi: w.define_abbrev(ABBREV_PHI),
+            gep: w.define_abbrev(ABBREV_GEP),
+        }
+    }
+}
+
 // ------------------------------------------------------- introspection
 
 /// What an instruction is, for analyses over the built function (e.g. the
@@ -1372,6 +1539,8 @@ pub enum InstInfo<'a> {
     Phi(&'a [(Value, Block)]),
     Load(Value),
     Store(Value, Value),
+    /// An atomic write: pointer and value operands.
+    Atomic(Vec<Value>),
     /// Any other value-producing instruction with its value operands.
     Other(Vec<Value>),
     /// A terminator: condition operand (if any) and successors.
@@ -1395,8 +1564,8 @@ impl Module {
             Op::Cast(_, v, _) | Op::Extract(v, _) => InstInfo::Other(vec![*v]),
             Op::Select(c, t, f) => InstInfo::Other(vec![*c, *t, *f]),
             Op::Gep(p, idx) => InstInfo::Other(std::iter::once(*p).chain(idx.iter().copied()).collect()),
-            Op::AtomicRmw(_, p, v) => InstInfo::Other(vec![*p, *v]),
-            Op::CmpXchg(p, c, n) => InstInfo::Other(vec![*p, *c, *n]),
+            Op::AtomicRmw(_, p, v) => InstInfo::Atomic(vec![*p, *v]),
+            Op::CmpXchg(p, c, n) => InstInfo::Atomic(vec![*p, *c, *n]),
             Op::Alloca(..) => InstInfo::Other(Vec::new()),
             Op::Br(b) => InstInfo::Term(None, vec![*b]),
             Op::CondBr(c, t, f) => InstInfo::Term(Some(*c), vec![*t, *f]),
@@ -1416,11 +1585,14 @@ impl Module {
     /// integers (DXC's shader-flag rules; `Fma` is flagged by its helper).
     pub fn uses_double_extensions(&self) -> bool {
         let Some(f64) = self.type_ids.get(&TypeDef::Double).copied() else { return false };
-        self.insts.iter().any(|d| match &d.op {
-            Op::Bin(BinOp::UDiv | BinOp::SDiv, ..) => d.ty == f64,
-            Op::Cast(CastOp::FPToUI | CastOp::FPToSI, v, _) => self.value_ty(*v) == f64,
-            Op::Cast(CastOp::UIToFP | CastOp::SIToFP, _, t) => *t == f64,
-            _ => false,
+        self.blocks.iter().flatten().any(|&i| {
+            let d = &self.insts[i as usize];
+            match &d.op {
+                Op::Bin(BinOp::UDiv | BinOp::SDiv, ..) => d.ty == f64,
+                Op::Cast(CastOp::FPToUI | CastOp::FPToSI, v, _) => self.value_ty(*v) == f64,
+                Op::Cast(CastOp::UIToFP | CastOp::SIToFP, _, t) => *t == f64,
+                _ => false,
+            }
         })
     }
     pub fn insts_use_type(&self, t: Ty) -> bool {
@@ -1434,7 +1606,7 @@ impl Module {
                 InstInfo::Phi(l) => l.iter().map(|p| p.0).collect(),
                 InstInfo::Load(p) => vec![p],
                 InstInfo::Store(p, v) => vec![p, v],
-                InstInfo::Other(v) => v,
+                InstInfo::Atomic(v) | InstInfo::Other(v) => v,
                 InstInfo::Term(c, _) => c.into_iter().collect(),
             };
             ops.into_iter().any(|v| self.value_ty(v) == t)
@@ -1451,6 +1623,49 @@ impl Module {
             let ConstDef::Aggregate(_, fields) = &self.consts[c as usize] else { return false };
             fields.first().and_then(|&p0| self.const_u64(p0)).is_some_and(|w| w & 0x2000 != 0)
         })
+    }
+    /// Scan surviving instructions in reachable blocks for call/atomic features that must stay in
+    /// sync with DXIL shader flags after optimization/DCE: `(double_fma, res_heap, smp_heap,
+    /// i64_atomic_gs, i64_atomic_res, uav_tex_load)`.
+    pub fn live_feature_scan(&self, i64: Option<Ty>) -> (bool, bool, bool, bool, bool, bool) {
+        let mut has_double_fma = false;
+        let mut has_res_heap = false;
+        let mut has_smp_heap = false;
+        let mut has_i64_atomic_gs = false;
+        let mut has_i64_atomic_res = false;
+        let mut has_uav_tex_load = false;
+        for &i in self.blocks.iter().flatten() {
+            let d = &self.insts[i as usize];
+            match &d.op {
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.createHandleFromHeap" && args.len() >= 3 {
+                        if self.const_u64(args[2]) == Some(0) {
+                            has_res_heap = true;
+                        } else {
+                            has_smp_heap = true;
+                        }
+                    } else if name == "dx.op.tertiary.f64" && args.first().and_then(|&a| self.const_u64(a)) == Some(47) {
+                        has_double_fma = true;
+                    } else if matches!(name, "dx.op.atomicBinOp.i64" | "dx.op.atomicCompareExchange.i64") {
+                        has_i64_atomic_res = true;
+                    } else if name.starts_with("dx.op.textureLoad")
+                        && args.get(2).is_some_and(|&mip| matches!(mip, Value::Const(c) if matches!(self.consts[c as usize], ConstDef::Undef(_))))
+                    {
+                        has_uav_tex_load = true;
+                    }
+                }
+                // (a cmpxchg's type is the `{ T, i1 }` pair: T is its compared value's)
+                Op::AtomicRmw(..) if i64 == Some(d.ty) => {
+                    has_i64_atomic_gs = true;
+                }
+                Op::CmpXchg(_, cmp, _) if i64 == Some(self.value_ty(*cmp)) => {
+                    has_i64_atomic_gs = true;
+                }
+                _ => {}
+            }
+        }
+        (has_double_fma, has_res_heap, has_smp_heap, has_i64_atomic_gs, has_i64_atomic_res, has_uav_tex_load)
     }
     /// The integer value of a constant (zero-extended from its width).
     pub fn const_u64(&self, v: Value) -> Option<u64> {
@@ -1541,6 +1756,7 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::dxil::{container::Stage, shader::{self, Shader}, validate};
 
     #[test]
     fn sign_extension_does_not_intern_unrelated_integer_types() {
@@ -1568,5 +1784,95 @@ mod tests {
         assert!(matches!(first.op, Op::Cast(CastOp::SExt, source, ty)
             if source == bit && module.int_width(ty) == Some(32)));
         assert!(matches!(second.op, Op::Cast(CastOp::SExt, Value::Inst(0), ty) if ty == i64));
+    }
+
+    fn symtab_names(bc: &[u8]) -> Vec<String> {
+        fn walk(b: &super::super::bitreader_tests::Block, out: &mut Vec<String>) {
+            if b.id == BLOCK_VALUE_SYMTAB {
+                out.extend(b.records_with(VST_CODE_ENTRY).iter().map(|ops| String::from_utf8(ops[1..].iter().map(|&x| x as u8).collect()).unwrap()));
+            }
+            b.blocks.iter().for_each(|c| walk(c, out));
+        }
+        let mut out = Vec::new();
+        walk(&super::super::bitreader_tests::parse(bc), &mut out);
+        out
+    }
+
+    #[test]
+    fn unused_scalar_constants_produce_identical_bitcode() {
+        let build = |with_dead: bool| {
+            let mut m = Module::new();
+            m.define_entry("main");
+            let (entry, merge, i32) = (m.entry_block(), m.new_block(), m.i32());
+            let (c_i, c_f, c_md) = (m.i32c(7), m.f32c(1.0f32.to_bits()), m.i32c(99));
+            let _ = m.md_value(c_md);
+            let sum = m.bin(BinOp::Add, c_i, c_i);
+            let _ = m.fbin(BinOp::Add, c_f, c_f, fmf::NONE);
+            m.br(merge); m.set_block(merge);
+            let phi = m.phi(i32); m.add_incoming(phi, sum, entry); m.ret();
+            let mut dead = Vec::new();
+            if with_dead {
+                for k in 0..256u32 { dead.extend([m.i32c(10_000 + k), m.f32c((2.0f32 + k as f32).to_bits())]); }
+                let unreach = m.new_block(); m.set_block(unreach);
+                let (c_u, c_phi) = (m.i32c(0xDEAD_0001), m.i32c(0xDEAD_0002));
+                let _ = m.bin(BinOp::Add, c_u, c_u); m.br(merge);
+                m.add_incoming(phi, c_phi, unreach); dead.extend([c_u, c_phi]);
+            }
+            (m, [c_i, c_f, c_md], dead)
+        };
+        let ((mut clean, _, _), (mut noisy, live, dead)) = (build(false), build(true));
+        let (order, pos) = noisy.block_layout(); let (_, _, cused) = noisy.live_values(&order, &pos);
+        for v in live { let Value::Const(c) = v else { unreachable!() }; assert!(cused[c as usize]); }
+        for v in dead { let Value::Const(c) = v else { unreachable!() }; assert!(!cused[c as usize]); }
+        assert_eq!(clean.try_to_bitcode(shader::TRIPLE, shader::DATALAYOUT).unwrap(), noisy.try_to_bitcode(shader::TRIPLE, shader::DATALAYOUT).unwrap());
+    }
+
+    #[test]
+    fn dead_aggregate_does_not_retain_unused_global_while_live_global_init_is_kept() {
+        let mut m = Module::new(); m.define_entry("main");
+        let i32 = m.i32();
+        let (inner_ty, p_i32) = (m.array(2, i32), m.ptr(i32, 0));
+        let (outer_ty, dead_arr_ty) = (m.array(2, inner_ty), m.array(1, p_i32));
+        let (a0, a1, a2, a3, z, d_val) = (m.i32c(11), m.i32c(22), m.i32c(33), m.i32c(44), m.i32c(0), m.i32c(77));
+        let (r0, r1) = (m.aggregate(inner_ty, &[a0, a1]), m.aggregate(inner_ty, &[a2, a3]));
+        let live_init = m.aggregate(outer_ty, &[r0, r1]);
+        let g_live = m.global("live_tbl", outer_ty, 0, Some(live_init), true, 4);
+        let p = m.gep(g_live, &[z, z, z]); let _ = m.load(p, 4); m.ret();
+        let g_dead_inner = m.global("dead_inner_sym", i32, 0, Some(d_val), true, 4);
+        let dead_agg = m.aggregate(dead_arr_ty, &[g_dead_inner]);
+        let g_dead = m.global("dead_outer_sym", dead_arr_ty, 0, Some(dead_agg), true, 4);
+        let (order, pos) = m.block_layout(); let (gused, _, cused) = m.live_values(&order, &pos);
+        let (Value::Global(gl), Value::Global(gd), Value::Global(gdi)) = (g_live, g_dead, g_dead_inner) else { unreachable!() };
+        assert!(gused[gl as usize] && !gused[gd as usize] && !gused[gdi as usize], "globals: {gused:?}");
+        for v in [a0, a1, a2, a3, r0, r1, live_init, z] { let Value::Const(c) = v else { unreachable!() }; assert!(cused[c as usize]); }
+        for v in [d_val, dead_agg] { let Value::Const(c) = v else { unreachable!() }; assert!(!cused[c as usize]); }
+        let bc = m.try_to_bitcode(shader::TRIPLE, shader::DATALAYOUT).unwrap();
+        assert_eq!(bc, m.try_to_bitcode(shader::TRIPLE, shader::DATALAYOUT).unwrap());
+        let names = symtab_names(&bc);
+        assert!(names.iter().any(|n| n == "live_tbl") && !names.iter().any(|n| n == "dead_outer_sym" || n == "dead_inner_sym"), "{names:?}");
+    }
+
+    #[test]
+    fn pruned_direct_dxil_shader_with_live_table_and_dead_constants_validates() {
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let (uav, i32) = (s.raw_uav(0, 0), s.m.i32());
+        let (at, p_i32) = (s.m.array(4, i32), s.m.ptr(i32, 0));
+        let vals = [s.m.i32c(10), s.m.i32c(20), s.m.i32c(30), s.m.i32c(40)];
+        let init = s.m.aggregate(at, &vals); let tbl = s.m.global("live_tbl", at, 0, Some(init), true, 4);
+        let tid = s.thread_id_in_group(0);
+        let (c0, c2, c3) = (s.m.i32c(0), s.m.i32c(2), s.m.i32c(3));
+        let idx = s.m.bin(BinOp::And, tid, c3); let ptr = s.m.gep(tbl, &[c0, idx]);
+        let loaded = s.m.load(ptr, 4); let off = s.m.bin(BinOp::Shl, tid, c2);
+        s.raw_store(uav, off, &[loaded]);
+        for k in 0..64u32 { let _ = s.m.i32c(10_000 + k); }
+        let d0 = s.m.i32c(9999); let g_dead = s.m.global("dead_inner_tbl", i32, 0, Some(d0), true, 4);
+        let d_arr = s.m.array(1, p_i32); let _dead_agg = s.m.aggregate(d_arr, &[g_dead]);
+        let dxil = s.try_finish([1, 1, 1], None).expect("try_finish must succeed");
+        assert!(dxil.len() >= 32 && &dxil[..4] == b"DXBC");
+        if crate::gpu::recomp::dxc::create_instance().is_some() {
+            validate::validate(&dxil).expect("pruned DXIL shader must validate");
+            let dis = validate::disassemble(&dxil).expect("disassemble pruned DXIL shader");
+            assert!(dis.contains("@live_tbl") && !dis.contains("@dead_inner_tbl"), "unexpected globals:\n{dis}");
+        }
     }
 }

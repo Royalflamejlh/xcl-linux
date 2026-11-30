@@ -72,10 +72,19 @@ fn kernel_wave(code: &[u8], wave64: bool) -> (Vec<u8>, Vec<u32>) {
 
 /// `XCL_DIRECT_DXIL=1`: the direct DXIL translator's kernel for a kernel-mode program with
 /// one memory window (else `hlsl`, the HLSL path's container).
+fn direct_enabled(opt: &Options) -> bool {
+    runner::direct_dxil() && opt.mem_windows <= 4 && (opt.hw_wave == 0 || (opt.hw_wave == 32 && !opt.wave64))
+}
+
+/// Direct-DXIL refusals the runtime answers with the HLSL path (`dxil::lower`'s s_barrier,
+/// `kernel` / `lower_dxil`'s split wave64 LDS): a test takes the HLSL form there, as the runtime.
+fn routed_to_hlsl(e: &str) -> bool {
+    e.contains("s_barrier in a group of several hardware waves") || e.contains("split wave64 LDS access needs the HLSL path")
+}
+
 fn direct_or(code: &[u8], opt: &Options, hlsl: Vec<u8>) -> Vec<u8> {
     use crate::gpu::dxil::kernel::{translate, translate_compute, KernelOptions};
-    let windows = opt.mem_windows <= 4 && (opt.hw_wave == 0 || (opt.hw_wave == 32 && !opt.wave64));
-    if !runner::direct_dxil() || !windows {
+    if !direct_enabled(opt) {
         return hlsl;
     }
     let split = opt.wave64 && (opt.split_wave64 || runner::split_wave64());
@@ -83,9 +92,22 @@ fn direct_or(code: &[u8], opt: &Options, hlsl: Vec<u8>) -> Vec<u8> {
     let mem_windows = if opt.heap_windows && opt.mem_windows > 1 { opt.mem_windows | super::HEAP_WINDOWS } else { opt.mem_windows };
     let o = KernelOptions { wave64: opt.wave64, split, mem_windows, sampler_base: opt.static_sampler_base };
     match &opt.mode {
-        Mode::Kernel => translate(code, o).unwrap_or_else(|e| panic!("direct DXIL: {e}")),
-        Mode::Compute(cs) => translate_compute(code, o, cs).unwrap_or_else(|e| panic!("direct DXIL: {e}")).dxil,
-        Mode::Mesh(ms) => crate::gpu::dxil::kernel::translate_mesh(code, o, ms).unwrap_or_else(|e| panic!("direct DXIL: {e}")).dxil,
+        Mode::Kernel => match translate(code, o) {
+            Ok(dxil) => dxil,
+            Err(e) if routed_to_hlsl(&e) => hlsl,
+            Err(e) => panic!("direct DXIL: {e}"),
+        },
+        // (what the runtime leaves to the HLSL path: `routed_to_hlsl`)
+        Mode::Compute(cs) => match translate_compute(code, o, cs) {
+            Ok(k) => k.dxil,
+            Err(e) if routed_to_hlsl(&e) => hlsl,
+            Err(e) => panic!("direct DXIL: {e}"),
+        },
+        Mode::Mesh(ms) => match crate::gpu::dxil::kernel::translate_mesh(code, o, ms) {
+            Ok(k) => k.dxil,
+            Err(e) if routed_to_hlsl(&e) => hlsl,
+            Err(e) => panic!("direct DXIL: {e}"),
+        },
         Mode::Vertex(vs) => crate::gpu::dxil::kernel::translate_vertex(code, o, vs).unwrap_or_else(|e| panic!("direct DXIL: {e}")).dxil,
         Mode::Pixel(ps) => crate::gpu::dxil::kernel::translate_pixel(code, o, ps).unwrap_or_else(|e| panic!("direct DXIL: {e}")).dxil,
         _ => hlsl,
@@ -1225,6 +1247,155 @@ fn gpu_valu_float_and_int() {
     }
 }
 
+/// `v_mullit_f32` and `v_cvt_off_f32_i4` against values read from RDNA2 hardware (gfx1036,
+/// native wave64): (S0, S1, S2, result) and (S0, result). Rows with a NaN S0 (its payload bits differ
+/// between hosts) or a denormal operand or result (flushed in the kernel's float mode) are left out.
+const MULLIT_RDNA2: [[u32; 4]; 41] = [
+    [0x40200000, 0x00000000, 0x3f800000, 0x00000000],
+    [0x40200000, 0x0da24260, 0x3f800000, 0x0e4ad2f8],
+    [0x40200000, 0x3f800000, 0x3f800000, 0x40200000],
+    [0x40200000, 0x40200000, 0x3f800000, 0x40c80000],
+    [0x40200000, 0x40400000, 0x3f800000, 0x40f00000],
+    [0x40200000, 0x7149f2ca, 0x3f800000, 0x71fc6f7c],
+    [0x40200000, 0x7f7fffff, 0x3f800000, 0x7f800000],
+    [0x40200000, 0x7f800000, 0x3f800000, 0x7f800000],
+    [0x40200000, 0x7fa00000, 0x3f800000, 0xff7fffff],
+    [0x40200000, 0x7fc00000, 0x3f800000, 0xff7fffff],
+    [0x40200000, 0x80000000, 0x3f800000, 0x00000000],
+    [0x40200000, 0xbf000000, 0x3f800000, 0xbfa00000],
+    [0x40200000, 0xbf800000, 0x3f800000, 0xc0200000],
+    [0x40200000, 0xc0400000, 0x3f800000, 0xc0f00000],
+    [0x40200000, 0xff7fffff, 0x3f800000, 0xff7fffff],
+    [0x40200000, 0xff800000, 0x3f800000, 0xff7fffff],
+    [0x40200000, 0x40400000, 0x00000000, 0xff7fffff],
+    [0x40200000, 0x40400000, 0x0da24260, 0x40f00000],
+    [0x40200000, 0x40400000, 0x7f800000, 0x40f00000],
+    [0x40200000, 0x40400000, 0x7fc00000, 0xff7fffff],
+    [0x40200000, 0x40400000, 0x80000000, 0xff7fffff],
+    [0x40200000, 0x40400000, 0xbf800000, 0xff7fffff],
+    [0x40200000, 0x40400000, 0xff800000, 0xff7fffff],
+    [0x00000000, 0x40400000, 0x3f800000, 0x00000000],
+    [0x0da24260, 0x40400000, 0x3f800000, 0x0e736390],
+    [0x3f800000, 0x40400000, 0x3f800000, 0x40400000],
+    [0x40400000, 0x40400000, 0x3f800000, 0x41100000],
+    [0x7149f2ca, 0x40400000, 0x3f800000, 0x72177618],
+    [0x7f7fffff, 0x40400000, 0x3f800000, 0x7f800000],
+    [0x7f800000, 0x40400000, 0x3f800000, 0x7f800000],
+    [0x80000000, 0x40400000, 0x3f800000, 0x00000000],
+    [0xbf000000, 0x40400000, 0x3f800000, 0xbfc00000],
+    [0xbf800000, 0x40400000, 0x3f800000, 0xc0400000],
+    [0xc0400000, 0x40400000, 0x3f800000, 0xc1100000],
+    [0xff7fffff, 0x40400000, 0x3f800000, 0xff800000],
+    [0xff800000, 0x40400000, 0x3f800000, 0xff800000],
+    [0x00000000, 0x7f800000, 0x3f800000, 0x00000000],
+    [0x00000000, 0xbf800000, 0x3f800000, 0x00000000],
+    [0x00000000, 0x80000000, 0x3f800000, 0x00000000],
+    [0x00000000, 0xff800000, 0x3f800000, 0xff7fffff],
+    [0x7f800000, 0xbf800000, 0x3f800000, 0xff800000],
+];
+const CVT_OFF_RDNA2: [[u32; 2]; 64] = [
+    [0x00000000, 0x00000000],
+    [0x00000001, 0x3d800000],
+    [0x00000002, 0x3e000000],
+    [0x00000003, 0x3e400000],
+    [0x00000004, 0x3e800000],
+    [0x00000005, 0x3ea00000],
+    [0x00000006, 0x3ec00000],
+    [0x00000007, 0x3ee00000],
+    [0x00000008, 0xbf000000],
+    [0x00000009, 0xbee00000],
+    [0x0000000a, 0xbec00000],
+    [0x0000000b, 0xbea00000],
+    [0x0000000c, 0xbe800000],
+    [0x0000000d, 0xbe400000],
+    [0x0000000e, 0xbe000000],
+    [0x0000000f, 0xbd800000],
+    [0x00000010, 0x00000000],
+    [0x00000011, 0x3d800000],
+    [0x00000012, 0x3e000000],
+    [0x00000013, 0x3e400000],
+    [0x00000014, 0x3e800000],
+    [0x00000015, 0x3ea00000],
+    [0x00000016, 0x3ec00000],
+    [0x00000017, 0x3ee00000],
+    [0x00000018, 0xbf000000],
+    [0x00000019, 0xbee00000],
+    [0x0000001a, 0xbec00000],
+    [0x0000001b, 0xbea00000],
+    [0x0000001c, 0xbe800000],
+    [0x0000001d, 0xbe400000],
+    [0x0000001e, 0xbe000000],
+    [0x0000001f, 0xbd800000],
+    [0x0abcd020, 0x00000000],
+    [0x0abcd021, 0x3d800000],
+    [0x0abcd022, 0x3e000000],
+    [0x0abcd023, 0x3e400000],
+    [0x0abcd024, 0x3e800000],
+    [0x0abcd025, 0x3ea00000],
+    [0x0abcd026, 0x3ec00000],
+    [0x0abcd027, 0x3ee00000],
+    [0x0abcd028, 0xbf000000],
+    [0x0abcd029, 0xbee00000],
+    [0x0abcd02a, 0xbec00000],
+    [0x0abcd02b, 0xbea00000],
+    [0x0abcd02c, 0xbe800000],
+    [0x0abcd02d, 0xbe400000],
+    [0x0abcd02e, 0xbe000000],
+    [0x0abcd02f, 0xbd800000],
+    [0x0abcd030, 0x00000000],
+    [0x0abcd031, 0x3d800000],
+    [0x0abcd032, 0x3e000000],
+    [0x0abcd033, 0x3e400000],
+    [0x0abcd034, 0x3e800000],
+    [0x0abcd035, 0x3ea00000],
+    [0x0abcd036, 0x3ec00000],
+    [0x0abcd037, 0x3ee00000],
+    [0x0abcd038, 0xbf000000],
+    [0x0abcd039, 0xbee00000],
+    [0x0abcd03a, 0xbec00000],
+    [0x0abcd03b, 0xbea00000],
+    [0x0abcd03c, 0xbe800000],
+    [0x0abcd03d, 0xbe400000],
+    [0x0abcd03e, 0xbe000000],
+    [0x0abcd03f, 0xbd800000],
+];
+
+#[test]
+fn gpu_mullit_and_cvt_off_match_rdna2() {
+    if !gpu_ready() {
+        return;
+    }
+    let code = prog(&[
+        ("V_MULLIT_F32", "ENC_VOP3", &[("VDST", 10), ("SRC0", V + 1), ("SRC1", V + 2), ("SRC2", V + 3)], None),
+        ("V_CVT_OFF_F32_I4", "ENC_VOP1", &[("VDST", 11), ("SRC0", V + 4)], None),
+    ]);
+    let wave64 = true;
+    let mut st = KernelState::default();
+    for (l, r) in st.vgpr.iter_mut().take(64).enumerate() {
+        let m = MULLIT_RDNA2[l % MULLIT_RDNA2.len()];
+        (r[1], r[2], r[3]) = (m[0], m[1], m[2]);
+        r[4] = CVT_OFF_RDNA2[l][0];
+    }
+    for direct in [false, true] {
+        let dxil = if direct {
+            let o = crate::gpu::dxil::kernel::KernelOptions { wave64, split: !gpu_waves().contains(&true), mem_windows: 1, sampler_base: 0 };
+            crate::gpu::dxil::kernel::translate(&code, o).unwrap_or_else(|e| panic!("direct DXIL: {e}"))
+        } else {
+            let t = translate(&code, &Options { wave64, split_wave64: !gpu_waves().contains(&true), ..Default::default() }).unwrap();
+            assert!(t.complete(), "{:?}
+{}", t.unsupported_why, t.hlsl);
+            super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}
+{}", t.hlsl))
+        };
+        let r = runner::run(&dxil, &st, &[]).unwrap();
+        for l in 0..64 {
+            let m = MULLIT_RDNA2[l % MULLIT_RDNA2.len()];
+            assert_eq!(r.vgpr[l][10], m[3], "direct={direct} lane {l}: v_mullit_f32({:#010x}, {:#010x}, {:#010x})", m[0], m[1], m[2]);
+            assert_eq!(r.vgpr[l][11], CVT_OFF_RDNA2[l][1], "direct={direct} lane {l}: v_cvt_off_f32_i4({:#010x})", CVT_OFF_RDNA2[l][0]);
+        }
+    }
+}
+
 /// Output modifiers each instruction kind applies: omod on f64 (clamp stays in double
 /// precision) and on the f64 → f32 / f32 → f16 conversions, and the integer clamp (saturation) of the
 /// unsigned adds, the packed 16-bit adds and the integer dot products.
@@ -1809,8 +1980,126 @@ fn gpu_typed_buffer_loads_and_stores() {
     assert_eq!(r.sgpr[50], 1 | 1 << 5, "s_bitset1");
 }
 
+#[test]
+fn gpu_buffer_d16_loads_of_32_bit_floats_truncate() {
+    // RDNA2 packs a D16 load of a 32-bit float toward zero (boykopovar/AnyPS5#22750). The host's
+    // legacyF32ToF16 truncates on some drivers and rounds to nearest on others (vkd3d-proton), so
+    // these values tell the two apart: 1 + 1.5 / 1.75 ulp, overflow, a denormal half-way.
+    if !gpu_ready() {
+        return;
+    }
+    const IN: [u32; 8] = [0x3F80_3000, 0x3F80_3800, 0x4788_B800, 0xC788_B800, 0x477F_FF00, 0x33C0_0000, 0xBFC0_0000, 0x7F80_0000];
+    const WANT: [u16; 8] = [0x3C01, 0x3C01, 0x7BFF, 0xFBFF, 0x7BFF, 0x0001, 0xBE00, 0x7C00];
+    let ident = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let code = prog(&[("BUFFER_LOAD_FORMAT_D16_X", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 1), ("SRSRC", 3), ("SOFFSET", 128), ("OFFEN", 1)], None)]);
+    let mut mem = vec![0u32; 512];
+    mem[0x40..0x48].copy_from_slice(&IN);
+    let mut st = KernelState::default();
+    st.sgpr[12..16].copy_from_slice(&[0x100, 0, 0x100, ident | 22 << 12]); // 32_FLOAT
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        r[1] = 4 * (l % 8) as u32;
+    }
+    let r = runner::run_code(&code, &st, &mem).unwrap();
+    let mut bad = Vec::new();
+    for l in 0..64 {
+        let got = (r.vgpr[l][10] & 0xFFFF) as u16;
+        if got != WANT[l % 8] {
+            bad.push(format!("lane {l}: {:#010x} -> {got:#06x}, want {:#06x}", IN[l % 8], WANT[l % 8]));
+        }
+    }
+    assert!(bad.is_empty(), "{} of 64 differ:
+{}", bad.len(), bad.join("
+"));
+}
+
+/// D16 format loads of 16_UNORM / 16_SNORM: RDNA2 rounds the normalised value to f16 once, to
+/// nearest even (XCL-BT-020, gfx1031; AnyPS5#22750 over 256 16-bit codes, gfx1036). 64 lanes each
+/// load their own code; the expected halves are the exact value rounded once.
+#[test]
+fn gpu_buffer_d16_loads_of_16_bit_norms_round_once() {
+    if !gpu_ready() {
+        return;
+    }
+    const UNORM: [u16; 64] = [0x0000, 0xFFFF, 0xFFAF, 0xFFEF, 0x0801, 0x0803, 0x0805, 0x0807, 0x8000, 0x7FFF, 0x1234, 0x4321, 0xEBBE, 0x78FA, 0xE20F, 0xF2BF, 0x4275, 0x8398, 0xBD51, 0x1BC1, 0xB57A, 0x7378, 0x64F0, 0x9631, 0xA93D, 0x1078, 0xE750, 0x620A, 0x03BF, 0x5971, 0x9EFA, 0xA070, 0xC8CB, 0x2DF2, 0xF2DD, 0xEEA9, 0x028F, 0xD55A, 0x6C19, 0x23A3, 0xE272, 0x61DF, 0x186A, 0xB09A, 0x0F62, 0xAD5F, 0x89C7, 0xDB80, 0x92C3, 0x507A, 0x6FF9, 0x5CFD, 0xF790, 0xCFC4, 0xB827, 0xE334, 0x70BB, 0xF609, 0x5ADA, 0x4EDA, 0xDEC6, 0xCA73, 0xAAE7, 0x0E6C];
+    const UNORM_F16: [u16; 64] = [0x0000, 0x3C00, 0x3BFD, 0x3BFF, 0x2801, 0x2802, 0x2803, 0x2804, 0x3800, 0x3800, 0x2C8D, 0x3432, 0x3B5E, 0x3790, 0x3B10, 0x3B96, 0x3427, 0x381D, 0x39EB, 0x2EF0, 0x39AC, 0x3738, 0x364F, 0x38B2, 0x394A, 0x2C1E, 0x3B3B, 0x3621, 0x237E, 0x3597, 0x38F8, 0x3904, 0x3A46, 0x31BE, 0x3B97, 0x3B75, 0x211E, 0x3AAB, 0x36C2, 0x3074, 0x3B14, 0x361E, 0x2E1B, 0x3985, 0x2BB1, 0x396B, 0x384E, 0x3ADC, 0x3896, 0x3508, 0x3700, 0x35D0, 0x3BBD, 0x3A7E, 0x39C1, 0x3B1A, 0x370C, 0x3BB0, 0x35AE, 0x34EE, 0x3AF6, 0x3A54, 0x3957, 0x2B36];
+    const SNORM: [u16; 64] = [0x0000, 0x7FFF, 0x8000, 0x8001, 0x7FF7, 0x8009, 0x0401, 0x0403, 0xFBFF, 0xC000, 0x4000, 0x0001, 0x0669, 0x5B5B, 0x93FA, 0x9DB5, 0xAA7E, 0x4B72, 0x6920, 0xC24D, 0x6F99, 0x4FDA, 0x507E, 0xE531, 0x1C88, 0x0D1A, 0x3151, 0xDB97, 0xDA66, 0xADB0, 0xF832, 0xE808, 0xFE62, 0xD349, 0xEFCC, 0xFC89, 0xFF9D, 0xAEB5, 0x3CAB, 0xA475, 0x1B07, 0xFCAC, 0x2B11, 0x067A, 0xA023, 0x872F, 0xAC57, 0x775A, 0x3629, 0x315A, 0xA1B8, 0x6C88, 0xA7C3, 0xD5E3, 0xECDC, 0x4E5C, 0x6CEB, 0xFB6D, 0x0ED9, 0x00B7, 0x0A51, 0x205A, 0x490A, 0x246B];
+    const SNORM_F16: [u16; 64] = [0x0000, 0x3C00, 0xBC00, 0xBC00, 0x3BFF, 0xBBFF, 0x2801, 0x2803, 0xA801, 0xB800, 0x3800, 0x0200, 0x2A69, 0x39B6, 0xBAC0, 0xBA25, 0xB958, 0x38B7, 0x3A92, 0xB7B6, 0x3AFA, 0x38FE, 0x3908, 0xB2B4, 0x3322, 0x2E8D, 0x362A, 0xB48D, 0xB4B3, 0xB925, 0xABCE, 0xB1FE, 0xA278, 0xB597, 0xB00D, 0xA6EE, 0x9A30, 0xB915, 0x3795, 0xB9B9, 0x32C2, 0xA6A8, 0x3562, 0x2A7A, 0xB9FE, 0xBB8D, 0xB93B, 0x3B76, 0x36C5, 0x362B, 0xB9E5, 0x3AC9, 0xB984, 0xB544, 0xB0C9, 0x38E6, 0x3ACF, 0xA893, 0x2F6D, 0x1DB8, 0x2D29, 0x340B, 0x3891, 0x348D];
+    let ident = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let vs = |base: u32, fmt: u32| [base, 0, 0x100, ident | fmt << 12];
+    let code = prog(&[
+        ("BUFFER_LOAD_FORMAT_D16_X", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 1), ("SRSRC", 3), ("SOFFSET", 128), ("OFFEN", 1)], None),
+        ("BUFFER_LOAD_FORMAT_D16_X", "ENC_MUBUF", &[("VDATA", 11), ("VADDR", 1), ("SRSRC", 4), ("SOFFSET", 128), ("OFFEN", 1)], None),
+    ]);
+    let mut mem = vec![0u32; 512];
+    for l in 0..64 {
+        let put = |mem: &mut Vec<u32>, base: usize, v: u16| {
+            let (w, sh) = ((base + 2 * l) / 4, 16 * (l % 2));
+            mem[w] |= (v as u32) << sh;
+        };
+        put(&mut mem, 0x100, UNORM[l]);
+        put(&mut mem, 0x200, SNORM[l]);
+    }
+    let mut st = KernelState::default();
+    st.sgpr[12..16].copy_from_slice(&vs(0x100, 7)); // 16_UNORM
+    st.sgpr[16..20].copy_from_slice(&vs(0x200, 8)); // 16_SNORM
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        r[1] = 2 * l as u32;
+    }
+    let r = runner::run_code(&code, &st, &mem).unwrap();
+    let mut bad = Vec::new();
+    for l in 0..64 {
+        let (u, s) = ((r.vgpr[l][10] & 0xFFFF) as u16, (r.vgpr[l][11] & 0xFFFF) as u16);
+        if u != UNORM_F16[l] {
+            bad.push(format!("16_UNORM {:#06x}: {u:#06x}, want {:#06x}", UNORM[l], UNORM_F16[l]));
+        }
+        if s != SNORM_F16[l] {
+            bad.push(format!("16_SNORM {:#06x}: {s:#06x}, want {:#06x}", SNORM[l], SNORM_F16[l]));
+        }
+    }
+    assert!(bad.is_empty(), "{} of 128 differ:\n{}", bad.len(), bad.join("\n"));
+}
+
 fn el(name: &str, index: u32, sv: u32, ct: u32, reg: u32, mask: u8) -> crate::gpu::dxbc::SigElement {
     crate::gpu::dxbc::SigElement { name: name.into(), index, system_value: sv, component_type: ct, register: reg, mask, rw_mask: mask, stream: 0 }
+}
+
+#[test]
+fn gpu_wave32_pixel_carry_preserves_adjacent_mask_at_triangle_edges() {
+    if !gpu_ready() {
+        return;
+    }
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_FLOAT;
+    // GFX1030 wave32. Expected green counts the odd lanes of WQM EXEC. Red
+    // counts the same lanes through s21, after writing the neighboring s20.
+    let words: &[u32] = &[
+        0xbefe097e,                         // s_wqm_b32 exec_lo, exec_lo
+        0x8706ff7e, 0xaaaaaaaa,             // s_and_b32 s6, exec_lo, 0xaaaaaaaa
+        0xbe870f06,                         // s_bcnt1_i32_b32 s7, s6
+        0xd7650002, 0x020100c1,             // v_mbcnt_lo_u32_b32 v2, -1, 0
+        0x36040481,                         // v_and_b32 v2, 1, v2
+        0xd70f1503, 0x020204c1,             // v_add_co_u32 v3, s21, -1, v2
+        0xd70f1403, 0x02020480,             // v_add_co_u32 v3, s20, 0, v2
+        0xd7640004, 0x02010015,             // v_bcnt_u32_b32 v4, s21, 0
+        0x7e080d04, 0x7e0a0c07, 0x7e0c02f2, // convert v4 and s7 to float, set v6 to 1.0
+        0xf800180f, 0x06060504, 0xbf810000, // exp mrt0 v4, v5, v6, v6 done vm; end
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let ps = super::PsInterface { inputs: vec![el("SV_Position", 0, 1, 3, 0, 15)],
+        outputs: vec![el("SV_Target", 0, 64, 3, 0, 15)], input_ena: 0x300, attrs: None };
+    let t = translate(&code, &Options { wave64: false, mode: Mode::Pixel(ps), ..Default::default() }).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+    let ps = super::dxc::compile(&t.hlsl, "main", "ps_6_6", &[]).unwrap();
+    let vs = super::dxc::compile("float4 main(float2 p:POSITION):SV_Position { return float4(p,0.5,1); }",
+        "main", "vs_6_6", &[]).unwrap();
+    let layout = [runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 }];
+    let triangles = [-1.,-1., 1.,-1., -1.,1., 1.,-1., 1.,1., -1.,1.];
+    let pixels = runner::draw(&vs, &ps, &layout, &triangles, 8, &[], &[], 32, [-99.; 4]).unwrap();
+    assert_eq!(pixels.len(), 1024);
+    for (i, c) in pixels.iter().enumerate() {
+        assert_eq!((c[2], c[3]), (1., 1.), "raster coverage at {i}");
+        assert!((1.0..=16.0).contains(&c[1]), "odd active lanes at {i}: {c:?}");
+        assert_eq!(c[0], c[1], "mask popcount at {i}");
+    }
 }
 
 /// VS + PS pair recompiled to graphics stages and drawn on the GPU: VS inputs from the
@@ -2461,6 +2750,143 @@ fn spill_slots(slot: fn(u32) -> u32) -> Vec<u8> {
     code
 }
 
+#[test]
+fn wave64_graphics_spill_shadows_cover_native_partial_waves() {
+    let code = program_of(&[
+        ins("V_WRITELANE_B32", "ENC_VOP3", &[("VDST", 30), ("SRC0", 20), ("SRC1", 128 + 5)], None),
+        ins("V_WRITELANE_B32", "ENC_VOP3", &[("VDST", 30), ("SRC0", 21), ("SRC1", 128 + 36)], None),
+        ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 22), ("SRC0", V + 30), ("SRC1", 128 + 5)], None),
+        ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 23), ("SRC0", V + 30), ("SRC1", 128 + 36)], None),
+        // With the analyzer's missing upper lanes EXEC_HI is zero, so this clears the low
+        // shadow but leaves the console's lane-36 spill. A physically present lane 36 does
+        // execute the move, however, and its native value must win over that shadow.
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 30), ("SRC0", 20)], None),
+        ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 24), ("SRC0", V + 30), ("SRC1", 128 + 36)], None),
+    ]);
+    for split_wave64 in [false, true] {
+        let ps = translate(&code, &Options { mode: Mode::Pixel(draw_psi()), wave64: true, split_wave64, ..Default::default() }).unwrap().hlsl;
+        assert!(ps.contains("xcl_present = ballot_px(true);") && ps.contains(" = xcl_sh30_5;"), "{ps}");
+        assert_eq!(ps.matches("lanebit_at(xcl_present.x, xcl_present.y, 36u)").count(), 2, "{ps}");
+        let vs = translate(&code, &Options { mode: Mode::Vertex(draw_vsi()), wave64: true, split_wave64, ..Default::default() }).unwrap().hlsl;
+        assert!(vs.contains("xcl_present = ballot(true);"), "{vs}");
+        assert_eq!(vs.matches("lanebit_at(xcl_present.x, xcl_present.y, 36u)").count(), 2, "{vs}");
+    }
+    for split in [false, true] {
+        let o = crate::gpu::dxil::kernel::KernelOptions { wave64: true, split, mem_windows: 1, sampler_base: 0 };
+        let e = crate::gpu::dxil::kernel::translate_pixel(&code, o, &draw_psi()).err().expect("direct DXIL accepted a spill shadow");
+        assert!(e.contains("v_writelane spill needs the HLSL path"), "{e}");
+    }
+}
+
+/// The compiler's whole-wave reduction: wave64 adds the upper half through lane 32.
+fn whole_reduction(op: &str, identity: u64, out: u64, wave64: bool, saved_mask: bool, upper_lane: u64, clobber: Option<u64>) -> Vec<u8> {
+    let width = if wave64 { "B64" } else { "B32" };
+    let mut c = vec![ins(&format!("S_OR_SAVEEXEC_{width}"), "ENC_SOP1", &[("SDST", 30), ("SSRC0", 193)], None)];
+    if clobber == Some(30) {
+        c.push(ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 193)], None));
+    } else if clobber == Some(31) {
+        c.push(ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 193)], None));
+    } else if clobber == Some(203) {
+        c.push(ins("S_ANDN2_WREXEC_B64", "ENC_SOP1", &[("SDST", 40), ("SSRC0", 42)], None));
+    }
+    c.push(ins(
+        &format!("S_AND_{width}"),
+        "ENC_SOP2",
+        &[("SDST", 10), ("SSRC0", 18), ("SSRC1", if saved_mask { 30 } else { 20 })],
+        None,
+    ));
+    if clobber == Some(10) {
+        c.push(ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 193)], None));
+    } else if clobber == Some(11) {
+        c.push(ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 11), ("SSRC0", 193)], None));
+    }
+    c.push(ins("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 6), ("SRC0", identity), ("SRC1", V + 13), ("SRC2", 10)], None));
+    if clobber == Some(126) {
+        c.push(ins("V_CMPX_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 6)], None));
+    }
+    let names = ["LANE_SEL_0", "LANE_SEL_1", "LANE_SEL_2", "LANE_SEL_3", "LANE_SEL_4", "LANE_SEL_5", "LANE_SEL_6", "LANE_SEL_7"];
+    for (step, mut sel) in [[1u64, 0, 3, 2, 5, 4, 7, 6], [2, 3, 0, 1, 6, 7, 4, 5], [4, 5, 6, 7, 0, 1, 2, 3]].into_iter().enumerate() {
+        if clobber == Some(200) && step == 0 {
+            sel[0] = 0;
+        }
+        let mut f = vec![("VDST", 6u64), ("SRC0", 0xE9), ("VSRC0", 6), ("VSRC1", 6)];
+        f.extend(names.iter().copied().zip(sel));
+        c.push(ins(op, "VOP2_VOP_DPP8", &f, None));
+    }
+    let mut cross = vec![("VDST", 7), ("SRC0", V + 6), ("SRC1", 128), ("SRC2", 128)];
+    if clobber == Some(201) {
+        cross.push(("NEG", 1));
+    }
+    c.extend([
+        ins(op, "VOP2_VOP_DPP16", &[("VDST", 6), ("SRC0", 0xFA), ("VSRC0", 6), ("VSRC1", 6), ("DPP_CTRL", 0x140), ("ROW_MASK", 0xF), ("BANK_MASK", 0xF)], None),
+        ins("V_PERMLANEX16_B32", "ENC_VOP3", &cross, None),
+        ins(op, "ENC_VOP2", &[("VDST", 6), ("SRC0", V + 7), ("VSRC1", 6)], None),
+    ]);
+    if wave64 {
+        c.extend([
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 10), ("SRC0", V + 6), ("SRC1", 128 + upper_lane)], None),
+            ins(op, "ENC_VOP2", &[("VDST", 6), ("SRC0", if clobber == Some(202) { 11 } else { 10 }), ("VSRC1", 6)], None),
+        ]);
+    }
+    c.extend([
+        ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", out), ("SRC0", V + 6), ("SRC1", 128)], None),
+        ins(&format!("S_MOV_{width}"), "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)], None),
+    ]);
+    c.concat()
+}
+
+#[test]
+fn graphics_whole_reductions_use_wave_ops() {
+    let translated = |code: &[u8], wave64: bool, mode| translate(code, &Options { mode, wave64, ..Default::default() }).unwrap().hlsl;
+    for (op, identity, name) in [
+        ("V_OR_B32", 128, "or"),
+        ("V_MAX_U32", 128, "max"),
+        ("V_AND_B32", 193, "and"),
+        ("V_MIN_U32", 193, "min"),
+    ] {
+        let code = program_of(&[whole_reduction(op, identity, 40, true, true, 32, None)]);
+        let hlsl = translated(&code, true, Mode::Pixel(draw_psi()));
+        let call = format!("= xcl_red64_{name}(xcl_seed_");
+        let p = hlsl.find(&call).unwrap_or_else(|| panic!("{op}:\n{hlsl}"));
+        assert!(hlsl[p..hlsl.len().min(p + 300)].contains("v6 = select("), "{op}: accumulator not repaired:\n{hlsl}");
+    }
+    let code32 = program_of(&[whole_reduction("V_MIN_U32", 193, 40, false, true, 32, None)]);
+    let hlsl32 = translated(&code32, false, Mode::Pixel(draw_psi()));
+    assert!(hlsl32.contains("= xcl_red_min(xcl_seed_") && !hlsl32.contains("= xcl_red64_min(xcl_seed_"), "{hlsl32}");
+
+    let min64 = program_of(&[whole_reduction("V_MIN_U32", 193, 40, true, true, 32, None)]);
+    let vs = translated(&min64, true, Mode::Vertex(draw_vsi()));
+    assert!(vs.contains("= xcl_red64_min(xcl_seed_"), "{vs}");
+    for bad in [
+        whole_reduction("V_MIN_U32", 193, 40, true, false, 32, None),
+        whole_reduction("V_MIN_U32", 193, 40, true, true, 31, None),
+        whole_reduction("V_MIN_U32", 193, 40, true, true, 32, Some(30)),
+        whole_reduction("V_MIN_U32", 193, 40, true, true, 32, Some(31)),
+        whole_reduction("V_MIN_U32", 193, 40, true, true, 32, Some(10)),
+        whole_reduction("V_MIN_U32", 193, 40, true, true, 32, Some(11)),
+        whole_reduction("V_MIN_U32", 193, 40, true, true, 32, Some(126)),
+        whole_reduction("V_MIN_U32", 193, 40, true, true, 32, Some(200)),
+        whole_reduction("V_MIN_U32", 193, 40, true, true, 32, Some(201)),
+        whole_reduction("V_MIN_U32", 193, 40, true, true, 32, Some(202)),
+        whole_reduction("V_MIN_U32", 193, 40, true, true, 32, Some(203)),
+        whole_reduction("V_ADD_NC_U32", 128, 40, true, true, 32, None),
+    ] {
+        let hlsl = translated(&program_of(&[bad]), true, Mode::Pixel(draw_psi()));
+        assert!(!hlsl.contains("= xcl_red64_"), "{hlsl}");
+    }
+
+    let o = crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
+    let e = crate::gpu::dxil::kernel::translate_pixel(&min64, o, &draw_psi()).err().expect("direct DXIL accepted a partial-wave reduction");
+    assert!(e.contains("graphics whole-wave reduction needs the HLSL path"), "{e}");
+    let trivial = program_of(&[ins(
+        "EXP",
+        "ENC_EXP",
+        &[("TGT", 0), ("EN", 0xf), ("VSRC0", 2), ("VSRC1", 3), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1), ("VM", 1)],
+        None,
+    )]);
+    crate::gpu::dxil::kernel::translate_pixel(&trivial, o, &draw_psi()).expect("a non-reduction PS must stay on direct DXIL");
+}
+
 /// The whole-wave reduction of the retail pixel shaders (`upper_lanes`), run as a wave64 PS:
 /// identity into the lanes outside the mask, DPP8 xor 1 / 2 / 4, row_mirror, the other row
 /// through `v_permlanex16`, `v_readlane` 32 for the upper half's result, `v_readlane` 0 for
@@ -2476,29 +2902,6 @@ fn gpu_wave64_ps_whole_wave_reductions() {
     if !gpu_ready() {
         return;
     }
-    let reduce = |op: &str, identity: u64, out: u64| -> Vec<u8> {
-        let mut c = vec![
-            ins("S_OR_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 193)], None),
-            ins("S_AND_B64", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 18), ("SSRC1", 30)], None),
-            ins("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 6), ("SRC0", identity), ("SRC1", V + 13), ("SRC2", 10)], None),
-        ];
-        let names = ["LANE_SEL_0", "LANE_SEL_1", "LANE_SEL_2", "LANE_SEL_3", "LANE_SEL_4", "LANE_SEL_5", "LANE_SEL_6", "LANE_SEL_7"];
-        for sel in [[1u64, 0, 3, 2, 5, 4, 7, 6], [2, 3, 0, 1, 6, 7, 4, 5], [4, 5, 6, 7, 0, 1, 2, 3]] {
-            let mut f = vec![("VDST", 6u64), ("SRC0", 0xE9), ("VSRC0", 6), ("VSRC1", 6)];
-            f.extend(names.iter().copied().zip(sel));
-            c.push(ins(op, "VOP2_VOP_DPP8", &f, None));
-        }
-        c.extend([
-            ins(op, "VOP2_VOP_DPP16", &[("VDST", 6), ("SRC0", 0xFA), ("VSRC0", 6), ("VSRC1", 6), ("DPP_CTRL", 0x140), ("ROW_MASK", 0xF), ("BANK_MASK", 0xF)], None),
-            ins("V_PERMLANEX16_B32", "ENC_VOP3", &[("VDST", 7), ("SRC0", V + 6), ("SRC1", 128), ("SRC2", 128)], None),
-            ins(op, "ENC_VOP2", &[("VDST", 6), ("SRC0", V + 7), ("VSRC1", 6)], None),
-            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 10), ("SRC0", V + 6), ("SRC1", 128 + 32)], None),
-            ins(op, "ENC_VOP2", &[("VDST", 6), ("SRC0", 10), ("VSRC1", 6)], None),
-            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", out), ("SRC0", V + 6), ("SRC1", 128)], None),
-            ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)], None),
-        ]);
-        c.concat()
-    };
     let code = program_of(&[
         // v12 = pixel number y·16 + x, v13 = v12 + 1, s[18:19] = the odd pixels
         ins("V_CVT_U32_F32", "ENC_VOP1", &[("VDST", 10), ("SRC0", V + 2)], None),
@@ -2512,8 +2915,8 @@ fn gpu_wave64_ps_whole_wave_reductions() {
         ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 62), ("SRC0", V + 12)], None),
         ins("V_MBCNT_LO_U32_B32", "ENC_VOP3", &[("VDST", 15), ("SRC0", 193), ("SRC1", 128)], None),
         ins("V_MBCNT_HI_U32_B32", "ENC_VOP3", &[("VDST", 15), ("SRC0", 193), ("SRC1", V + 15)], None),
-        reduce("V_MIN_U32", 193, 40),
-        reduce("V_ADD_NC_U32", 128, 41),
+        whole_reduction("V_MIN_U32", 193, 40, true, true, 32, None),
+        whole_reduction("V_ADD_NC_U32", 128, 41, true, true, 32, None),
         ins("S_AND_B64", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 18), ("SSRC1", 126)], None),
         ins("S_FF1_I32_B64", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 0)], None),
         ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 43), ("SRC0", V + 13), ("SRC1", 0)], None),
@@ -2545,6 +2948,11 @@ fn gpu_wave64_ps_whole_wave_reductions() {
             assert_eq!(got, want, "pixel {id} (lane {lane}, wave of pixel {first}): min / sum over the odd pixels, waterfall read");
         }
     }
+    // Six covered pixels in three quads, with the rest of the hardware wave unlaunched.
+    let small = draw_console(None, Some(&code), &[[0.0, 0.0], [3.2, 0.0], [0.0, 3.2]]);
+    for i in [0usize, 1, 2, 16, 17, 32] {
+        assert_eq!(small[i][0] as u32, 2, "pixel {i}, partial wave: min over odd covered pixels");
+    }
 }
 
 /// SGPR spill slots in lanes 0..47 of a VGPR (`spill_slots`) in a wave64 PS: slots ≥ 32 do
@@ -2573,17 +2981,9 @@ fn gpu_wave64_ps_spill_slots() {
     let small = draw_console(None, Some(&code), &[[0.0, 0.0], [3.2, 0.0], [0.0, 3.2]]);
     let covered: Vec<(usize, &[f32; 4])> = small.iter().enumerate().filter(|(_, p)| p[3] == 1.0).collect();
     assert_eq!(covered.len(), 6);
-    // the 32-lane form keeps slots < 32 whatever the wave size, slots ≥ 32 in 32-lane waves;
-    // the native form (GPUs with 64-lane waves) still loses the slots of lanes not launched
-    let (lo, hi) = (runner::graphics_wave32(), runner::wave64_supported() == Ok(false));
     for (i, p) in covered {
         println!("pixel {i}, partial wave: {:?} (want {want:?})", &p[..2]);
-        if lo {
-            assert_eq!(p[0], want[0], "pixel {i}, partial wave: slots 0..31");
-        }
-        if hi {
-            assert_eq!(p[1], want[1], "pixel {i}, partial wave: slots 32..47");
-        }
+        assert_eq!([p[0], p[1]], want, "pixel {i}, partial wave: slots 0..31, 32..47");
     }
 }
 
@@ -2618,17 +3018,14 @@ fn gpu_wave64_vs_spill_slots_and_identity() {
     ]);
     let px = draw_console(Some(&code), None, &[[0.0, 0.0], [0.0, 32.0], [32.0, 0.0]]);
     let want = [(0..32).map(slot).sum::<u32>() as f32, (32..48).map(slot).sum::<u32>() as f32, 1.0, 1.0];
-    // as in `gpu_wave64_ps_spill_slots`: slots < 32 in the 32-lane form; slots ≥ 32 and the
-    // identity in lane 32 in 32-lane waves (in a 64-lane wave of three vertices, lane 32 was
-    // not launched either)
-    let (lo, hi) = (runner::graphics_wave32(), runner::wave64_supported() == Ok(false));
+    // Spill slots are exact at either hardware wave size. The unrelated whole-wave identity is
+    // still reconstructed only in the 32-lane form.
+    let identity = runner::wave64_supported() == Ok(false);
     println!("{:?} (want {want:?})", px[0]);
     for (i, p) in px.iter().enumerate() {
-        if lo {
-            assert_eq!(p[0], want[0], "pixel {i}: slots 0..31");
-        }
-        if hi {
-            assert_eq!(&p[1..], &want[1..], "pixel {i}: slots 32..47, lane 32");
+        assert_eq!(&p[..2], &want[..2], "pixel {i}: slots 0..31, 32..47");
+        if identity {
+            assert_eq!(&p[2..], &want[2..], "pixel {i}: lane 32 identity");
         }
     }
 }
@@ -3082,6 +3479,38 @@ fn gpu_static_samplers_from_constants_in_code() {
         assert_eq!([fl(10), fl(11), fl(12), fl(13)], [2.0, 0.0, 2.0, 1.0], "lane {l}: static point sampler");
         assert_eq!([fl(20), fl(21), fl(22), fl(23)], [1.5, 0.0, 1.5, 1.0], "lane {l}: static linear sampler");
     }
+    if runner::wave32_supported() != Ok(true) {
+        return runner::skip_test("no wave32");
+    }
+    // The compute prologue branches on DispatchX thread limits. Both sampler handles
+    // must dominate their uses on either path, including lanes masked off at entry.
+    let mut compute = vec![
+        ("V_LSHLREV_B32", "ENC_VOP2", vec![("VDST", 8), ("SRC0", 131), ("VSRC1", 0)], None), // lane * 8 bytes
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 9), ("SRC0", 128)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 0), ("SRC0", 255)], Some(f(0.5))),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 1), ("SRC0", 255)], Some(f(0.125))),
+    ];
+    compute.extend(list);
+    compute.extend([
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 11), ("SRC0", V + 20)], None),
+        ("GLOBAL_STORE_DWORDX2", "ENC_FLAT_GLBL", vec![("ADDR", 8), ("DATA", 10), ("SADDR", 0x7D)], None),
+    ]);
+    let refs: Vec<_> = compute.iter().map(|(n, e, fields, literal)| (*n, *e, fields.as_slice(), *literal)).collect();
+    let cs = super::CsInterface { threads: [32, 1, 1], user_sgprs: 24, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let options = crate::gpu::dxil::kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let translated = crate::gpu::dxil::kernel::translate_compute(&prog(&refs), options, &cs).unwrap();
+    assert_eq!(translated.static_samplers, [(point, false), (linear, false)]);
+    let sentinel = 0xa5a5_5a5a;
+    let initial = [sentinel; 64];
+    for (limit, active) in [(0, 32), (17, 17)] {
+        st.sgpr[super::IO_THREAD_LIMIT[0]] = limit;
+        let result = runner::run_with_statics(&translated.dxil, &st, &initial, &tex, &[], &translated.static_samplers).unwrap();
+        let mut expected = initial;
+        for lane in expected[..active * 2].chunks_exact_mut(2) {
+            lane.copy_from_slice(&[f(2.0), f(1.5)]);
+        }
+        assert_eq!(result.mem, expected, "DispatchX thread limit {limit}");
+    }
 }
 
 /// A static sampler's S# word that the compiler writes bit-reversed (`s_brev_b32 s26, 40` is
@@ -3108,6 +3537,73 @@ fn static_sampler_word_from_s_brev_is_a_constant() {
     assert!(t.complete(), "{:?}", t.unsupported_why);
     assert_eq!(t.static_samplers, vec![(point, false)], "the S# with a bit-reversed word is a static sampler");
     assert!(!t.hlsl.contains("SamplerDescriptorHeap"), "no sampler heap lookup left");
+}
+
+/// An S# the compiler builds with `s_movk_i32`, `s_bfm_b32 s25, 12, 12` (a run of set bits:
+/// 0x00fff000) and a 64-bit move of a 32-bit literal for words 2 and 3 is a static sampler.
+/// Before, s_bfm and the literal move were not constants and the taps of a history
+/// reprojection sampled through sampler-heap entry 0 (point, wrap, mip 0).
+#[test]
+fn static_sampler_words_from_s_bfm_and_a_64_bit_literal_move_are_constants() {
+    let clamp = 2 | 2 << 3 | 2 << 6;
+    let linear = [clamp, 0x00FF_F000u32, 0x1850_0000u32, 0];
+    let code = prog(&[
+        ("S_MOVK_I32", "ENC_SOPK", &[("SDST", 24), ("SIMM16", clamp as u64)], None),
+        ("S_BFM_B32", "ENC_SOP2", &[("SDST", 25), ("SSRC0", 128 + 12), ("SSRC1", 128 + 12)], None),
+        ("S_MOV_B64", "ENC_SOP1", &[("SDST", 26), ("SSRC0", 255)], Some(linear[2])),
+        ("IMAGE_SAMPLE_LZ", "ENC_MIMG", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)], None),
+    ]);
+    let t = translate(&code, &Options::default()).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+    assert_eq!(t.static_samplers, vec![(linear, false)], "the S# built with s_bfm and a 64-bit literal move is a static sampler");
+    assert!(!t.hlsl.contains("SamplerDescriptorHeap"), "no sampler heap lookup left");
+}
+
+/// An S# set before a branch and sampled after it (the compiler sets the S# of a blur's taps
+/// before the loop, of an effect before its `if`) is a static sampler all the same: the
+/// constants are followed into the next block. Before, a block's start forgot them and the
+/// shader sampled through sampler-heap entry 0 (point, wrap, mip 0).
+#[test]
+fn static_sampler_set_before_a_branch_is_a_constant_after_it() {
+    let clamp = 2 | 2 << 3 | 2 << 6;
+    let linear = [clamp, 0x00FF_F000u32, 0x0050_0000u32, 0];
+    let code = prog(&[
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 24), ("SSRC0", 255)], Some(linear[0])),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 25), ("SSRC0", 255)], Some(linear[1])),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 26), ("SSRC0", 255)], Some(linear[2])),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 27), ("SSRC0", 128)], None),
+        // (both ways go to the next instruction: it starts a block)
+        ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 0)], None),
+        ("IMAGE_SAMPLE_LZ", "ENC_MIMG", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)], None),
+    ]);
+    let pixel = Options { mode: Mode::Pixel(crate::gpu::recomp::PsInterface::default()), ..Default::default() };
+    let t = translate(&code, &pixel).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+    assert_eq!(t.static_samplers, vec![(linear, false)], "the S# set before the branch is a static sampler");
+    assert!(!t.hlsl.contains("SamplerDescriptorHeap"), "no sampler heap lookup left");
+    // a program that does not draw is read block by block, as before
+    let t = translate(&code, &Options::default()).unwrap();
+    assert!(t.static_samplers.is_empty(), "{:?}", t.static_samplers);
+}
+
+/// Two ways into a block that leave different words in an S# register: not a constant there,
+/// the sampler is looked up as before.
+#[test]
+fn an_s_word_that_differs_by_the_way_in_is_no_constant() {
+    let clamp = 2 | 2 << 3 | 2 << 6;
+    let code = prog(&[
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 24), ("SSRC0", 255)], Some(clamp)),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 25), ("SSRC0", 255)], Some(0x00FF_F000)),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 26), ("SSRC0", 255)], Some(0x0050_0000)),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 27), ("SSRC0", 128)], None),
+        // over the next move (two dwords): one way keeps the first s26, the other sets another
+        ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 2)], None),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 26), ("SSRC0", 255)], Some(0)),
+        ("IMAGE_SAMPLE_LZ", "ENC_MIMG", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)], None),
+    ]);
+    let pixel = Options { mode: Mode::Pixel(crate::gpu::recomp::PsInterface::default()), ..Default::default() };
+    let t = translate(&code, &pixel).unwrap();
+    assert!(t.static_samplers.is_empty(), "{:?}", t.static_samplers);
 }
 
 /// The same program on the GPU: the texel a point sampler picks at a texel boundary.
@@ -3182,6 +3678,39 @@ fn gpu_images_a16_d16() {
         let (x, y) = ((l % 4) as f32, (l / 4 % 4) as f32);
         assert_eq!((v[10], v[11]), (h(x) | h(y) << 16, h(x + 4.0 * y) | h(1.0) << 16), "lane {l} a16+d16 sample");
         assert_eq!([f32::from_bits(v[12]), f32::from_bits(v[13])], [x, x + 4.0 * y], "lane {l} a16 load");
+    }
+}
+
+/// v_ldexp_f16 at the edges: ±0 and ±inf keep their value for any exponent (no 0·inf NaN from a
+/// 2^n that overflows f32), NaN stays NaN, underflow lands on 0 and exact scalings stay exact
+/// (#658). Overflow of a finite value is left out: it depends on the f16 rounding mode (#111).
+#[test]
+fn gpu_ldexp_f16_zero_inf_and_large_exponents() {
+    for wave64 in gpu_waves() {
+        let p = prog(&[("V_LDEXP_F16", "ENC_VOP2", &[("VDST", 10), ("SRC0", V), ("VSRC1", 1)], None)]);
+        let (dxil, mem) = kernel_wave(&p, wave64);
+        // (x, n, want)
+        let cases: [(u16, i16, u16); 11] = [
+            (0x0000, 200, 0x0000), (0x8000, 300, 0x8000), (0x0000, 32767, 0x0000), (0x8000, -32768, 0x8000),
+            (0x7C00, -200, 0x7C00), (0xFC00, -300, 0xFC00), (0x7C00, -32768, 0x7C00), (0x7E00, 5, 0x7E00),
+            (0x3C00, -30, 0x0000), (0x0001, 10, 0x0400), (0x3C00, 3, 0x4800),
+        ];
+        let mut st = KernelState::default();
+        for (l, r) in st.vgpr.iter_mut().enumerate() {
+            let (x, n, _) = cases[l % cases.len()];
+            (r[0], r[1], r[10]) = (x as u32, n as u16 as u32, 0);
+        }
+        let r = runner::run(&dxil, &st, &mem).unwrap();
+        let mut bad = Vec::new();
+        for (l, (x, n, want)) in cases.iter().enumerate() {
+            let got = (r.vgpr[l][10] & 0xFFFF) as u16;
+            // any NaN encoding counts as NaN
+            let ok = got == *want || (*want & 0x7C00 == 0x7C00 && *want & 0x3FF != 0 && got & 0x7C00 == 0x7C00 && got & 0x3FF != 0);
+            if !ok {
+                bad.push(format!("ldexp_f16({x:#06x}, {n}) = {got:#06x}, want {want:#06x}"));
+            }
+        }
+        assert!(bad.is_empty(), "wave{}: {} of {} wrong\n{}", if wave64 { 64 } else { 32 }, bad.len(), cases.len(), bad.join("\n"));
     }
 }
 
@@ -3468,6 +3997,41 @@ fn gpu_dot2_f32_f16_abs_neg_on_src2() {
 }
 
 #[test]
+fn gpu_f16_multiply_preserves_zero_sign() {
+    if !gpu_ready() {
+        return;
+    }
+    let p = prog(&[
+        ("V_MUL_F16", "ENC_VOP2", &[("VDST", 2), ("SRC0", V), ("VSRC1", 1)], None),
+        ("V_PK_MUL_F16", "ENC_VOP3P", &[("VDST", 3), ("SRC0", V), ("SRC1", V + 1), ("OP_SEL_HI", 3), ("OP_SEL_HI_2", 1)], None),
+        ("V_PK_MUL_F16", "ENC_VOP3P", &[("VDST", 4), ("SRC0", V), ("SRC1", V + 1), ("OP_SEL_HI", 3), ("OP_SEL_HI_2", 1), ("NEG", 1), ("NEG_HI", 2)], None),
+        ("V_MUL_F16", "ENC_VOP3", &[("VDST", 5), ("SRC0", V), ("SRC1", V + 1), ("NEG", 1)], None),
+    ]);
+    let cases: [(u32, u32, u32); 4] = [
+        (0x8000_0001, 0x3C00_8000, 0x8000_8000), // +subnormal * -0; -0 * +1
+        (0x0000_8000, 0x8000_8000, 0x8000_0000), // -0 * -0; +0 * -0
+        (0xBC00_3C00, 0x4000_4000, 0xC000_4000), // ordinary nonzero controls
+        (0x0001_8001, 0x8000_0000, 0x8000_8000), // -subnormal * +0; +subnormal * -0
+    ];
+    let mut st = KernelState::default();
+    for (lane, regs) in st.vgpr.iter_mut().enumerate() {
+        let (a, b, _) = cases[lane % cases.len()];
+        regs[0] = a;
+        regs[1] = b;
+        regs[2] = 0xBEEF_0000;
+        regs[5] = 0xCAFE_0000;
+    }
+    let result = runner::run_program(&p, &st, &[]).unwrap().0;
+    for (lane, regs) in result.vgpr.iter().enumerate() {
+        let (_, _, packed) = cases[lane % cases.len()];
+        assert_eq!(regs[2], 0xBEEF_0000 | (packed & 0xFFFF), "lane {lane}: scalar mul");
+        assert_eq!(regs[3], packed, "lane {lane}: packed mul");
+        assert_eq!(regs[4], packed ^ 0x8000_8000, "lane {lane}: packed mul with negated sources");
+        assert_eq!(regs[5], 0xCAFE_0000 | ((packed ^ 0x8000) & 0xFFFF), "lane {lane}: scalar mul with negated source");
+    }
+}
+
+#[test]
 fn gpu_packed_math_dots_movrel() {
     if !gpu_ready() {
         return;
@@ -3622,6 +4186,30 @@ fn gpu_mesh_mode_two_passes() {
         }
         assert_eq!(r[MESH_HEADER + 128 * vd], 1 << 10 | 2 << 20, "group {g} primitive");
     }
+    // A slice starting at group 1 must produce that group's geometry in record 0.
+    let mut sliced_sg = sg.clone();
+    sliced_sg[super::IO_MESH_GROUP_BASE] = 1;
+    let ref_group = &rec[rd..2 * rd];
+    let check_slice = |shader: &[u8]| {
+        let (_, record) = runner::mesh_draw(shader, &msb, &ps, 1, rd, &sliced_sg, &mem, 32, [-1.0; 4]).unwrap();
+        assert_eq!(&record[..2], &ref_group[..2]);
+        let vertices = MESH_HEADER..MESH_HEADER + 3 * vd;
+        assert_eq!(&record[vertices.clone()], &ref_group[vertices]);
+        assert_eq!(record[MESH_HEADER + 128 * vd], ref_group[MESH_HEADER + 128 * vd]);
+    };
+    check_slice(&cs);
+    // The direct backend rejects barriers across hardware waves. This fixture has no
+    // cross-wave dependency in its record writes, so it can use the same shader without it.
+    let direct_ops: Vec<_> = refs.iter().copied().filter(|(op, ..)| *op != "S_BARRIER").collect();
+    let direct = crate::gpu::dxil::kernel::translate_mesh(
+        &prog(&direct_ops),
+        crate::gpu::dxil::kernel::KernelOptions {
+            wave64: opt.wave64, split: opt.split_wave64 || runner::split_wave64(),
+            mem_windows: opt.mem_windows, sampler_base: opt.static_sampler_base,
+        },
+        &ms,
+    ).unwrap();
+    check_slice(&direct.dxil);
     let at = |x: usize, y: usize| px[y * 32 + x];
     assert_eq!((at(3, 29)[0], at(3, 29)[3]), (0.0, 1.0), "group 0 triangle (left)");
     assert_eq!((at(19, 29)[0], at(19, 29)[3]), (1.0, 1.0), "group 1 triangle (right)");
@@ -3639,6 +4227,89 @@ fn gpu_mesh_mode_two_passes() {
     let ps16 = dxc::compile(&format!("struct V {{ float4 pos : SV_Position;{fields} }};\nfloat4 main(V v) : SV_Target0 {{ return v.t0 + v.t15; }}\n"), "main", "ps_6_6", &[]).unwrap();
     let (px16, _) = runner::mesh_draw_split(&cs, &msb16, &ps16, 2, split, ms.record_dwords(), &sg, &mem, 32, [-1.0; 4]).unwrap();
     assert!(px16 == px, "split pass-through draws the same pixels");
+}
+
+/// A mesh program's thread past its record's vertices or primitives exports nothing. A record
+/// has `max_vertices` vertex slots and `max_primitives` primitive slots, a group can have more
+/// threads, and the console's hardware drops what goes past the room the program asked for.
+/// In compute a store past the record lands in the next record, and past the last record of
+/// the buffer it is a store to an unmapped address (the record buffer is a root UAV: nothing
+/// bounds it). Here every one of 128 threads exports a position and a primitive with room for
+/// 64 and 32: the record's own slots are written and nothing lands behind it (the buffer has
+/// room for a second record, so the test faults no device without the bound either).
+#[test]
+fn gpu_mesh_mode_exports_stay_inside_the_record() {
+    use super::{dxc, mesh_passthrough, MsInterface, MESH_HEADER};
+    const MARK: u32 = 1 << 10 | 2 << 20;
+    let sig = |name: &str, sv: u32, reg: u32| crate::gpu::dxbc::SigElement {
+        name: name.into(),
+        index: 0,
+        system_value: sv,
+        component_type: 3,
+        register: reg,
+        mask: 0xF,
+        rw_mask: 0xF,
+        stream: 0,
+    };
+    let ms = MsInterface { outputs: vec![sig("SV_Position", 1, 0)], threads: 128, max_vertices: 64, max_primitives: 32 };
+    let exp = |tgt: u64, en: u64, v: [u64; 4], done: u64| -> (&'static str, &'static str, Vec<(&'static str, u64)>, Option<u32>) {
+        ("EXP", "ENC_EXP", vec![("TGT", tgt), ("EN", en), ("VSRC0", v[0]), ("VSRC1", v[1]), ("VSRC2", v[2]), ("VSRC3", v[3]), ("DONE", done)], None)
+    };
+    let mut list: Vec<(&str, &str, Vec<(&str, u64)>, Option<u32>)> = vec![
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 124), ("SSRC0", 255)], Some(1 << 12 | 3)), // 1 primitive, 3 vertices
+        ("S_SENDMSG", "ENC_SOPP", vec![("SIMM16", 9)], None),
+        ("S_BARRIER", "ENC_SOPP", vec![], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 10), ("SRC0", 242)], None), // 1.0
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 21), ("SRC0", 255)], Some(MARK)),
+    ];
+    // (every thread of both waves exports: nothing masks EXEC)
+    list.push(exp(12, 0xF, [10, 10, 10, 10], 1));
+    list.push(exp(20, 1, [21, 0, 0, 0], 1));
+    let refs: Vec<(&str, &str, &[(&str, u64)], Option<u32>)> = list.iter().map(|(a, b, c, d)| (*a, *b, c.as_slice(), *d)).collect();
+    let code = prog(&refs);
+    // the HLSL form says it in text (no GPU needed)
+    let hlsl = translate(&code, &Options { mode: Mode::Mesh(ms.clone()), wave64: true, ..Default::default() }).unwrap();
+    assert!(hlsl.complete(), "{:?}", hlsl.unsupported_why);
+    assert!(hlsl.hlsl.contains("bool xcl_vok = xcl_slot < 64u;") && hlsl.hlsl.contains("bool xcl_pok = xcl_slot < 32u;"), "{}", hlsl.hlsl);
+    // (every store into a vertex or primitive slot has its bound; the header's has none to need)
+    let count = |what: &str| hlsl.hlsl.matches(what).count();
+    assert_eq!((count("res.Store((xcl_vtx"), count("res.Store(xcl_prm")), (4, 1), "{}", hlsl.hlsl);
+    assert_eq!((count("if (xcl_vok) res.Store((xcl_vtx"), count("if (xcl_pok) res.Store(xcl_prm")), (4, 1), "an export without its bound:\n{}", hlsl.hlsl);
+    // a title's layout on a 32-lane GPU: split wave64, 16 memory windows from the descriptor
+    // heap (the direct translator leaves this s_barrier of two console waves to the HLSL path)
+    let split = translate(&code, &Options { mode: Mode::Mesh(ms.clone()), wave64: true, split_wave64: true, mem_windows: super::HEAP_WINDOWS | 16, ..Default::default() }).unwrap();
+    assert!(split.complete(), "split, 16 heap windows: {:?}", split.unsupported_why);
+    if std::env::var("XCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0") {
+        assert!(split.hlsl.contains("xcl_s_barrier();"), "split, 16 heap windows: expected xcl_s_barrier()");
+    }
+    if dxc::location().is_ok() {
+        dxc::compile(&split.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("split, 16 heap windows: {e}\n{}", split.hlsl));
+    } else {
+        runner::skip_test("no DXC");
+    }
+    if !gpu_ready() || !mesh_ready() {
+        return;
+    }
+    let opt = on_gpu(Options { mode: Mode::Mesh(ms.clone()), wave64: true, ..Default::default() });
+    let t = translate(&code, &opt).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+    let cs = direct_or(&code, &opt, dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap());
+    let pass = mesh_passthrough(&ms);
+    let msb = dxc::compile(&pass, "main", "ms_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{pass}"));
+    let ps = dxc::compile("struct V { float4 pos : SV_Position; };\nfloat4 main(V v) : SV_Target0 { return 1; }\n", "main", "ps_6_6", &[]).unwrap();
+    let (rd, vd) = (ms.record_dwords(), ms.vert_dwords());
+    // one group, and a buffer of two records: what a thread past the record's slots wrote
+    // would be in the second
+    let (_, rec) = runner::mesh_draw(&cs, &msb, &ps, 1, 2 * rd, &vec![0u32; 128], &vec![0u32; 256], 32, [-1.0; 4]).unwrap();
+    assert_eq!(rec.len(), 2 * rd);
+    assert_eq!((rec[0], rec[1]), (3, 1), "GS_ALLOC_REQ counts");
+    for v in [0usize, 31, 63] {
+        assert_eq!(f32::from_bits(rec[MESH_HEADER + v * vd]), 1.0, "vertex {v} of the record");
+    }
+    for p in [0usize, 31] {
+        assert_eq!(rec[MESH_HEADER + 64 * vd + p], MARK, "primitive {p} of the record");
+    }
+    assert_eq!(rec[rd..].iter().position(|&w| w != 0), None, "a thread past the record's slots wrote behind it");
 }
 
 #[test]
@@ -4066,6 +4737,14 @@ fn gpu_memory_windows_from_the_heap() {
     memory_windows_above_4_gib(true);
 }
 
+#[test]
+fn heap_flat_cache_flag_does_not_change_hlsl_translation() {
+    let p = prog(&[("S_ENDPGM", "ENC_SOPP", &[], None)]);
+    let guarded = translate(&p, &Options { mem_windows: 4 | super::HEAP_WINDOWS, ..Default::default() }).unwrap();
+    let flat = translate(&p, &Options { mem_windows: 4 | super::HEAP_WINDOWS | super::HEAP_FLAT, ..Default::default() }).unwrap();
+    assert_eq!(flat.hlsl, guarded.hlsl, "HEAP_FLAT distinguishes direct-DXIL cache entries but is ignored by HLSL");
+}
+
 fn memory_windows_above_4_gib(heap: bool) {
     if !gpu_ready() {
         return;
@@ -4350,7 +5029,10 @@ fn gpu_uma_import_check_at_init() {
     }
     assert_eq!(crate::hle::d3d12x::backend(), crate::hle::d3d12x::Backend::Real, "real D3D12.X backend");
     let s = crate::hle::d3d12x::real::stats().uma_import_check;
-    assert!(s.starts_with("ok") || s.starts_with("off"), "{s}");
+    // a committed window the GPU only has a copy of (no host-memory heaps): there is no import
+    // to check, and only that window may say so
+    let shadowed = crate::gpu::uma::get().is_some_and(|u| u.shadowed());
+    assert!(s.starts_with("ok") || s.starts_with("off") || (shadowed && s.starts_with("not run: the coherent window has a copy in video memory")), "{s}");
 }
 
 /// End-to-end GPU test of the sparse-window VRAM runtime layout:
@@ -4372,12 +5054,15 @@ fn gpu_sparse_vram_descriptors_buffers_and_xmem() {
     }
     assert_eq!(crate::hle::d3d12x::backend(), crate::hle::d3d12x::Backend::Real, "real D3D12.X backend");
     let u = crate::gpu::uma::get().expect("UMA");
-    assert_eq!(u.shader_windows(), 4, "runtime layout has 4 shader windows");
+    // 4 windows, or 16 with `XCL_UMA_WINDOWS=16` (windows 0..3 as with 4; then view windows and
+    // windows without memory)
+    assert_eq!(u.shader_windows(), crate::gpu::uma::configured_runtime_windows(), "runtime layout has the configured shader windows");
     assert!(u.is_sparse_window(0) && u.is_sparse_window(1) && u.is_sparse_window(2), "windows 0..2 sparse VRAM");
     assert!(u.is_committed_window(3), "window 3 coherent committed RAM");
     let windows = crate::hle::d3d12x::real::uma_window_vas();
-    assert_eq!(windows.len(), 4);
-    assert!(windows.iter().all(|&va| va != 0), "all 4 window GPU VAs must be valid: {windows:x?}");
+    assert_eq!(windows.len(), u.shader_windows());
+    assert!(windows.iter().enumerate().all(|(k, &va)| (va != 0) == (u.window(k).1 > 0)), "every window with memory has a GPU VA, the others none: {windows:x?}");
+    assert!(windows[..4].iter().all(|&va| va != 0), "the 4 root-UAV windows' GPU VAs must be valid: {windows:x?}");
 
     // 1. Console descriptor heap in Window 0 sparse VRAM (32-bit hi = 0 table addressing)
     let heap_obj = 0xDEAD_5EA7usize;
@@ -4469,7 +5154,8 @@ fn gpu_sparse_vram_descriptors_buffers_and_xmem() {
             list.SetComputeRootSignature(&rs);
             list.SetComputeRootUnorderedAccessView(0, crate::hle::d3d12x::real::uma_va_of(io_buf).unwrap());
             list.SetComputeRootUnorderedAccessView(1, crate::hle::d3d12x::real::uma_va_of(res_buf).unwrap());
-            for (k, &va) in windows.iter().enumerate() {
+            // (the root signature has 4 window UAVs, u2..u5, whatever the layout)
+            for (k, &va) in windows.iter().take(crate::gpu::uma::MAX_WINDOWS).enumerate() {
                 list.SetComputeRootUnorderedAccessView(2 + k as u32, va);
             }
             list.Dispatch(1, 1, 1);
@@ -4484,8 +5170,19 @@ fn gpu_sparse_vram_descriptors_buffers_and_xmem() {
             }
         };
 
+        // a window the GPU has a copy of: what the shader stored comes back on request
+        let gpu_wrote = || {
+            if u.shadowed() {
+                crate::hle::d3d12x::sparse::readback_now(out_buf, 256);
+            }
+        };
+
         // Submit 1: reads slot 0 -> in_a (sparse VRAM) + arg_table constant 77 (Window 3)
         record_and_run(1, true);
+        gpu_wrote();
+        // the copy back of what the shader stored lands asynchronously: before a CPU read the
+        // title's lists are done for, XCL settles it (as in Map and the CPU memory waits)
+        crate::hle::d3d12x::sparse::settle_readbacks();
         for l in 0..64usize {
             let got = *((out_buf + 4 * l) as *const u32);
             assert_eq!(got, 1000 + l as u32 + 77, "submit 1 lane {l} mismatch");
@@ -4496,10 +5193,20 @@ fn gpu_sparse_vram_descriptors_buffers_and_xmem() {
         *((in_b + 4 * 3) as *mut u32) = 9999;
         crate::hle::d3d12x::console_heap::write(&slot0, &vsharp(in_b));
         record_and_run(2, false);
+        gpu_wrote();
+        crate::hle::d3d12x::sparse::settle_readbacks();
         for l in 0..64usize {
             let expected = if l == 3 { 9999 + 13 } else { 5000 + 2 * l as u32 + 13 };
             let got = *((out_buf + 4 * l) as *const u32);
             assert_eq!(got, expected, "submit 2 (mutated sparse descriptor + XMem buffer) lane {l} mismatch");
+        }
+
+        // Submits 3..: a constant the CPU rewrites before every submit reaches the shader each time
+        for n in 0..40u32 {
+            *(arg_table as *mut u32) = 100 + n;
+            record_and_run(3 + n as u64, false);
+            gpu_wrote();
+            assert_eq!(*(out_buf as *const u32), 5000 + 100 + n, "submit {} (constant rewritten in window 3)", 3 + n);
         }
 
         // Clean up
@@ -4507,6 +5214,88 @@ fn gpu_sparse_vram_descriptors_buffers_and_xmem() {
         crate::hle::kernelx::XMemFreeDefault(in_a as *mut _, gfx_attrs);
         crate::hle::kernelx::XMemFreeDefault(in_b as *mut _, gfx_attrs);
         assert!(u.free(arg_table) && u.free(out_buf) && u.free(io_buf) && u.free(res_buf));
+    }
+}
+
+/// Constant data after the program (`Options::rodata`): `s_getpc_b64` plus the compiler's
+/// offset is its address, and `s_load` / `global_load` read it from the shader. The memory
+/// does not hold the code (a retail tone-map LUT bake read zeros for its spline coefficients
+/// there and wrote one colour to every texel); any other address still reads the memory.
+#[test]
+fn gpu_loads_read_the_constant_data_after_the_program() {
+    let body = |table: u32| {
+        prog(&[
+            ("S_GETPC_B64", "ENC_SOP1", &[("SDST", 0)], None), // s[0:1] = 4
+            ("S_ADD_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 255)], Some(table.wrapping_sub(4))),
+            ("S_ADDC_U32", "ENC_SOP2", &[("SDST", 1), ("SSRC0", 1), ("SSRC1", 128)], None),
+            ("GLOBAL_LOAD_DWORDX3", "ENC_FLAT_GLBL", &[("VDST", 5), ("ADDR", 10), ("SADDR", 0), ("OFFSET", 0)], None),
+            ("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 20), ("SBASE", 0), ("OFFSET", 4), ("SOFFSET", 125)], None),
+            ("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 24), ("SBASE", 0), ("OFFSET", 8), ("SOFFSET", 125)], None),
+            // memory, not the data: v[12:13] and s[2:3]
+            ("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 8), ("ADDR", 12), ("SADDR", 0x7D), ("OFFSET", 0)], None),
+            ("S_LOAD_DWORDX2", "ENC_SMEM", &[("SDATA", 28), ("SBASE", 1), ("OFFSET", 0), ("SOFFSET", 125)], None),
+        ])
+    };
+    // as in retail data: program, guard s_endpgm, block (u32 N, N dwords, s_endpgm)
+    let block = body(0).len() as u32 + 4;
+    let code = body(block + 4);
+    let table: Vec<u32> = (0..8).map(|i| 0x7AB1_E000 + i).collect();
+    let mut data = vec![table.len() as u32];
+    data.extend(&table);
+    data.push(0xBF81_0000);
+    let rodata = vec![(block, data)];
+    assert!(!translate(&code, &Options::default()).unwrap().hlsl.contains("xcl_gload"), "no data, no loader");
+    if !gpu_ready() {
+        return;
+    }
+    let check = |r: &runner::KernelResult, what: &str| {
+        assert_eq!(r.sgpr[20], table[1], "{what}: s_load_dword of the table");
+        assert_eq!(r.sgpr[24..28], table[2..6], "{what}: s_load_dwordx4 of the table");
+        assert_eq!(r.sgpr[28..30], [4242, 4343], "{what}: s_load from memory");
+        for l in 0..64usize {
+            let k = l % 6;
+            assert_eq!(r.vgpr[l][5..8], table[k..k + 3], "{what}, lane {l}: three dwords of the table from {k}");
+            assert_eq!(r.vgpr[l][8], 7000 + l as u32, "{what}, lane {l}: memory outside the data");
+        }
+    };
+    // one window: nothing of the code is in the memory
+    let mut st = KernelState::default();
+    st.sgpr[2] = 0x900;
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        r[10] = 4 * (l as u32 % 6);
+        r[12] = 0x800 + 4 * l as u32;
+    }
+    let mut mem = vec![0u32; 1024];
+    mem[0x240..0x242].copy_from_slice(&[4242, 4343]);
+    for l in 0..64 {
+        mem[0x200 + l] = 7000 + l as u32;
+    }
+    let t = translate(&code, &Options { rodata: rodata.clone(), ..runner::options(Mode::Kernel) }).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported);
+    let dxil = super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).map_err(|e| format!("{e}\n{}", t.hlsl)).unwrap();
+    check(&runner::run(&dxil, &st, &mem).unwrap(), "one window");
+    // several windows: a code address is in none of them, and window 0 holds other bytes at
+    // the table's offset
+    let arena = crate::gpu::uma::Uma::with_windows(2, 1 << 20).unwrap();
+    let (w0, w1) = (arena.window(0).0 as u64, arena.window(1).0 as u64);
+    let word = |a: u64| unsafe { &mut *(a as *mut u32) };
+    for k in 0..16u64 {
+        *word(w0 + block as u64 + 4 * k) = 0xBAD0_0000 + k as u32;
+    }
+    *word(w1 + 0x900) = 4242;
+    *word(w1 + 0x904) = 4343;
+    st.sgpr[2..4].copy_from_slice(&[(w1 + 0x900) as u32, (w1 >> 32) as u32]);
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        *word(w1 + 0x800 + 4 * l as u64) = 7000 + l as u32;
+        r[12] = (w1 + 0x800 + 4 * l as u64) as u32;
+        r[13] = (w1 >> 32) as u32;
+    }
+    for heap in [false, true] {
+        let t = translate(&code, &on_gpu(Options { mem_windows: 2, heap_windows: heap, rodata: rodata.clone(), ..Default::default() })).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported);
+        assert!(t.hlsl.contains(&format!("if (xcl_w == 0xC0DEu - xcl_uma_base && a - {block}u < 40u)")), "the data is at code addresses only:\n{}", t.hlsl);
+        let dxil = super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).map_err(|e| format!("{e}\n{}", t.hlsl)).unwrap();
+        check(&runner::run_in_arena(&dxil, &st, &arena).unwrap(), if heap { "heap windows" } else { "two windows" });
     }
 }
 
@@ -4859,10 +5648,20 @@ fn gpu_geometry_wave32_prefix_count_over_a_mask() {
     } else {
         runner::skip_test("no wave64");
     }
-    // the direct DXIL translator's compute pass computes the same, split and native
+    // the direct DXIL translator's compute pass computes the same, split and native (the split
+    // form with an ES phase is left to the HLSL path while the safe barrier is wanted, as
+    // `pso::console_geometry` falls back)
     let direct = |split: bool| {
         let o = crate::gpu::dxil::kernel::KernelOptions { wave64: true, split, mem_windows: 1, sampler_base: 0 };
-        let cs = crate::gpu::dxil::kernel::translate_geometry(&code, o, &g).unwrap_or_else(|e| panic!("{}", &e[..e.len().min(2000)])).dxil;
+        let cs = match crate::gpu::dxil::kernel::translate_geometry(&code, o, &g) {
+            Ok(k) => k.dxil,
+            Err(e) if e.contains("split wave64 geometry: the ES phase exchanges at group barriers") => {
+                let t = translate_geometry(&code, g.clone(), split, 1).unwrap();
+                assert!(t.complete(), "{:?}", t.unsupported_why);
+                dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}"))
+            }
+            Err(e) => panic!("{}", &e[..e.len().min(2000)]),
+        };
         let mem = runner::dispatch(&cs, [1, 1, 1], &io, &vec![0u32; 0x400 / 4 + 3 * 64]).unwrap();
         let got: Vec<[u32; 3]> = (0..64).map(|l| [0, 1, 2].map(|k| mem[0x100 + 64 * k + l])).collect();
         let wrong: Vec<_> = (0..64).filter(|&l| got[l] != want[l]).map(|l| (l, got[l], want[l])).collect();
@@ -5034,8 +5833,8 @@ fn gpu_bvh_intersect_ray() {
     code.extend(mimg("IMAGE_BVH64_INTERSECT_RAY", 116, 60, 2)); // triangle A, 64-bit node id
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
-    st.sgpr[12..16].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 1 << 24]);
+    st.sgpr[12..16].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 1 << 24]);
     // lane 0: ray along +z from the origin; lane 1: the same with t max 3.5; lane 2: from (5, 5)
     let ray = |l: usize| -> ([f32; 3], f32) {
         match l % 3 {
@@ -5175,10 +5974,25 @@ fn gpu_compute_mode_dispatch_abi() {
         ("V_MOV_B32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 128)], None),
         ("GLOBAL_STORE_DWORDX2", "ENC_FLAT_GLBL", &[("ADDR", 9), ("DATA", 11), ("SADDR", 0x7D)], None),
     ]);
-    let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64: true, ..Default::default() });
+    let opt = on_gpu(Options { mode: Mode::Compute(cs.clone()), wave64: true, ..Default::default() });
     let t = translate(&p, &opt).unwrap();
     assert!(t.complete(), "{:?}", t.unsupported_why);
-    let dxil = direct_or(&p, &opt, dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}")));
+    let hlsl_dxil = dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}"));
+    let split = opt.wave64 && (opt.split_wave64 || runner::split_wave64());
+    // (None: a form the runtime leaves to the HLSL path, `routed_to_hlsl`)
+    let direct_dxil = match crate::gpu::dxil::kernel::translate_compute(
+        &p,
+        crate::gpu::dxil::kernel::KernelOptions { wave64: opt.wave64, split, mem_windows: opt.mem_windows, sampler_base: opt.static_sampler_base },
+        &cs,
+    ) {
+        Ok(k) => Some(k.dxil),
+        Err(e) if routed_to_hlsl(&e) => None,
+        Err(e) => panic!("direct DXIL: {e}"),
+    };
+    let dxil = match &direct_dxil {
+        Some(direct) if direct_enabled(&opt) => direct.clone(),
+        _ => hlsl_dxil.clone(),
+    };
     let (w, h, base) = (32usize, 24usize, 0x100usize);
     let mut io = vec![0u32; 128];
     io[0] = base as u32;
@@ -5191,6 +6005,93 @@ fn gpu_compute_mode_dispatch_abi() {
             let (gx, gy, i) = (x / 16, y / 8, (y % 8) * 16 + x % 16);
             let (px, py) = (gx * 16 + (127 - i) % 16, gy * 8 + (127 - i) / 16);
             assert_eq!(out[at + 1], (px | py << 16) as u32, "({x}, {y}): value of thread {} through LDS", 127 - i);
+        }
+    }
+
+    // DispatchX thread limits seed EXEC in both backends. The hardware groups still contain
+    // 32x24 threads, but only the 20x17 console dispatch rectangle may reach memory.
+    for (backend, dxil) in [("HLSL", Some(hlsl_dxil)), ("direct DXIL", direct_dxil)] {
+        let Some(dxil) = dxil else { continue };
+        let mut limited_io = io.clone();
+        limited_io[super::IO_THREAD_LIMIT[0]] = 20;
+        limited_io[super::IO_THREAD_LIMIT[1]] = 17;
+        let sentinel = 0xA5A5_5A5Au32;
+        let out = runner::dispatch(&dxil, [2, 3, 1], &limited_io, &vec![sentinel; (base + w * h * 8) / 4]).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let at = (base + (y * w + x) * 8) / 4;
+                let written = x < 20 && y < 17;
+                assert_eq!(out[at] != sentinel, written, "{backend} ({x}, {y}) own write");
+                assert_eq!(out[at + 1] != sentinel, written, "{backend} ({x}, {y}) partner write");
+            }
+        }
+    }
+}
+
+/// A console compute container (`pso::direct_compute`'s input): `code` in groups of `threads`,
+/// with 3 user SGPRs and the thread id in v0..v2.
+fn cs_container(code: &[u8], threads: [u32; 3], wave64: bool) -> Vec<u8> {
+    use crate::gpu::xbox::tests::{fssm, sample};
+    let mut f = fssm(code, &[(6, 0)]);
+    f[0x138..0x13C].copy_from_slice(&(3u32 << 1 | 2 << 11).to_le_bytes());
+    for (k, t) in threads.iter().enumerate() {
+        f[0x13C + 4 * k..0x140 + 4 * k].copy_from_slice(&t.to_le_bytes());
+    }
+    if !wave64 {
+        f[0xD4..0xD8].copy_from_slice(&0x20u32.to_le_bytes());
+    }
+    sample(5, &[f])
+}
+
+/// Each lane stores its lane and its wave's first thread index at s0 + 8 · its thread index
+/// (s1 = x, s2 = x · y).
+fn wave_threads_program(wave64: bool) -> Vec<u8> {
+    program_of(&[
+        ins("V_MAD_U32_U24", "ENC_VOP3", &[("VDST", 3), ("SRC0", V + 1), ("SRC1", 1), ("SRC2", V)], None),
+        ins("V_MAD_U32_U24", "ENC_VOP3", &[("VDST", 3), ("SRC0", V + 2), ("SRC1", 2), ("SRC2", V + 3)], None), // thread index
+        ins("V_MBCNT_LO_U32_B32", "ENC_VOP3", &[("VDST", 5), ("SRC0", 193), ("SRC1", 128)], None),
+        if wave64 { ins("V_MBCNT_HI_U32_B32", "ENC_VOP3", &[("VDST", 5), ("SRC0", 193), ("SRC1", V + 5)], None) } else { Vec::new() }, // lane
+        ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", V + 3)], None),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 3)], None),
+        ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 7), ("SRC0", 131), ("VSRC1", 3)], None),
+        ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 7), ("SRC0", 0), ("VSRC1", 7)], None),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 128)], None),
+        ins("GLOBAL_STORE_DWORDX2", "ENC_FLAT_GLBL", &[("ADDR", 7), ("DATA", 5), ("SADDR", 0x7D)], None),
+    ])
+}
+
+#[test]
+fn direct_compute_translates_2d_and_3d_groups() {
+    for threads in [[8, 8, 1], [4, 4, 4]] {
+        for (wave64, split) in [(false, false), (true, false), (true, true)] {
+            let blob = cs_container(&wave_threads_program(wave64), threads, wave64);
+            super::pso::direct_compute(&blob, 0, 1, split).unwrap_or_else(|e| panic!("{threads:?} wave64 {wave64} split {split}: {e}"));
+        }
+    }
+}
+
+/// Each wave of a 2-D or 3-D group takes consecutive console threads, lane l the l-th, as on
+/// the console (the PC driver need not form its waves that way).
+#[test]
+fn gpu_direct_compute_waves_take_consecutive_threads_of_2d_and_3d_groups() {
+    if !gpu_ready() {
+        return;
+    }
+    for wave64 in [false, true] {
+        let lanes = if wave64 { 64 } else { 32 };
+        for threads in [[8, 8, 1], [4, 4, 4], [8, 8, 4]] {
+            let blob = cs_container(&wave_threads_program(wave64), threads, wave64);
+            let what = format!("{threads:?} wave64 {wave64}");
+            let dxil = super::pso::direct_compute(&blob, 0, 1, wave64 && runner::split_wave64()).unwrap_or_else(|e| panic!("{what}: {e}")).dxil;
+            let total = threads.iter().product::<u32>() as usize;
+            let base = 0x100usize;
+            let mut io = vec![0u32; 128];
+            io[..3].copy_from_slice(&[base as u32, threads[0], threads[0] * threads[1]]);
+            let out = runner::dispatch(&dxil, [1, 1, 1], &io, &vec![u32::MAX; (base + total * 8) / 4]).unwrap();
+            for t in 0..total {
+                let at = (base + t * 8) / 4;
+                assert_eq!((out[at], out[at + 1]), ((t % lanes) as u32, (t - t % lanes) as u32), "{what}: thread {t} (lane, the wave's first thread)");
+            }
         }
     }
 }
@@ -5306,7 +6207,7 @@ fn gpu_built_bvh_nodes_match_the_cpu_node_test() {
     let mut code = encode("IMAGE_BVH_INTERSECT_RAY", "ENC_MIMG", &[("VDATA", 100), ("VADDR", 0), ("SRSRC", 2), ("DMASK", 15)], None).unwrap();
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 1 << 24]);
     let mut r = bvh::tests::rng(17);
     let mut rays = vec![];
     for (l, v) in st.vgpr.iter_mut().enumerate() {
@@ -5374,7 +6275,7 @@ fn gpu_triangle_pair_and_box16_nodes() {
     let mut code = encode("IMAGE_BVH_INTERSECT_RAY", "ENC_MIMG", &[("VDATA", 100), ("VADDR", 0), ("SRSRC", 2), ("DMASK", 15)], None).unwrap();
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 1 << 24]);
     let mut r = bvh::tests::rng(5);
     let nodes = [root, t0, t1];
     let mut rays = vec![];
@@ -5506,6 +6407,205 @@ fn gpu_bvh64_intersect_ray_across_memory_windows_and_grazing() {
     }
 }
 
+#[test]
+fn gpu_bvh_node_in_an_unmapped_window_returns_a_miss() {
+    if !gpu_ready() {
+        return;
+    }
+    let arena = crate::gpu::uma::Uma::with_windows(2, 1 << 20).unwrap();
+    let missing_address = arena.window(1).0 as u64 + (1 << 32) + 0x1000;
+    let mut code = encode("IMAGE_BVH64_INTERSECT_RAY", "ENC_MIMG", &[
+        ("VDATA", 100), ("VADDR", 0), ("SRSRC", 2), ("DMASK", 15),
+    ], None).unwrap();
+    code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let opt = on_gpu(Options { mem_windows: 2, ..Default::default() });
+    let hlsl = translate(&code, &opt).unwrap();
+    let dxil = direct_or(&code, &opt, super::dxc::compile(&hlsl.hlsl, "main", "cs_6_6", &[]).unwrap());
+    let mut st = KernelState::default();
+    st.sgpr[8..12].copy_from_slice(&crate::gpu::desc::bvh_words(0, true));
+    for (lane, regs) in st.vgpr.iter_mut().enumerate() {
+        let kind = if lane % 2 == 0 { 5 } else { 0 };
+        let node = (missing_address >> 3) | kind;
+        regs[0] = node as u32;
+        regs[1] = (node >> 32) as u32;
+        let ray = [10.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY];
+        for (i, v) in ray.into_iter().enumerate() {
+            regs[2 + i] = v.to_bits();
+        }
+    }
+    let res = runner::run_in_arena(&dxil, &st, &arena).unwrap();
+    for (lane, regs) in res.vgpr.iter().enumerate() {
+        let expected = if lane % 2 == 0 { [u32::MAX; 4] } else { [0x7f80_0000, 0x3f80_0000, 0, 0] };
+        assert_eq!(&regs[100..104], &expected, "lane {lane}");
+    }
+}
+
+/// `image_bvh_intersect_ray` descriptor options and ray validation across both HLSL and Direct DXIL:
+/// - box-grow ULP expansion (word 1 bits [30:23]) expands valid box32/box16 bounds without
+///   activating inverted or NaN-disabled boxes;
+/// - NaN in origin/dir/inv/tmax or Inf in origin produces a clean miss for boxes and triangles;
+/// - triangle return mode 0 (word 3 bit 24 == 0) returns `(t_num, t_denom, triangle_id + type, hit_status)`
+///   while mode 1 (bit 24 == 1) returns `(t_num, t_denom, i_num, j_num)`.
+#[test]
+fn gpu_bvh_box_grow_nan_inactivation_and_tri_mode0() {
+    if !gpu_ready() {
+        return;
+    }
+    let base = 0x1000usize;
+    let mut mem = vec![0u32; 0x2000 / 4];
+    let w = |mem: &mut Vec<u32>, at: usize, vals: &[u32]| mem[(base + at) / 4..(base + at) / 4 + vals.len()].copy_from_slice(vals);
+    let ff = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+
+    // Box32 at 0: child 0 = [1.0..2.0, -1.0..1.0, 5.0..6.0], child 1 = inverted (mn > mx by 1 ULP),
+    // child 2 = NaN-disabled box, child 3 = invalid.
+    let c0 = 0x100u32 >> 3;
+    let c1 = 0x140u32 >> 3;
+    let c2 = 0x180u32 >> 3;
+    let inv_lo = f32::from_bits(1.0f32.to_bits() + 1);
+    w(&mut mem, 0, &[c0, c1, c2, u32::MAX]);
+    w(&mut mem, 16, &ff(&[1.0, -1.0, 5.0, 2.0, 1.0, 6.0]));
+    w(&mut mem, 40, &ff(&[inv_lo, -1.0, 5.0, 1.0, 1.0, 6.0]));
+    w(&mut mem, 64, &ff(&[f32::NAN, -1.0, 5.0, 2.0, 1.0, 6.0]));
+
+    // Box16 at 0x80: child 0 = [1.0..2.0, -1.0..1.0, 5.0..6.0].
+    let h = |x: f32| half_bits(x);
+    w(&mut mem, 0x80, &[c0, u32::MAX, u32::MAX, u32::MAX]);
+    w(&mut mem, 0x90, &[h(1.0) | (h(-1.0) << 16), h(5.0) | (h(2.0) << 16), h(1.0) | (h(6.0) << 16)]);
+
+    // Triangle node at 0xC0: type 0 = (v0, v1, v2) and type 1 = (v1, v3, v2) in z = 5.
+    // triangle_id dword @60 = 0x0909_0909 (plain vertex order for all 4 slots).
+    w(&mut mem, 0xC0, &ff(&[-1.0, -1.0, 5.0, 1.0, -1.0, 5.0, -1.0, 1.0, 5.0, 1.0, 1.0, 5.0]));
+    let tri_id_word = 0x0909_0909u32;
+    w(&mut mem, 0xC0 + 60, &[tri_id_word]);
+
+    let root32 = 5u32;
+    let root16 = (0x80u32 >> 3) | 4;
+    let tri0 = 0xC0u32 >> 3;
+    let tri1 = tri0 | 1;
+
+    let mimg = |vdata: u64, vaddr: u64, srsrc: u64| encode("IMAGE_BVH_INTERSECT_RAY", "ENC_MIMG", &[("VDATA", vdata), ("VADDR", vaddr), ("SRSRC", srsrc), ("DMASK", 15)], None).unwrap();
+    let mut code = Vec::new();
+    // srsrc 2 (s[8:11]): grow = 0, mode 0 (d3 = 0)
+    // srsrc 3 (s[12:15]): grow = 4 ULPs, mode 1 (d3 = 1 << 24)
+    code.extend(mimg(100, 0, 2));  // box32, grow=0
+    code.extend(mimg(104, 0, 3));  // box32, grow=4
+    code.extend(mimg(108, 20, 2)); // box16, grow=0
+    code.extend(mimg(112, 20, 3)); // box16, grow=4
+    code.extend(mimg(116, 40, 2)); // tri, mode 0
+    code.extend(mimg(120, 40, 3)); // tri, mode 1
+    code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+    let mut st = KernelState::default();
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
+    st.sgpr[12..16].copy_from_slice(&[(base >> 8) as u32, (1 << 31) | (4 << 23), u32::MAX, 1 << 24]);
+
+    let x_miss_3ulp = f32::from_bits(1.0f32.to_bits() - 3);
+    let x_miss_6ulp = f32::from_bits(1.0f32.to_bits() - 6);
+    let x_hi_3ulp = f32::from_bits(2.0f32.to_bits() + 3);
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        let (box_ray, tri_node, tri_ray) = match l % 10 {
+            // 0: 3 ULPs below mn.x -> misses grow=0, hits grow=4
+            0 => ([100.0, x_miss_3ulp, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [100.0, -0.25, -0.25, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 1: 6 ULPs below mn.x -> misses both grow=0 and grow=4
+            1 => ([100.0, x_miss_6ulp, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri1, [100.0, 0.25, 0.25, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 2: 3 ULPs above mx.x -> misses grow=0, hits grow=4
+            2 => ([100.0, x_hi_3ulp, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [100.0, 5.0, 5.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 3: NaN origin -> clean miss on both box and triangle
+            3 => ([100.0, f32::NAN, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, f32::NAN, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 4: +Inf origin -> clean miss
+            4 => ([100.0, f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 5: -Inf origin -> clean miss
+            5 => ([100.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 6: NaN dir -> clean miss
+            6 => ([100.0, 1.5, 0.0, 0.0, f32::NAN, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, 0.0, 0.0, 0.0, f32::NAN, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 7: NaN inv_dir -> clean miss
+            7 => ([100.0, 1.5, 0.0, 0.0, 0.0, 0.0, 1.0, f32::NAN, f32::INFINITY, 1.0], tri0, [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, f32::NAN, f32::INFINITY, 1.0]),
+            // 8: NaN tmax -> clean miss
+            8 => ([f32::NAN, 1.5, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 9: normal hit with finite origin and +inf inv on zero-dir axes
+            _ => ([100.0, 1.5, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+        };
+        let put = |r: &mut Vec<u32>, at: usize, node: u32, ray: [f32; 10]| {
+            r[at] = node;
+            for (k, x) in ray.into_iter().enumerate() {
+                r[at + 1 + k] = x.to_bits();
+            }
+        };
+        put(r, 0, root32, box_ray);
+        put(r, 20, root16, box_ray);
+        put(r, 40, tri_node, tri_ray);
+    }
+
+    let opt = on_gpu(Options::default());
+    let hlsl = translate(&code, &opt).unwrap();
+    let hlsl_dxil = super::dxc::compile(&hlsl.hlsl, "main", "cs_6_6", &[]).map_err(|e| format!("{e}\n{}", hlsl.hlsl)).unwrap();
+    let direct_dxil = crate::gpu::dxil::kernel::translate(
+        &code,
+        crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: opt.split_wave64, mem_windows: 1, sampler_base: 0 },
+    )
+    .unwrap();
+
+    const F: u32 = u32::MAX;
+    const TRI_MISS: [u32; 4] = [0x7F80_0000, 0x3F80_0000, 0, 0];
+    for (backend, dxil) in [("hlsl", hlsl_dxil), ("direct-dxil", direct_dxil)] {
+        let res = runner::run(&dxil, &st, &mem).unwrap();
+        for l in 0..64usize {
+            let v = &res.vgpr[l];
+            let q = |at: usize| [v[at], v[at + 1], v[at + 2], v[at + 3]];
+            match l % 10 {
+                0 | 2 => {
+                    assert_eq!(q(100), [F, F, F, F], "{backend} lane {l}: box32 grow=0 misses by 3 ULPs");
+                    assert_eq!(q(104), [c0, F, F, F], "{backend} lane {l}: box32 grow=4 hits c0 only (inverted/NaN stay invalid)");
+                    assert_eq!(q(108), [F, F, F, F], "{backend} lane {l}: box16 grow=0 misses by 3 ULPs");
+                    assert_eq!(q(112), [c0, F, F, F], "{backend} lane {l}: box16 grow=4 hits c0");
+                }
+                1 => {
+                    assert_eq!(q(100), [F, F, F, F], "{backend} lane {l}: box32 grow=0 misses by 6 ULPs");
+                    assert_eq!(q(104), [F, F, F, F], "{backend} lane {l}: box32 grow=4 still misses by 6 ULPs");
+                    assert_eq!(q(108), [F, F, F, F], "{backend} lane {l}: box16 grow=0 misses by 6 ULPs");
+                    assert_eq!(q(112), [F, F, F, F], "{backend} lane {l}: box16 grow=4 still misses by 6 ULPs");
+                }
+                3..=8 => {
+                    assert_eq!(q(100), [F, F, F, F], "{backend} lane {l}: invalid ray misses box32 (grow=0)");
+                    assert_eq!(q(104), [F, F, F, F], "{backend} lane {l}: invalid ray misses box32 (grow=4)");
+                    assert_eq!(q(108), [F, F, F, F], "{backend} lane {l}: invalid ray misses box16 (grow=0)");
+                    assert_eq!(q(112), [F, F, F, F], "{backend} lane {l}: invalid ray misses box16 (grow=4)");
+                    assert_eq!(q(116), TRI_MISS, "{backend} lane {l}: invalid ray misses triangle (mode 0)");
+                    assert_eq!(q(120), TRI_MISS, "{backend} lane {l}: invalid ray misses triangle (mode 1)");
+                }
+                _ => {
+                    assert_eq!(q(100), [c0, F, F, F], "{backend} lane {l}: valid ray hits box32");
+                    assert_eq!(q(108), [c0, F, F, F], "{backend} lane {l}: valid ray hits box16");
+                }
+            }
+            match l % 10 {
+                0 | 9 => {
+                    let m0 = q(116);
+                    let m1 = q(120);
+                    assert_eq!(m0[0], m1[0], "{backend} lane {l}: mode 0 & 1 share t_num");
+                    assert_eq!(m0[1], m1[1], "{backend} lane {l}: mode 0 & 1 share t_denom");
+                    assert!(((f32::from_bits(m0[0]) / f32::from_bits(m0[1])) - 5.0).abs() < 1e-4);
+                    assert_eq!(m0[2], tri_id_word, "{backend} lane {l}: mode 0 type 0 returns triangle_id + 0");
+                    assert_eq!(m0[3], 1, "{backend} lane {l}: mode 0 hit_status == 1");
+                }
+                1 => {
+                    let m0 = q(116);
+                    let m1 = q(120);
+                    assert_eq!(m0[0], m1[0], "{backend} lane {l}: mode 0 & 1 share t_num (tri1)");
+                    assert_eq!(m0[1], m1[1], "{backend} lane {l}: mode 0 & 1 share t_denom (tri1)");
+                    assert_eq!(m0[2], tri_id_word + 1, "{backend} lane {l}: mode 0 type 1 returns triangle_id + 1");
+                    assert_eq!(m0[3], 1, "{backend} lane {l}: mode 0 tri1 hit_status == 1");
+                }
+                2 => {
+                    assert_eq!(q(116), TRI_MISS, "{backend} lane {l}: mode 0 geometric miss");
+                    assert_eq!(q(120), TRI_MISS, "{backend} lane {l}: mode 1 geometric miss");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Instructions first met in XboxBvhBuilder.dll's shaders: global atomics (float min / max by
 /// a CAS loop), 8 / 16-bit buffer loads / stores and 8 / 16-bit LDS accesses – neighbouring
 /// lanes share dwords, so a non-atomic read-modify-write would lose writes.
@@ -5584,6 +6684,51 @@ fn gpu_global_atomics_and_sub_dword_access() {
         let (sn, bn) = (0xAB00 + n as u32, 0x90 + n as u32);
         assert_eq!((v[49], v[50]), (sn, sn | 0xFFFF_0000), "lane {l}: ds_read_u16 / i16 of the neighbour");
         assert_eq!((v[51], v[52]), (bn, bn | 0xFFFF_FF00), "lane {l}: ds_read_u8 / i8 of the neighbour");
+    }
+}
+
+/// LDS subtracts of a register: one slot per lane without and with the old value returned, and
+/// one slot all lanes subtract from. NVIDIA's Blackwell drivers refuse a pipeline (E_OUTOFMEMORY)
+/// with a group-shared subtract or an add of a negated value.
+#[test]
+fn gpu_ds_sub_u32_of_a_register() {
+    if !gpu_ready() {
+        return;
+    }
+    let ds = |n: &'static str, f: &[(&str, u64)]| encode(n, "ENC_DS", f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
+    let barrier = encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap();
+    let mut code = Vec::new();
+    for (a, d) in [(1, 2), (3, 4), (5, 6)] {
+        code.extend(ds("DS_WRITE_B32", &[("ADDR", a), ("DATA0", d)]));
+    }
+    code.extend(&barrier);
+    code.extend(ds("DS_SUB_U32", &[("ADDR", 1), ("DATA0", 7)]));
+    code.extend(ds("DS_SUB_RTN_U32", &[("VDST", 10), ("ADDR", 3), ("DATA0", 7)]));
+    code.extend(ds("DS_SUB_U32", &[("ADDR", 5), ("DATA0", 7)]));
+    code.extend(&barrier);
+    for (d, a) in [(11, 1), (12, 3), (13, 5)] {
+        code.extend(ds("DS_READ_B32", &[("VDST", d), ("ADDR", a)]));
+    }
+    code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let mut st = KernelState::default();
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        let l = l as u32;
+        r[1] = 4 * l;
+        r[2] = 10 * l; // below the subtrahend of some lanes: wraps
+        r[3] = 512 + 4 * l;
+        r[4] = 5000 + l;
+        r[5] = 1024;
+        r[6] = 1_000_000;
+        r[7] = 3 * l + 100;
+    }
+    let total: u32 = (0..64).map(|l| 3 * l + 100).sum();
+    let r = runner::run_code(&code, &st, &[]).unwrap();
+    for (l, v) in r.vgpr.iter().enumerate() {
+        let l = l as u32;
+        let x = 3 * l + 100;
+        assert_eq!(v[11], (10 * l).wrapping_sub(x), "lane {l}: ds_sub_u32");
+        assert_eq!((v[10], v[12]), (5000 + l, 5000 + l - x), "lane {l}: ds_sub_rtn_u32 (old, new)");
+        assert_eq!(v[13], 1_000_000 - total, "lane {l}: the shared slot");
     }
 }
 
@@ -5938,9 +7083,15 @@ fn gpu_float_cas_uses_ieee_equality() {
     let t = translate(&code, &runner::options(Mode::Kernel)).unwrap();
     assert!(t.complete(), "{:?}", t.unsupported);
     let hlsl_dxil = super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).map_err(|x| format!("{x}\n--- HLSL ---\n{}", t.hlsl)).unwrap();
-    let direct_dxil = runner::direct_kernel_full(&code, true).unwrap().dxil;
+    // (None: a form the runtime leaves to the HLSL path, `routed_to_hlsl`)
+    let direct_dxil = match runner::direct_kernel_full(&code, true) {
+        Ok(k) => Some(k.dxil),
+        Err(e) if routed_to_hlsl(&e) => None,
+        Err(e) => panic!("direct DXIL: {e}"),
+    };
 
-    for (backend, dxil) in [("hlsl", hlsl_dxil), ("direct_dxil", direct_dxil)] {
+    for (backend, dxil) in [("hlsl", Some(hlsl_dxil)), ("direct_dxil", direct_dxil)] {
+        let Some(dxil) = dxil else { continue };
         let r = runner::run_with_statics(&dxil, &st, &mem, &tex, &[], &[]).unwrap_or_else(|e| panic!("{backend}: {e}"));
         let old64 = |v: &[u32], at: usize| v[at] as u64 | (v[at + 1] as u64) << 32;
         let cell64 = |a: usize| r.mem[a / 4] as u64 | (r.mem[a / 4 + 1] as u64) << 32;
@@ -6904,6 +8055,138 @@ fn mesh_split_wave64_form() {
     assert!(super::translate_mesh(&lane, ms, true, true, 1).unwrap().hlsl.contains("xcl_x_rla_uniform("));
 }
 
+/// How the split halves meet (`x64_spin_for`): a group barrier in a hardware group of one
+/// console wave, bounded arrival counters in a group of several; `XCL_WAVE64_SPIN=1` forces
+/// the counters, while `=0` keeps the barrier where there is one console wave.
+#[test]
+fn split_wave64_meet_form_by_group_size() {
+    use super::emit::x64_spin_for;
+    use super::CsInterface;
+    for threads in [16u32, 32, 40, 64] {
+        assert!(!x64_spin_for(threads, None), "{threads}: barrier by default");
+        assert!(!x64_spin_for(threads, Some("0")), "{threads}: XCL_WAVE64_SPIN=0");
+        assert!(!x64_spin_for(threads, Some("")), "{threads}: XCL_WAVE64_SPIN empty");
+        assert!(x64_spin_for(threads, Some("1")), "{threads}: XCL_WAVE64_SPIN=1");
+        assert!(x64_spin_for(threads, Some(" 1 ")), "{threads}: XCL_WAVE64_SPIN=' 1 '");
+    }
+    for threads in [65u32, 96, 128, 256, 1024] {
+        for env in [None, Some("0"), Some("1")] {
+            assert!(x64_spin_for(threads, env), "{threads}, {env:?}: several console waves always spin");
+        }
+    }
+    // Force the unremapped form here so this verifies selection by hardware group size; remapped
+    // compute groups are one 64-thread console wave and are covered by the remap test below.
+    let env = std::env::var("XCL_WAVE64_SPIN").ok();
+    let lane = prog(&[("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", V)], None)]);
+    for dims in [[64u32, 1, 1], [8, 8, 1], [4, 4, 4], [40, 1, 1], [256, 1, 1], [8, 8, 4]] {
+        let threads = dims.iter().product::<u32>();
+        let cs = CsInterface { threads: dims, user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let t = translate(&lane, &Options { mode: Mode::Compute(cs), wave64: true, split_wave64: true, no_remap: true, ..Default::default() }).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported_why);
+        assert!(t.hlsl.contains(&format!("#define XCL_X_THREADS {threads}u")), "{dims:?}");
+        let want = x64_spin_for(threads, env.as_deref());
+        assert!(t.hlsl.contains(&format!("#define XCL_X_SPIN {}\n", want as u8)), "{dims:?}");
+    }
+    // A half without a partner (32 threads or fewer: `xcl_xn == 0`) leaves before either form.
+    let t = translate(&lane, &Options { mode: Mode::Compute(CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 }), wave64: true, split_wave64: true, ..Default::default() }).unwrap();
+    let meet = &t.hlsl[t.hlsl.find("bool xcl_x_meet()").unwrap()..];
+    let (leave, spin, barrier) = (meet.find("if (xcl_xn == 0u) return false;").unwrap(), meet.find("#if XCL_X_SPIN").unwrap(), meet.find("GroupMemoryBarrierWithGroupSync();").unwrap());
+    assert!(leave < spin && spin < barrier);
+
+    // A multi-wave production entry checks both its initial EXEC exchange and an
+    // instruction exchange before any following instruction can consume the timeout value.
+    let cs = CsInterface { threads: [128, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let split = translate(&lane, &Options { mode: Mode::Compute(cs.clone()), wave64: true, split_wave64: true, no_remap: true, ..Default::default() }).unwrap();
+    assert!(split.hlsl.contains("static const uint XCL_X_FAIL = 0x80000000u;"));
+    assert!(split.hlsl.contains("((o | (o + lanes) | need) & XCL_X_FAIL) != 0u"));
+    assert!(split.hlsl.contains("InterlockedCompareExchange(XCL_XC(other), c, c | XCL_X_FAIL, actual);"));
+    assert!(split.hlsl.contains("xcl_x_dead = true; return false;"));
+    assert!(!split.hlsl.contains("abort();"));
+    assert!(split.hlsl.matches("if (xcl_x_dead) return;").count() >= 2, "{}", split.hlsl);
+
+    // An LDS instruction must not execute after its rendezvous reports a dead partner.
+    let lds = prog(&[("DS_WRITE_B32", "ENC_DS", &[("ADDR", 0), ("DATA0", 1)], None)]);
+    let split_lds = translate(&lds, &Options { mode: Mode::Compute(CsInterface { threads: [128, 1, 1], ..Default::default() }), wave64: true, split_wave64: true, no_remap: true, ..Default::default() }).unwrap();
+    let meet = split_lds.hlsl.rfind("xcl_x_meet();").expect("LDS rendezvous");
+    let guard = split_lds.hlsl[meet..].find("if (xcl_x_dead) return;").map(|at| meet + at).expect("post-rendezvous guard");
+    let access = split_lds.hlsl[meet..].find("xcl_lds[").map(|at| meet + at).expect("LDS write");
+    assert!(meet < guard && guard < access, "{}", split_lds.hlsl);
+    let native = translate(&lane, &Options { mode: Mode::Compute(cs), wave64: true, split_wave64: false, ..Default::default() }).unwrap();
+    assert!(!native.hlsl.contains("xcl_x_dead"));
+}
+
+/// The split form keeps the console wave's order of LDS accesses across its halves
+/// (`xcl_x_lw`): an LDS read meets the other half first when LDS may have been written since the
+/// halves last met, a write when it may have been read (on the console every lane reads before
+/// any lane of a later instruction writes), an atomic in either case; every meet and `s_barrier`
+/// clears the bits. A program that writes no LDS gets no such meet, nor does the native form.
+#[test]
+fn split_wave64_lds_reads_meet_after_writes() {
+    type Inst = (&'static str, &'static str, &'static [(&'static str, u64)], Option<u32>);
+    let write: Inst = ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)], None);
+    let read: Inst = ("DS_READ_B32", "ENC_DS", &[("VDST", 2), ("ADDR", 1)], None);
+    let add: Inst = ("DS_ADD_U32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)], None);
+    let barrier: Inst = ("S_BARRIER", "ENC_SOPP", &[], None);
+    let lane: Inst = ("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", V)], None);
+    // a read waits for writes (bit 1), a write for reads (bit 2), an atomic for both
+    const AFTER_WRITE: &str = "if ((xcl_x_lw & 1u) != 0u) xcl_x_meet();";
+    const AFTER_READ: &str = "if ((xcl_x_lw & 2u) != 0u) xcl_x_meet();";
+    const AFTER_ANY: &str = "if ((xcl_x_lw & 3u) != 0u) xcl_x_meet();";
+    const WROTE: &str = "xcl_x_lw |= 1u;";
+    const READ: &str = "xcl_x_lw |= 2u;";
+    const BOTH: &str = "xcl_x_lw |= 3u;";
+    const CLEAR: &str = "xcl_x_lw = 0u;";
+    let split = Options { mode: Mode::Kernel, wave64: true, split_wave64: true, ..Default::default() };
+    let hlsl = |list: &[Inst], o: &Options| {
+        let t = translate(&prog(list), o).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported_why);
+        if super::dxc::location().is_ok() {
+            super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{}", t.hlsl));
+        }
+        t.hlsl
+    };
+    let main = |h: &str| h[h.find("void main(").unwrap()..].to_string();
+    // every meet clears the bits, also one without a partner half
+    let h = hlsl(&[write, read], &split);
+    let meet = &h[h.find("bool xcl_x_meet()").unwrap()..];
+    assert!(meet.find(CLEAR).unwrap() < meet.find("if (xcl_xn == 0u) return false;").unwrap(), "{meet}");
+    // the hazard: a write, then a read with nothing between: the read meets first
+    let m = main(&h);
+    let (wrote, wait, at) = (m.find(WROTE).unwrap(), m.find(AFTER_WRITE).unwrap(), m.rfind("= xcl_lds[").unwrap());
+    assert!(wrote < wait && wait < at, "the meet between the write and the read:\n{m}");
+    // the other way round: a read, then a write – the write meets first, so the other half has
+    // read before this one writes
+    let m = main(&hlsl(&[read, write], &split));
+    let (read_at, wait, write_at) = (m.find("= xcl_lds[").unwrap(), m.find(AFTER_READ).unwrap(), m.find("] = v0;").unwrap());
+    assert!(m.find(READ).unwrap() < wait && read_at < wait && wait < write_at, "the meet between the read and the write:\n{m}");
+    // an atomic waits for both and sets both
+    let m = main(&hlsl(&[read, write, add, read], &split));
+    assert_eq!([AFTER_WRITE, AFTER_READ, AFTER_ANY, WROTE, READ, BOTH].map(|x| m.matches(x).count()), [2, 1, 1, 1, 2, 1], "{m}");
+    // s_barrier: both halves made their accesses before it
+    let m = main(&hlsl(&[write, barrier, read], &split));
+    let (sync, clear, wait) = (m.find("GroupMemoryBarrierWithGroupSync();").unwrap(), m.find(CLEAR).unwrap(), m.find(AFTER_WRITE).unwrap());
+    assert!(sync < clear && clear < wait, "{m}");
+    // no LDS write: no bits at all, LDS or not; the native form has none either
+    for (what, list, o) in [
+        ("reads only", &[read, read][..], split.clone()),
+        ("no LDS", &[lane][..], split.clone()),
+        ("native wave64", &[write, read, add][..], Options { split_wave64: false, ..split.clone() }),
+    ] {
+        let m = main(&hlsl(list, &o));
+        assert!(!m.contains("xcl_x_lw"), "{what}:\n{m}");
+    }
+    // a compute group of several console waves (the counters' meet) and one of a single half
+    for threads in [128u32, 32] {
+        let cs = super::CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let h = hlsl(&[write, read], &Options { mode: Mode::Compute(cs), ..split.clone() });
+        assert!(h.contains(AFTER_WRITE) && h.contains(WROTE), "{threads} threads");
+    }
+    // `XCL_X_LDS_ORDER=0` turns it off (the earlier form)
+    use super::emit::lds_order_for;
+    assert!(lds_order_for(None) && lds_order_for(Some("1")) && lds_order_for(Some("")));
+    assert!(!lds_order_for(Some("0")) && !lds_order_for(Some(" 0 ")));
+}
+
 /// Operations whose result spans both 32-lane halves of a wave64 – what the split form
 /// exchanges: masks with bits in either half (counted, scanned, branched on), readlane /
 /// readfirstlane of a lane in the other half, ds_bpermute across the halves, a GLC scalar
@@ -7305,6 +8588,7 @@ fn gpu_split_wave64_local_and_exchanged_masks_in_diverging_waves() {
             assert_eq!(t.hlsl.matches("= xcl_x_ballot(and(").count(), 1, "the v_cmp: read whole by the odd waves");
             assert_eq!(t.hlsl.matches("= xcl_x_ballot_local(and(").count(), 2, "the carries");
         }
+        let remap = if direct_enabled(&opt) { None } else { t.dispatch_remap };
         let dxil = direct_or(&p, &opt, dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}")));
         let base = 0x100usize;
         let mut io = vec![0u32; 128];
@@ -7312,7 +8596,7 @@ fn gpu_split_wave64_local_and_exchanged_masks_in_diverging_waves() {
         io[1] = dims[0];
         io[2] = dims[0] * dims[1];
         let groups = 3usize;
-        let out = runner::dispatch(&dxil, [groups as u32, 1, 1], &io, &vec![0u32; (base + groups * 256 * 16) / 4]).unwrap();
+        let out = runner::dispatch_remapped(&dxil, [groups as u32, 1, 1], remap, &io, &vec![0u32; (base + groups * 256 * 16) / 4]).unwrap();
         for g in 0..groups {
             for tid in 0..threads as usize {
                 let (w, l) = (tid / 64, (tid % 64) as u32);
@@ -7380,9 +8664,12 @@ fn gpu_split_wave64_waves_diverge() {
         let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64: true, ..Default::default() });
         let t = translate(&p, &opt).unwrap();
         assert!(t.complete(), "{:?}", t.unsupported_why);
-        if runner::split_wave64() && std::env::var("XCL_WAVE64_SPIN").map_or(true, |v| v.trim() != "0") {
-            assert!(t.hlsl.contains("[WaveSize(32)]") && t.hlsl.contains("#define XCL_X_SPIN 1"), "{dims:?}");
+        if runner::split_wave64() {
+            let hw_threads = if t.dispatch_remap.is_some() { 64 } else { threads };
+            let spin = super::emit::x64_spin_for(hw_threads, std::env::var("XCL_WAVE64_SPIN").ok().as_deref());
+            assert!(t.hlsl.contains("[WaveSize(32)]") && t.hlsl.contains(&format!("#define XCL_X_SPIN {}\n", spin as u8)), "{dims:?}");
         }
+        let remap = if direct_enabled(&opt) { None } else { t.dispatch_remap };
         let dxil = direct_or(&p, &opt, dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}")));
         let base = 0x100usize;
         let mut io = vec![0u32; 128];
@@ -7390,7 +8677,7 @@ fn gpu_split_wave64_waves_diverge() {
         io[1] = dims[0];
         io[2] = dims[0] * dims[1];
         let groups = 3usize;
-        let out = runner::dispatch(&dxil, [groups as u32, 1, 1], &io, &vec![0u32; (base + groups * 256 * 8) / 4]).unwrap();
+        let out = runner::dispatch_remapped(&dxil, [groups as u32, 1, 1], remap, &io, &vec![0u32; (base + groups * 256 * 8) / 4]).unwrap();
         for g in 0..groups {
             for tid in 0..threads as usize {
                 let (w, l) = (tid / 64, tid % 64);
@@ -7401,6 +8688,474 @@ fn gpu_split_wave64_waves_diverge() {
             }
         }
     }
+}
+
+/// LDS written by the upper half and read by lane 0 with nothing between that makes the halves
+/// meet: the console's wave runs both for all 64 lanes in order, so lane 0 sees the writes. The
+/// upper half writes only after a chain of dependent global loads its lanes alone make, so in
+/// the split form (32-lane GPUs) the lower half reaches the read first unless the read waits
+/// for it (`xcl_x_lw`). A plain store and an atomic or; then the other order: every lane reads
+/// (the upper half late) and lane 0 overwrites what they read, which the lower half must not do
+/// before the upper half has read. Groups of one console wave (the group barrier's meet) and
+/// of several (the counters').
+#[test]
+fn gpu_split_wave64_lds_write_then_read_across_halves() {
+    if !gpu_ready() {
+        return;
+    }
+    use super::{dxc, CsInterface};
+    const LOADS: usize = 16;
+    const MARKER: u32 = 0x600D;
+    // s0 = output base, s1 = the load chain's first address, s2 = MARKER - 1, s3 =
+    // log2(threads), s4 = MARKER, s5 = group id; v0 = thread index in the group
+    let mut list: Vec<(&str, &str, Vec<(&str, u64)>, Option<u32>)> = vec![
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 5), ("SRC0", 128)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 6), ("SRC0", 128)], None),
+        ("V_AND_B32", "ENC_VOP2", vec![("VDST", 2), ("SRC0", 128 + 31), ("VSRC1", 0)], None), // lane & 31
+        ("V_LSHRREV_B32", "ENC_VOP2", vec![("VDST", 1), ("SRC0", 134), ("VSRC1", 0)], None), // console wave
+        ("V_LSHLREV_B32", "ENC_VOP2", vec![("VDST", 1), ("SRC0", 130), ("VSRC1", 1)], None), // its LDS dword
+        // lane 0 clears the wave's two dwords (at v1 and v1 + 256)
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 129)], None),
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 127), ("SSRC0", 128)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 3), ("SRC0", 128)], None),
+        ("DS_WRITE2_B32", "ENC_DS", vec![("ADDR", 1), ("DATA0", 3), ("DATA1", 3), ("OFFSET0", 0), ("OFFSET1", 64)], None),
+        // a mask read whole: the halves meet (after the clear, before the writes below)
+        ("S_MOV_B64", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 193)], None),
+        ("V_CMP_GT_U32", "ENC_VOPC", vec![("SRC0", 255), ("VSRC1", 0)], Some(40)),
+        ("S_BCNT1_I32_B64", "ENC_SOP1", vec![("SDST", 20), ("SSRC0", 106)], None),
+        // lanes 32..63: the load chain, then lds[v1] = MARKER, lds[v1 + 256] |= 1 << (lane - 32)
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 128)], None),
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 127), ("SSRC0", 193)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 10), ("SRC0", 1)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 11), ("SRC0", 128)], None),
+    ];
+    for _ in 0..LOADS {
+        list.push(("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", vec![("VDST", 10), ("ADDR", 10), ("SADDR", 0x7D)], None));
+    }
+    list.extend([
+        ("DS_WRITE_B32", "ENC_DS", vec![("ADDR", 1), ("DATA0", 10)], None),
+        ("V_SUBREV_NC_U32", "ENC_VOP2", vec![("VDST", 12), ("SRC0", 2), ("VSRC1", 10)], None), // v10 - s2 = 1
+        ("V_LSHLREV_B32", "ENC_VOP2", vec![("VDST", 12), ("SRC0", V + 2), ("VSRC1", 12)], None),
+        ("DS_OR_B32", "ENC_DS", vec![("ADDR", 1), ("DATA0", 12), ("OFFSET0", 0), ("OFFSET1", 1)], None),
+        // lane 0 reads both, no exchange since the writes
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 129)], None),
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 127), ("SSRC0", 128)], None),
+        ("DS_READ2_B32", "ENC_DS", vec![("VDST", 5), ("ADDR", 1), ("OFFSET0", 0), ("OFFSET1", 64)], None),
+        // read, then write: every lane reads lds[v1] (MARKER), the upper half only after a
+        // second load chain (its address depends on it); then lane 0 clears it with nothing
+        // between – the console's lanes all read before the clear
+        ("S_MOV_B64", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 193)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 14), ("SRC0", 4)], None), // MARKER
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 128)], None),
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 127), ("SSRC0", 193)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 14), ("SRC0", 1)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 15), ("SRC0", 128)], None),
+    ]);
+    for _ in 0..LOADS {
+        list.push(("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", vec![("VDST", 14), ("ADDR", 14), ("SADDR", 0x7D)], None));
+    }
+    list.extend([
+        ("S_MOV_B64", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 193)], None),
+        ("V_SUBREV_NC_U32", "ENC_VOP2", vec![("VDST", 15), ("SRC0", 4), ("VSRC1", 14)], None), // 0
+        ("V_ADD_NC_U32", "ENC_VOP2", vec![("VDST", 15), ("SRC0", V + 1), ("VSRC1", 15)], None), // v1
+        ("DS_READ_B32", "ENC_DS", vec![("VDST", 7), ("ADDR", 15)], None),
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 129)], None),
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 127), ("SSRC0", 128)], None),
+        ("DS_WRITE_B32", "ENC_DS", vec![("ADDR", 1), ("DATA0", 3)], None),
+        // out[group · threads + thread] = (v5, v6, v7, 0)
+        ("S_MOV_B64", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 193)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 8), ("SRC0", 128)], None),
+        ("S_LSHL_B32", "ENC_SOP2", vec![("SDST", 16), ("SSRC0", 5), ("SSRC1", 3)], None), // s3 = log2(threads)
+        ("V_ADD_NC_U32", "ENC_VOP2", vec![("VDST", 20), ("SRC0", 16), ("VSRC1", 0)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", vec![("VDST", 20), ("SRC0", 132), ("VSRC1", 20)], None),
+        ("V_ADD_NC_U32", "ENC_VOP2", vec![("VDST", 20), ("SRC0", 0), ("VSRC1", 20)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 21), ("SRC0", 128)], None),
+        ("GLOBAL_STORE_DWORDX4", "ENC_FLAT_GLBL", vec![("ADDR", 20), ("DATA", 5), ("SADDR", 0x7D)], None),
+    ]);
+    let refs: Vec<(&str, &str, &[(&str, u64)], Option<u32>)> = list.iter().map(|(n, e, f, l)| (*n, *e, &f[..], *l)).collect();
+    let p = prog(&refs);
+    let chain = 0x40u32;
+    let base = 0x1000usize;
+    let groups = 64usize;
+    for threads in [64u32, 128, 256] {
+        let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 5, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+        let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64: true, ..Default::default() });
+        let t = translate(&p, &opt).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported_why);
+        if runner::split_wave64() {
+            // every LDS instruction tests the bits (2 writes, the or, 2 reads, the clear)
+            assert_eq!(t.hlsl.matches(") != 0u) xcl_x_meet();").count(), 6, "{threads} threads");
+        }
+        let dxil = direct_or(&p, &opt, dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}")));
+        let mut io = vec![0u32; 128];
+        io[..5].copy_from_slice(&[base as u32, chain, MARKER - 1, threads.trailing_zeros(), MARKER]);
+        let mut mem = vec![0u32; (base + groups * threads as usize * 16) / 4];
+        // mem[chain + 4k] = chain + 4 (k + 1), the last one MARKER
+        for k in 0..LOADS {
+            mem[chain as usize / 4 + k] = if k + 1 == LOADS { MARKER } else { chain + 4 * (k as u32 + 1) };
+        }
+        let out = runner::dispatch(&dxil, [groups as u32, 1, 1], &io, &mem).unwrap();
+        for g in 0..groups {
+            for tid in 0..threads as usize {
+                let at = (base + (g * threads as usize + tid) * 16) / 4;
+                let want = if tid % 64 == 0 { (MARKER, u32::MAX) } else { (0, 0) };
+                assert_eq!((out[at], out[at + 1]), want, "{threads} threads, group {g} thread {tid}: the upper half's store and or");
+                assert_eq!(out[at + 2], MARKER, "{threads} threads, group {g} thread {tid}: read before lane 0's clear");
+            }
+        }
+    }
+}
+
+/// Groups of one console wave (64 threads or fewer), which meet at a group barrier when split
+/// (`x64_spin_for`): an exchange, then odd groups end early (`s_endpgm` on a scalar branch),
+/// even ones exchange once more and store. Neither half may be left waiting at the barrier
+/// (that would hang the dispatch), and partial groups (40, 48 threads) meet like full ones.
+#[test]
+fn gpu_split_wave64_one_wave_groups_end_early() {
+    if !gpu_ready() {
+        return;
+    }
+    use super::{dxc, CsInterface};
+    // s0 = output base, s2 = group id
+    let p = prog(&[
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 255), ("VSRC1", 0)], Some(1000)), // v1 = 1000 + thread
+        ("V_CMP_GT_U32", "ENC_VOPC", &[("SRC0", 255), ("VSRC1", 0)], Some(40)), // vcc = threads 0..39
+        ("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 20), ("SSRC0", 106)], None),
+        ("S_AND_B32", "ENC_SOP2", &[("SDST", 21), ("SSRC0", 2), ("SSRC1", 129)], None), // scc = odd group
+        ("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 1)], None),
+        ("S_ENDPGM", "ENC_SOPP", &[], None),
+        ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 21), ("SRC0", V + 1), ("SRC1", 165)], None), // lane 37 (upper half)
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 20)], None),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 21), ("VSRC1", 4)], None),
+        ("S_LSHL_B32", "ENC_SOP2", &[("SDST", 16), ("SSRC0", 2), ("SSRC1", 134)], None), // group · 64
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 7), ("SRC0", 16), ("VSRC1", 0)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 7), ("SRC0", 130), ("VSRC1", 7)], None),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 7), ("SRC0", 0), ("VSRC1", 7)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 128)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 7), ("DATA", 4), ("SADDR", 0x7D)], None),
+    ]);
+    for threads in [64u32, 48, 40] {
+        let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+        let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64: true, ..Default::default() });
+        let t = translate(&p, &opt).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported_why);
+        if runner::split_wave64() {
+            let spin = super::emit::x64_spin_for(threads, std::env::var("XCL_WAVE64_SPIN").ok().as_deref());
+            assert!(t.hlsl.contains(&format!("#define XCL_X_SPIN {}\n", spin as u8)), "{threads}");
+        }
+        let dxil = direct_or(&p, &opt, dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}")));
+        let base = 0x100usize;
+        let groups = 64usize;
+        let mut io = vec![0u32; 128];
+        io[0] = base as u32;
+        let out = runner::dispatch(&dxil, [groups as u32, 1, 1], &io, &vec![0u32; (base + groups * 64 * 4) / 4]).unwrap();
+        for g in 0..groups {
+            for tid in 0..64usize {
+                let want = if g % 2 == 1 || tid >= threads as usize { 0 } else { 40 + 1037 };
+                assert_eq!(out[(base + (g * 64 + tid) * 4) / 4], want, "{threads} threads, group {g} thread {tid}");
+            }
+        }
+    }
+}
+
+/// A console wave64 runs an instruction in all 64 lanes before the next one. Each half writes
+/// a word per lane, the other half reads it, then the writer overwrites it, with constant EXEC
+/// masks so nothing else makes the split wave32 halves meet between the six accesses.
+fn lds_order_program() -> Vec<u8> {
+    prog(&[
+        ("S_LSHL_B32", "ENC_SOP2", &[("SDST", 5), ("SSRC0", 4), ("SSRC1", 1)], None),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 10), ("SRC0", 5), ("VSRC1", 0)], None),
+        ("V_OR_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 255), ("VSRC1", 10)], Some(0x1000_0000)),
+        ("V_OR_B32", "ENC_VOP2", &[("VDST", 7), ("SRC0", 255), ("VSRC1", 10)], Some(0x2000_0000)),
+        ("V_OR_B32", "ENC_VOP2", &[("VDST", 8), ("SRC0", 255), ("VSRC1", 10)], Some(0x3000_0000)),
+        ("V_OR_B32", "ENC_VOP2", &[("VDST", 9), ("SRC0", 255), ("VSRC1", 10)], Some(0x4000_0000)),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)], None),
+        ("V_XOR_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 160), ("VSRC1", 0)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 130), ("VSRC1", 2)], None),
+        // lanes 32..63: a[own] = 1 << 28 | n
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 128)], None),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 127), ("SSRC0", 193)], None),
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 6)], None),
+        // lanes 0..31: v4 = a[other], b[own] = 2 << 28 | n
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 193)], None),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 127), ("SSRC0", 128)], None),
+        ("DS_READ_B32", "ENC_DS", &[("VDST", 4), ("ADDR", 2)], None),
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 7), ("OFFSET1", 4)], None),
+        // lanes 32..63: v5 = b[other], then overwrite a
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 128)], None),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 127), ("SSRC0", 193)], None),
+        ("DS_READ_B32", "ENC_DS", &[("VDST", 5), ("ADDR", 2), ("OFFSET1", 4)], None),
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 8)], None),
+        // lanes 0..31: overwrite b after the other half read it
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 193)], None),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 127), ("SSRC0", 128)], None),
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 9), ("OFFSET1", 4)], None),
+        ("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 193)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 12), ("SRC0", 131), ("VSRC1", 10)], None),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 12), ("SRC0", 0), ("VSRC1", 12)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 13), ("SRC0", 128)], None),
+        ("GLOBAL_STORE_DWORDX2", "ENC_FLAT_GLBL", &[("ADDR", 12), ("DATA", 4), ("SADDR", 0x7D)], None),
+    ])
+}
+
+fn lds_order_cs(threads: u32) -> super::CsInterface {
+    super::CsInterface { threads: [threads, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 }
+}
+
+#[test]
+fn split_wave64_meets_before_each_lds_access() {
+    let meets = |code: &[u8], wave64: bool, split_wave64: bool| {
+        let t = translate(code, &Options { mode: Mode::Compute(lds_order_cs(64)), wave64, split_wave64, ..Default::default() }).unwrap();
+        (t.hlsl.matches("xcl_x_meet();").count(), t.complete())
+    };
+    let p = lds_order_program();
+    assert_eq!(meets(&p, true, true), (6, true));
+    assert_eq!(meets(&p, true, false), (0, true), "native wave64");
+    assert_eq!(meets(&p, false, true), (0, true), "a wave32 program");
+    let gds = prog(&[("DS_READ_ADDTID_B32", "ENC_DS", &[("VDST", 3), ("GDS", 1)], None)]);
+    assert_eq!(meets(&gds, true, true), (0, false), "GDS: not translated");
+}
+
+#[test]
+fn gpu_split_wave64_lds_follows_instruction_order() {
+    if !gpu_ready() {
+        return;
+    }
+    let p = lds_order_program();
+    for threads in [64usize, 256] {
+        let t = translate(&p, &on_gpu(Options { mode: Mode::Compute(lds_order_cs(threads as u32)), wave64: true, ..Default::default() })).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported_why);
+        if runner::split_wave64() {
+            assert!(t.hlsl.contains("[WaveSize(32)]"));
+        }
+        let dxil = super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{}", t.hlsl));
+        let (groups, base) = (1024usize, 0x100usize);
+        let mut io = vec![0u32; 128];
+        io[0] = base as u32;
+        io[1] = threads.trailing_zeros();
+        let out = runner::dispatch(&dxil, [groups as u32, 1, 1], &io, &vec![0u32; (base + groups * threads * 8) / 4]).unwrap();
+        let mut wrong = Vec::new();
+        for n in 0..groups * threads {
+            let (at, lane, other) = ((base + n * 8) / 4, n % 64, (n ^ 32) as u32);
+            let want = if lane < 32 { [0x1000_0000 | other, 0] } else { [0, 0x2000_0000 | other] };
+            if out[at..at + 2] != want {
+                wrong.push(format!("group {} thread {}: read {:x?}, not {want:x?}", n / threads, n % threads, &out[at..at + 2]));
+            }
+        }
+        assert!(wrong.is_empty(), "{threads} threads per group: {} of {} threads read LDS out of instruction order: {}", wrong.len(), groups * threads, wrong[..wrong.len().min(4)].join("; "));
+    }
+}
+
+type LdsInst = (&'static str, &'static str, &'static [(&'static str, u64)], Option<u32>);
+const LDS_W: LdsInst = ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 6)], None);
+const LDS_R: LdsInst = ("DS_READ_B32", "ENC_DS", &[("VDST", 4), ("ADDR", 2)], None);
+const LANE_X: LdsInst = ("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", V + 3)], None);
+
+fn lds_read_run_program(exchange: bool) -> Vec<u8> {
+    let head: [LdsInst; 11] = [
+        ("S_LSHL_B32", "ENC_SOP2", &[("SDST", 5), ("SSRC0", 4), ("SSRC1", 1)], None),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 10), ("SRC0", 5), ("VSRC1", 0)], None),
+        ("V_OR_B32", "ENC_VOP2", &[("VDST", 12), ("SRC0", 255), ("VSRC1", 10)], Some(0x1000_0000)),
+        ("V_OR_B32", "ENC_VOP2", &[("VDST", 13), ("SRC0", 255), ("VSRC1", 10)], Some(0x2000_0000)),
+        ("V_OR_B32", "ENC_VOP2", &[("VDST", 14), ("SRC0", 255), ("VSRC1", 10)], Some(0x3000_0000)),
+        ("V_OR_B32", "ENC_VOP2", &[("VDST", 15), ("SRC0", 255), ("VSRC1", 10)], Some(0x4000_0000)),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)], None),
+        ("V_XOR_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 160), ("VSRC1", 0)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 130), ("VSRC1", 2)], None),
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 12)], None),
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 13), ("OFFSET1", 4)], None),
+    ];
+    let reads: [LdsInst; 4] = [
+        ("DS_READ_B32", "ENC_DS", &[("VDST", 4), ("ADDR", 2)], None),
+        ("DS_READ_B32", "ENC_DS", &[("VDST", 5), ("ADDR", 2), ("OFFSET1", 4)], None),
+        ("DS_READ_B32", "ENC_DS", &[("VDST", 6), ("ADDR", 2)], None),
+        ("DS_READ_B32", "ENC_DS", &[("VDST", 7), ("ADDR", 2), ("OFFSET1", 4)], None),
+    ];
+    let tail: [LdsInst; 5] = [
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 14)], None),
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 15), ("OFFSET1", 4)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 16), ("SRC0", 132), ("VSRC1", 10)], None),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 16), ("SRC0", 0), ("VSRC1", 16)], None),
+        ("GLOBAL_STORE_DWORDX4", "ENC_FLAT_GLBL", &[("ADDR", 16), ("DATA", 4), ("SADDR", 0x7D)], None),
+    ];
+    let x = exchange.then_some(LANE_X);
+    prog(&head.into_iter().chain(x).chain(reads).chain(x).chain(tail).collect::<Vec<_>>())
+}
+
+fn x64_lds_meets(code: &[u8]) -> (usize, String) {
+    let t = translate(code, &Options { mode: Mode::Compute(lds_order_cs(64)), wave64: true, split_wave64: true, ..Default::default() }).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+    (t.hlsl.matches("xcl_x_meet();").count(), t.hlsl)
+}
+
+/// The split form's LDS order is kept at run time (`xcl_x_lw`, `emit::x64_lds_order`): each LDS
+/// access of a program that writes LDS has its one conditional meet, which runs only when the
+/// other half may have made a conflicting access since the halves last met (every meet, also an
+/// exchange's, clears the bits); a program without LDS writes has none.
+#[test]
+fn split_wave64_meets_once_per_read_run() {
+    let meets = |l: &[LdsInst]| x64_lds_meets(&prog(l)).0;
+    let (w, r, x) = (LDS_W, LDS_R, LANE_X);
+    let br: LdsInst = ("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0)], None);
+    assert_eq!(x64_lds_meets(&lds_read_run_program(false)).0, 8, "two writes, four reads, two writes");
+    assert_eq!(x64_lds_meets(&lds_read_run_program(true)).0, 8, "the same with two exchanges (they clear the bits at run time)");
+    assert_eq!(meets(&[w, r, r, r, r]), 5);
+    assert_eq!(meets(&[r, r, w]), 3);
+    assert_eq!(meets(&[w, x, r, x, w]), 3);
+    assert_eq!(meets(&[r, br, r]), 0, "no LDS write: nothing to order");
+    let (_, hlsl) = x64_lds_meets(&prog(&[w, x, r]));
+    let meet = &hlsl[hlsl.find("bool xcl_x_meet()").unwrap()..];
+    assert!(meet.contains("xcl_x_lw = 0u;"), "every meet clears the order bits:\n{meet}");
+}
+
+#[test]
+fn split_wave64_reduction_exchange_orders_the_next_lds_access() {
+    let lo: LdsInst = ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 8), ("SRC0", V + 2), ("SRC1", 128 + 32)], None);
+    let hi: LdsInst = ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 9), ("SRC0", V + 2), ("SRC1", 128)], None);
+    let (n, hlsl) = x64_lds_meets(&prog(&[LDS_W, lo, hi, LDS_R]));
+    assert_eq!(hlsl.matches("xcl_x_meet() ?").count(), 4, "one folded exchange and three prelude calls:\n{hlsl}");
+    assert_eq!(hlsl.matches("= xcl_x_rla_uniform(").count(), 0, "the pair was not folded:\n{hlsl}");
+    // the write's and the read's conditional meets; the folded exchange clears `xcl_x_lw`, so
+    // the read's does not run
+    assert_eq!(n, 2, "{hlsl}");
+}
+
+#[test]
+fn split_wave64_reduction32_exchange_orders_the_next_lds_access() {
+    let read_hi: LdsInst = ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 8), ("SRC0", V + 2), ("SRC1", 128 + 32)], None);
+    let reduce: LdsInst = ("V_MIN_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 8), ("VSRC1", 2)], None);
+    let read_lo: LdsInst = ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 12), ("SRC0", V + 2), ("SRC1", 128)], None);
+    let (n, hlsl) = x64_lds_meets(&prog(&[LDS_W, read_hi, reduce, read_lo, LDS_R]));
+    assert_eq!(hlsl.matches("xcl_x_meet() ?").count(), 4, "one folded exchange and three prelude calls:\n{hlsl}");
+    assert_eq!(hlsl.matches("= xcl_x_rla_uniform(").count(), 0, "the 32-bit tail was not folded:\n{hlsl}");
+    assert_eq!(n, 2, "the write's and the read's conditional meets:\n{hlsl}");
+}
+
+#[test]
+fn split_wave64_reduction64_exchange_orders_the_next_lds_access() {
+    let read_hi_lo: LdsInst = ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", V + 2), ("SRC1", 128 + 32)], None);
+    let read_hi_hi: LdsInst = ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 3), ("SRC0", V + 3), ("SRC1", 128 + 32)], None);
+    let reduce: LdsInst = ("V_ADD_F64", "ENC_VOP3", &[("VDST", 2), ("SRC0", 2), ("SRC1", V + 2)], None);
+    let read_lo_lo: LdsInst = ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", V + 2), ("SRC1", 128)], None);
+    let read_lo_hi: LdsInst = ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 3), ("SRC0", V + 3), ("SRC1", 128)], None);
+    let (n, hlsl) = x64_lds_meets(&prog(&[LDS_W, read_hi_lo, read_hi_hi, reduce, read_lo_lo, read_lo_hi, LDS_R]));
+    assert_eq!(hlsl.matches("= xcl_x_meet();").count(), 1, "the 64-bit tail did not fold to one exchange:\n{hlsl}");
+    assert_eq!(hlsl.matches("= xcl_x_rla_uniform(").count(), 0, "the 64-bit tail was not folded:\n{hlsl}");
+    assert_eq!(n, 3, "the write's and the read's conditional meets plus the folded 64-bit exchange:\n{hlsl}");
+}
+
+#[test]
+fn split_wave64_lds_local_mask_is_no_meeting() {
+    let cmp: LdsInst = ("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 0)], None);
+    let bcnt: LdsInst = ("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 9), ("SSRC0", 106)], None);
+    let (n, hlsl) = x64_lds_meets(&prog(&[LDS_W, cmp, LDS_R]));
+    assert!(hlsl.contains("xcl_x_ballot_local(and("), "{hlsl}");
+    assert_eq!(n, 2);
+    let (n, hlsl) = x64_lds_meets(&prog(&[LDS_W, cmp, bcnt, LDS_R]));
+    assert!(hlsl.contains("xcl_x_ballot(and("), "{hlsl}");
+    // (the ballot's exchange clears `xcl_x_lw`: the read's meet does not run)
+    assert_eq!(n, 2);
+}
+
+#[test]
+fn split_wave64_lds_meets_at_loop_head() {
+    let back: LdsInst = ("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0xFFFD)], None);
+    assert_eq!(x64_lds_meets(&prog(&[LDS_R, LDS_R, back])).0, 0, "no LDS write: nothing to order");
+    // the order bits carry around the loop at run time: each access keeps its conditional meet
+    assert_eq!(x64_lds_meets(&prog(&[LDS_W, LDS_R, back])).0, 2);
+}
+
+#[test]
+fn gpu_split_wave64_lds_read_run_follows_instruction_order() {
+    if !gpu_ready() {
+        return;
+    }
+    for (exchange, threads) in [(false, 64usize), (false, 256), (true, 64), (true, 256)] {
+        let p = lds_read_run_program(exchange);
+        let t = translate(&p, &on_gpu(Options { mode: Mode::Compute(lds_order_cs(threads as u32)), wave64: true, ..Default::default() })).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported_why);
+        let dxil = super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{}", t.hlsl));
+        let (groups, base) = (1024usize, 0x100usize);
+        let mut io = vec![0u32; 128];
+        io[0] = base as u32;
+        io[1] = threads.trailing_zeros();
+        let out = runner::dispatch(&dxil, [groups as u32, 1, 1], &io, &vec![0u32; (base + groups * threads * 16) / 4]).unwrap();
+        let mut wrong = Vec::new();
+        for n in 0..groups * threads {
+            let (at, o) = ((base + n * 16) / 4, (n ^ 32) as u32);
+            let want = [0x1000_0000 | o, 0x2000_0000 | o, 0x1000_0000 | o, 0x2000_0000 | o];
+            if out[at..at + 4] != want {
+                wrong.push(format!("group {} thread {}: read {:x?}, not {want:x?}", n / threads, n % threads, &out[at..at + 4]));
+            }
+        }
+        assert!(wrong.is_empty(), "exchange {exchange}, {threads} threads per group: {} of {} threads wrong: {}", wrong.len(), groups * threads, wrong[..wrong.len().min(4)].join("; "));
+    }
+}
+
+#[test]
+fn wave_local_remap_decision_and_console_ids() {
+    use super::{CsInterface, Mode, Options};
+    let store = prog(&[
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 0), ("SADDR", 0x7D)], None),
+    ]);
+    let translate_as = |code: &[u8], threads, tgid, no_remap| {
+        let cs = CsInterface { threads, user_sgprs: 2, tgid, tg_size: false, tid_components: 3 };
+        translate(code, &Options { mode: Mode::Compute(cs), wave64: true, split_wave64: true, no_remap, ..Default::default() }).unwrap()
+    };
+    for (threads, remap, shape, group_id) in [
+        ([128, 1, 1], Some((2, 0)), "numthreads(64, 1, 1)", "gid.x / 2u"),
+        ([8, 16, 1], Some((2, 1)), "numthreads(8, 8, 1)", "gid.y / 2u"),
+        ([256, 1, 1], Some((4, 0)), "numthreads(64, 1, 1)", "gid.x / 4u"),
+    ] {
+        let t = translate_as(&store, threads, [true; 3], false);
+        assert_eq!(t.dispatch_remap, remap, "{threads:?}");
+        assert!(t.hlsl.contains(shape) && t.hlsl.contains(group_id), "{threads:?}");
+        let spin = super::emit::x64_spin_for(64, std::env::var("XCL_WAVE64_SPIN").ok().as_deref());
+        assert!(t.hlsl.contains(&format!("#define XCL_X_SPIN {}\n", spin as u8)), "{threads:?}");
+    }
+    let barrier = prog(&[("S_BARRIER", "ENC_SOPP", &[], None)]);
+    let lds = prog(&[("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)], None)]);
+    for (code, threads) in [(&store[..], [8, 8, 4]), (&store[..], [96, 1, 1]), (&barrier, [128, 1, 1]), (&lds, [128, 1, 1])] {
+        assert_eq!(translate_as(code, threads, [false; 3], false).dispatch_remap, None, "{threads:?}");
+    }
+    let fallback = translate_as(&store, [128, 1, 1], [false; 3], true);
+    assert_eq!(fallback.dispatch_remap, None);
+    assert!(fallback.hlsl.contains("numthreads(128, 1, 1)") && fallback.hlsl.contains("#define XCL_X_SPIN 1\n"));
+}
+
+#[test]
+fn dispatch_thread_limits_seed_compute_exec_for_native_and_remapped_groups() {
+    use super::{CsInterface, Mode, Options};
+    let p = prog(&[
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 0), ("SADDR", 0x7D)], None),
+    ]);
+    let translated = |threads, split_wave64| {
+        translate(
+            &p,
+            &Options {
+                mode: Mode::Compute(CsInterface { threads, user_sgprs: 2, tgid: [true; 3], tg_size: false, tid_components: 3 }),
+                wave64: true,
+                split_wave64,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+
+    // one load of the three counts (`IO_THREAD_LIMIT`), each less 1, and one compare an axis:
+    // no branch around the entry ballot (a split-wave rendezvous stays out of divergent flow)
+    let load = format!("uint3 xcl_tl = io.Load3({}u) - 1u;", super::IO_THREAD_LIMIT[0] * 4);
+    let native = translated([8, 8, 1], false);
+    assert!(native.hlsl.contains(&load), "{}", native.hlsl);
+    assert!(native.hlsl.contains("(all(xcl_gid * uint3(8u, 8u, 1u) + gtid <= xcl_tl))"));
+    assert!(!native.hlsl.contains("WaveActiveAllTrue(xcl_dispatch_limited)"));
+
+    let remapped = translated([128, 1, 1], true);
+    assert_eq!(remapped.dispatch_remap, Some((2, 0)));
+    assert!(remapped.hlsl.contains("uint3 xcl_cg = xcl_gid; xcl_cg.x = xcl_gid.x / 2u;"), "{}", remapped.hlsl);
+    assert!(remapped.hlsl.contains("xcl_x_ballot(all(xcl_cg * uint3(128u, 1u, 1u) + gtid <= xcl_tl))"));
 }
 
 /// What the split wave64 form costs (`cargo test --release -- --ignored bench_split_wave64
@@ -7453,6 +9208,7 @@ fn bench_split_wave64() {
         for threads in [64u32, 256] {
             let mut ms = Vec::new();
             let mut exchanges = 0;
+            let mut spin = false;
             for wave64 in [false, true] {
                 let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
                 let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64, ..Default::default() });
@@ -7460,6 +9216,9 @@ fn bench_split_wave64() {
                 // the loop's exchanges: masks read whole (`x64_masks`: not the v_cndmask
                 // selector, unless `XCL_X64_ALL_MASKS`) and the readfirstlane
                 exchanges = t.hlsl.matches("= xcl_x_ballot(and(").count() + t.hlsl.matches("xcl_x_rla_uniform(").count().saturating_sub(1);
+                if wave64 {
+                    spin = t.hlsl.contains("#define XCL_X_SPIN 1\n");
+                }
                 assert!(t.complete(), "{:?}", t.unsupported_why);
                 let dxil = direct_or(&p, &opt, dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}")));
                 let groups = (1u32 << 18) / threads;
@@ -7473,9 +9232,8 @@ fn bench_split_wave64() {
                 t.sort_by(f64::total_cmp);
                 ms.push(t[t.len() / 2]);
             }
-            // the form `x64_spin` picks: counters for groups of more than one console wave,
-            // and by default for one as well (`XCL_WAVE64_SPIN=0`: a group barrier)
-            let spin = threads > 64 || std::env::var("XCL_WAVE64_SPIN").map_or(true, |v| v.trim() != "0");
+            // Report the emitted hardware-group form: remapping can turn a 256-thread console
+            // group into four independent 64-thread groups, each using the one-wave barrier.
             let form = if runner::split_wave64() { if spin { "split, counter-paired" } else { "split, barrier" } } else { "native" };
             println!(
                 "v_cmp + v_cndmask{}: {exchanges} exchange(s) / iteration, {threads} threads per group, 2^18 threads x {iterations} iterations: wave32 {:.1} ms, wave64 ({form}) {:.1} ms = {:.2}x",
@@ -7510,11 +9268,340 @@ fn gpu_compute_tg_size_counts_a_partial_last_wave() {
         let t = translate(&p, &opt).unwrap();
         assert!(t.complete(), "{:?}", t.unsupported_why);
         // `XCL_DIRECT_DXIL=1`: the direct translator's kernel, which sets up TG_SIZE on its own
+        let remap = if direct_enabled(&opt) { None } else { t.dispatch_remap };
         let dxil = direct_or(&p, &opt, super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{}", t.hlsl)));
-        let mem = runner::dispatch(&dxil, [1, 1, 1], &[0u32; 128], &vec![0xFFFF_FFFFu32; threads as usize]).unwrap();
+        let mem = runner::dispatch_remapped(&dxil, [1, 1, 1], remap, &[0u32; 128], &vec![0xFFFF_FFFFu32; threads as usize]).unwrap();
         let waves = threads.div_ceil(lanes);
         for (k, &got) in mem.iter().take(threads as usize).enumerate() {
             assert_eq!(got, waves | (k as u32 / lanes) << 6, "{threads} threads, wave{lanes}: thread {k}");
+        }
+    }
+}
+
+/// A loop that only ends when its counter wraps to 0, then global_store_dword [v0 * 4], the
+/// counter: the passes a lane ran before the loop was ended.
+fn endless_loop_program() -> Vec<u8> {
+    prog(&[
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 128)], None),
+        ("S_ADD_U32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 10), ("SSRC1", 129)], None),
+        ("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)], None),
+        ("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0xFFFD)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 10)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 0x7D)], None),
+    ])
+}
+
+/// The same loop inside one of three passes: global_store_dword [v0 * 4], the sum of the
+/// inner loop's passes over its three entries.
+fn endless_loop_entered_three_times() -> Vec<u8> {
+    prog(&[
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 11), ("SSRC0", 128)], None),
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 12), ("SSRC0", 128)], None),
+        // the outer loop: three passes
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 128)], None),
+        ("S_ADD_U32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 10), ("SSRC1", 129)], None),
+        ("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)], None),
+        ("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0xFFFD)], None),
+        ("S_ADD_U32", "ENC_SOP2", &[("SDST", 12), ("SSRC0", 12), ("SSRC1", 10)], None),
+        ("S_ADD_U32", "ENC_SOP2", &[("SDST", 11), ("SSRC0", 11), ("SSRC1", 129)], None),
+        ("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 11), ("SSRC1", 131)], None),
+        ("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0xFFF8)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 12)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 0x7D)], None),
+    ])
+}
+
+/// `IO_LOOP_BUDGET`: one thread group's share of `DISPATCH_LOOP_PASSES` – all of it for a
+/// dispatch of one group, less the more groups there are, and never 0 ("not known").
+#[test]
+fn dispatch_loop_budget_shrinks_with_the_groups() {
+    use super::{dispatch_loop_budget as budget, DISPATCH_LOOP_PASSES};
+    assert_eq!(budget([1, 1, 1]) as u64, DISPATCH_LOOP_PASSES);
+    assert_eq!(budget([16, 16, 16]) as u64, DISPATCH_LOOP_PASSES / 4096);
+    // 64 threads a group: 1024 passes a lane
+    assert_eq!(budget([16, 16, 16]) / 64, 1024);
+    // a count of 0 dispatches nothing: as 1
+    assert_eq!(budget([0, 8, 0]), budget([1, 8, 1]));
+    assert_eq!(budget([65_535, 65_535, 65_535]), 1);
+}
+
+/// Only the loops of a compute program count their own passes against the dispatch's share:
+/// the HLSL of every other program (and with it the DXIL cache's key) is as it was.
+#[test]
+fn only_compute_programs_with_a_loop_read_the_dispatch_loop_budget() {
+    let cs = super::CsInterface { threads: [8, 4, 2], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let compute = Options { mode: Mode::Compute(cs), wave64: false, ..Default::default() };
+    let looping = translate(&endless_loop_program(), &compute).unwrap();
+    assert!(looping.complete(), "{:?}", looping.unsupported_why);
+    let read = format!("uint xcl_gb = io.Load({}u); if (xcl_gb != 0u) xcl_cap = clamp(xcl_gb / 64u, 1024u, 1u << 16);", super::IO_LOOP_BUDGET * 4);
+    assert_eq!(looping.hlsl.matches(&read).count(), 1, "{}", looping.hlsl);
+    assert_eq!(looping.hlsl.matches("static uint xcl_cap = 1u << 16;").count(), 1, "{}", looping.hlsl);
+    assert!(looping.hlsl.contains("uint xcl_n1 = xcl_cap;"), "{}", looping.hlsl);
+    assert!(looping.hlsl.contains("if (xcl_n1 == 0u) break; xcl_n1--; if (xcl_budget == 0u) break; xcl_budget--;"), "{}", looping.hlsl);
+    // each loop has a count of its own
+    let nested = translate(&endless_loop_entered_three_times(), &compute).unwrap();
+    assert!(nested.hlsl.contains("uint xcl_n1 = xcl_cap;") && nested.hlsl.contains("uint xcl_n2 = xcl_cap;"), "{}", nested.hlsl);
+    // the same program as a kernel, and a compute program without a loop
+    let kernel = translate(&endless_loop_program(), &Options { wave64: false, ..Default::default() }).unwrap();
+    assert!(kernel.hlsl.contains("xcl_budget--") && !kernel.hlsl.contains("xcl_cap") && !kernel.hlsl.contains("xcl_gb"), "{}", kernel.hlsl);
+    let straight = prog(&[
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 2)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 0x7D)], None),
+    ]);
+    let straight = translate(&straight, &compute).unwrap();
+    assert!(!straight.hlsl.contains("xcl_cap") && !straight.hlsl.contains("xcl_gb") && !straight.hlsl.contains("xcl_budget--"), "{}", straight.hlsl);
+}
+
+/// DXC takes a compute program's loop counts (the GPU test above needs a GPU before it compiles).
+#[test]
+fn compute_loop_counts_compile() {
+    if super::dxc::location().is_err() {
+        return runner::skip_test("no DXC");
+    }
+    let cs = super::CsInterface { threads: [8, 4, 2], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    for wave64 in [false, true] {
+        let compute = Options { mode: Mode::Compute(cs.clone()), wave64, ..Default::default() };
+        for code in [endless_loop_program(), endless_loop_entered_three_times()] {
+            let t = translate(&code, &compute).unwrap();
+            assert!(t.hlsl.contains("xcl_cap;"), "{}", t.hlsl);
+            super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("wave64 {wave64}: {e}\n{}", t.hlsl));
+        }
+    }
+}
+
+/// A compute program's loop that never meets its exit runs the passes its dispatch gives one
+/// entry of a loop: `IO_LOOP_BUDGET` among the group's threads, between 1024 and 65 536 a
+/// lane, the same in every thread (both halves of a split wave64). A dispatch that does not
+/// say (0) leaves it the lane's 65 536. Entered three times the loop runs them three times:
+/// loops inside one another are not cut to one loop's share. The HLSL path: the direct
+/// translator's is `dxil::core_tests::gpu_direct_compute_loop_passes_follow_the_dispatch`.
+#[test]
+fn gpu_compute_loop_passes_follow_the_dispatch() {
+    if !gpu_ready() {
+        return;
+    }
+    let threads = 64u32;
+    let run = |p: &[u8], wave64: bool, slot: u32| -> u32 {
+        let cs = super::CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let opt = on_gpu(Options { mode: Mode::Compute(cs), wave64, ..Default::default() });
+        let t = translate(p, &opt).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported_why);
+        let dxil = super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{}", t.hlsl));
+        let mut io = [0u32; 128];
+        io[super::IO_LOOP_BUDGET] = slot;
+        let mem = runner::dispatch(&dxil, [1, 1, 1], &io, &vec![0xFFFF_FFFFu32; threads as usize]).unwrap();
+        for (k, &got) in mem.iter().take(threads as usize).enumerate() {
+            assert_eq!(got, mem[0], "wave{}, slot {slot}: thread {k}", if wave64 { 64 } else { 32 });
+        }
+        mem[0]
+    };
+    for wave64 in [false, true] {
+        // (the slot, passes): not known; 5000 a lane; shares below and above the bounds
+        for (slot, passes) in [(0u32, 65_536u32), (threads * 5000, 5000), (1, 1024), (u32::MAX, 65_536)] {
+            assert_eq!(run(&endless_loop_program(), wave64, slot), passes, "wave64 {wave64}, slot {slot}");
+        }
+        // three entries of 1024 passes; without a share the first entry spends the lane's
+        // budget (but for the outer loop's own pass) and ends the program
+        assert_eq!(run(&endless_loop_entered_three_times(), wave64, 1), 3 * 1024, "wave64 {wave64}");
+        assert_eq!(run(&endless_loop_entered_three_times(), wave64, 0), 65_535, "wave64 {wave64}");
+    }
+}
+
+/// A dispatch of more groups in X than D3D12 takes, folded into Y (`IO_GROUP_LIMIT`): each of
+/// the console's groups runs once with its own id in X, none past its count; with no count in io
+/// the groups are the dispatch's own (a retail game's 72 512 × 1 × 1 hung the GPU unfolded).
+/// The HLSL path, then the direct translator (`gpu::dxil`, wave32 / wave64 / split wave64) and
+/// its per-lane form (`lower_dxil`): `bind` and `clamp` fold for every translated pipeline.
+#[test]
+fn gpu_compute_folded_dispatch_runs_each_console_group_once() {
+    if !gpu_ready() {
+        return;
+    }
+    // global_store_dword [s2 * 4], s2 (s2: the group id in X after user SGPRs s0, s1)
+    let p = prog(&[
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 2)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 4)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 0x7D)], None),
+    ]);
+    let fold = super::FOLD_X;
+    // each console group once, none past the count; unfolded, the dispatch's own groups
+    let check = |dxil: &[u8], what: &str| {
+        for n in [72_512u32, fold + 1] {
+            let rows = n.div_ceil(fold);
+            let mut io = vec![0u32; 128];
+            io[super::IO_GROUP_LIMIT] = n;
+            let mem = runner::dispatch(dxil, [fold, rows, 1], &io, &vec![0xFFFF_FFFFu32; (fold * rows) as usize]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for (k, &got) in mem.iter().enumerate() {
+                let want = if (k as u32) < n { k as u32 } else { 0xFFFF_FFFF };
+                assert_eq!(got, want, "{what}: {n} groups folded into {fold} x {rows}, group {k}");
+            }
+        }
+        let mem = runner::dispatch(dxil, [100, 1, 1], &[0u32; 128], &vec![0xFFFF_FFFFu32; 128]).unwrap();
+        for (k, &got) in mem.iter().enumerate() {
+            assert_eq!(got, if k < 100 { k as u32 } else { 0xFFFF_FFFF }, "{what}: unfolded group {k}");
+        }
+    };
+    let cs = super::CsInterface { threads: [1, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    // the native wave64 forms need a GPU that runs wave64 (the split form runs anywhere)
+    let wave64_ok = runner::wave64_supported() == Ok(true);
+    for wave64 in [false, true] {
+        let t = translate(&p, &on_gpu(Options { mode: Mode::Compute(cs.clone()), wave64, ..Default::default() })).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported_why);
+        let dxil = super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}
+{}", t.hlsl));
+        check(&dxil, &format!("HLSL, wave64 {wave64}"));
+        if !wave64 || wave64_ok {
+            let dxil = super::lower_dxil::compute_code(&p, &cs, wave64).unwrap();
+            check(&dxil, &format!("per-lane, wave64 {wave64}"));
+        }
+    }
+    for (wave64, split) in [(false, false), (true, false), (true, true)].into_iter().filter(|&(w, s)| !w || s || wave64_ok) {
+        let o = crate::gpu::dxil::kernel::KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
+        let k = crate::gpu::dxil::kernel::translate_compute(&p, o, &cs).unwrap();
+        check(&k.dxil, &format!("direct, wave64 {wave64}, split {split}"));
+    }
+}
+
+/// The HLSL compute prologue leaves the lanes past a dispatch's thread limit
+/// (`IO_THREAD_LIMIT`: one 12-byte load) out of the launch EXEC, by the console's thread of the
+/// lane (the console's group, unfolded, times the group size plus `gtid`, which the split form
+/// and a 2-D group number as their waves arrive): wave32, wave64, the split form, a 2-D group;
+/// a wave left with no thread leaves, from the early-exit-safe barrier too, but not where a
+/// plain group barrier would wait for it. DXC compiles each (when it is there).
+#[test]
+fn compute_prologues_leave_the_lanes_past_a_thread_limit_out_of_exec() {
+    // global_store_dword [((s2 << 3) + v0) * 4], (s2 << 3) + v0
+    let store: [(&str, &str, &[(&str, u64)], Option<u32>); 4] = [
+        ("V_LSHL_ADD_U32", "ENC_VOP3", &[("VDST", 4), ("SRC0", 2), ("SRC1", 131), ("SRC2", 256)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 4)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 0x7D)], None),
+    ];
+    for (wave64, split, threads, with_barrier) in [
+        (false, false, [64, 1, 1], false),
+        (true, false, [64, 1, 1], false),
+        (true, true, [64, 1, 1], false),
+        (true, true, [128, 1, 1], false),
+        (false, false, [8, 8, 1], false),
+        (true, false, [128, 1, 1], true),
+        (false, false, [64, 1, 1], true),
+    ] {
+        let what = format!("wave64 {wave64}, split {split}, {threads:?}, barrier {with_barrier}");
+        let cs = super::CsInterface { threads, user_sgprs: 2, tgid: [true, true, false], tg_size: false, tid_components: 2 };
+        let mut lines = store.to_vec();
+        if with_barrier {
+            lines.insert(0, ("S_BARRIER", "ENC_SOPP", &[], None));
+        }
+        let t = translate(&prog(&lines), &Options { mode: Mode::Compute(cs), wave64, split_wave64: split, ..Default::default() }).unwrap();
+        assert!(t.complete(), "{what}: {:?}", t.unsupported_why);
+        let [x, y, z] = threads;
+        let ballot = if split { "xcl_x_ballot" } else { "ballot" };
+        // (a wave-local remap's hardware groups share their console group: `xcl_cg`)
+        let group = if t.dispatch_remap.is_some() { "xcl_cg" } else { "xcl_gid" };
+        for want in [
+            format!("uint3 xcl_tl = io.Load3({}u) - 1u;", super::IO_THREAD_LIMIT[0] * 4),
+            format!("uint2 e0 = {ballot}(all({group} * uint3({x}u, {y}u, {z}u) + gtid <= xcl_tl));"),
+        ] {
+            assert!(t.hlsl.contains(&want), "{what}: no {want}\n{}", t.hlsl);
+        }
+        let leaves = t.hlsl.lines().find(|l| l.contains("if ((exec_lo | exec_hi) == 0u)")).map(str::trim);
+        let safe = t.hlsl.contains("xcl_s_barrier();");
+        if with_barrier && !safe {
+            // `XCL_SAFE_BARRIER=0`: the plain group barrier, which a wave that left would hang
+            assert_eq!(leaves, None, "{what}\n{}", t.hlsl);
+        } else {
+            let want = if safe { "if ((exec_lo | exec_hi) == 0u) { xcl_s_barrier_exit(); return; }" } else { "if ((exec_lo | exec_hi) == 0u) { return; }" };
+            assert_eq!(leaves, Some(want), "{what}\n{}", t.hlsl);
+        }
+        if super::dxc::location().is_ok() {
+            super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{what}: {e}\n{}", t.hlsl));
+        }
+    }
+}
+
+/// The code of a `lower::tests` program.
+fn code_of(lines: &[super::lower::tests::I]) -> Vec<u8> {
+    lines.iter().flat_map(super::lower::tests::encode_line).collect()
+}
+
+/// The lanes past a dispatch's thread limit (`IO_THREAD_LIMIT`) run as threads the console never
+/// started, in every form a compute program takes: the HLSL path (wave32, wave64, split wave64),
+/// the direct translator (`gpu::dxil`: the same three) and its per-lane form (`lower_dxil`). Each
+/// thread stores its index; only those below the limit are written: in the last console wave of
+/// a group and in the upper half of a wave64, folded into Y, in Y of 8 x 8 groups and in X and Y;
+/// a limit of 0 limits nothing. EXEC (`s_bcnt1`) counts only the threads below the limit.
+#[test]
+fn gpu_compute_thread_limits_leave_the_lanes_past_them_out() {
+    use super::lower::tests::{decode, thread_index_program, I};
+    use super::{CsInterface, FOLD_X, IO_GROUP_LIMIT, IO_THREAD_LIMIT};
+    use crate::gpu::dxil::kernel::{translate_compute, KernelOptions};
+    const NONE: u32 = 0xFFFF_FFFF;
+    if runner::adapter().is_err() || runner::wave32_supported() != Ok(true) || super::dxc::location().is_err() {
+        return runner::skip_test(if super::dxc::location().is_err() { "no DXC" } else { "no GPU" });
+    }
+    let w64 = runner::wave64_supported() == Ok(true);
+    // (name, wave64, the form's DXIL for a program and its group), on this adapter
+    type Form = (&'static str, bool, fn(&[I], &CsInterface) -> Vec<u8>);
+    let mut forms: Vec<Form> = vec![
+        ("HLSL wave32", false, |l, cs| super::dxc::compile(&translate(&code_of(l), &Options { mode: Mode::Compute(cs.clone()), wave64: false, ..Default::default() }).unwrap().hlsl, "main", "cs_6_6", &[]).unwrap()),
+        ("HLSL split wave64", true, |l, cs| super::dxc::compile(&translate(&code_of(l), &Options { mode: Mode::Compute(cs.clone()), wave64: true, split_wave64: true, ..Default::default() }).unwrap().hlsl, "main", "cs_6_6", &[]).unwrap()),
+        ("direct wave32", false, |l, cs| translate_compute(&code_of(l), KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 }, cs).unwrap().dxil),
+        ("direct split wave64", true, |l, cs| translate_compute(&code_of(l), KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 }, cs).unwrap().dxil),
+        ("per-lane wave32", false, |l, cs| super::lower_dxil::compute_code(&code_of(l), cs, false).unwrap()),
+        ("per-lane split wave64", true, |l, cs| super::lower_dxil::compute_split(&decode(l), cs).unwrap()),
+    ];
+    if w64 {
+        forms.push(("HLSL wave64", true, |l, cs| super::dxc::compile(&translate(&code_of(l), &Options { mode: Mode::Compute(cs.clone()), wave64: true, ..Default::default() }).unwrap().hlsl, "main", "cs_6_6", &[]).unwrap()));
+        forms.push(("direct wave64", true, |l, cs| translate_compute(&code_of(l), KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 }, cs).unwrap().dxil));
+        forms.push(("per-lane wave64", true, |l, cs| super::lower_dxil::compute_code(&code_of(l), cs, true).unwrap()));
+    }
+    let cs = |threads: [u32; 3], y: bool| CsInterface { threads, user_sgprs: 2, tgid: [true, y, false], tg_size: false, tid_components: if y { 2 } else { 1 } };
+    let io = |x: u32, y: u32, folded: u32| {
+        let mut io = vec![0u32; 128];
+        (io[IO_THREAD_LIMIT[0]], io[IO_THREAD_LIMIT[1]], io[IO_GROUP_LIMIT]) = (x, y, folded);
+        io
+    };
+    for (name, wave64, build) in forms {
+        let lanes = if wave64 { 64 } else { 32 };
+        // 64 threads a group, 4 groups: thread indices, then EXEC's count
+        let index = build(&thread_index_program(6, None, None), &cs([64, 1, 1], false));
+        let count = build(&thread_index_program(6, None, Some(wave64)), &cs([64, 1, 1], false));
+        for l in [3 * 64 + 40, 3 * 64 + 20, 0] {
+            let mem = runner::dispatch(&index, [4, 1, 1], &io(l, 0, 0), &[NONE; 256]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            for (k, &got) in mem.iter().enumerate() {
+                assert_eq!(got, if l == 0 || (k as u32) < l { k as u32 } else { NONE }, "{name}, limit {l}: thread {k}");
+            }
+            let mem = runner::dispatch(&count, [4, 1, 1], &io(l, 0, 0), &[NONE; 256]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            for (k, &got) in mem.iter().enumerate() {
+                let first = k as u32 / lanes * lanes;
+                let n = if l == 0 { lanes } else { l.saturating_sub(first).min(lanes) };
+                assert_eq!(got, if l == 0 || (k as u32) < l { n } else { NONE }, "{name}, limit {l}: thread {k}'s EXEC");
+            }
+        }
+        // 65 537 console groups of 4 threads folded into 65 535 x 2, the last one ending at its
+        // fourth thread
+        let folded = build(&thread_index_program(2, None, None), &cs([4, 1, 1], false));
+        let (n, l) = (FOLD_X + 2, 4 * (FOLD_X + 1) + 3);
+        let mem = runner::dispatch(&folded, [FOLD_X, 2, 1], &io(l, 0, n), &vec![NONE; 4 * 2 * FOLD_X as usize]).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (k, &got) in mem.iter().enumerate() {
+            assert_eq!(got, if (k as u32) < l { k as u32 } else { NONE }, "{name}, folded: thread {k}");
+        }
+        // 2 x 2 groups of 8 x 8, limits in Y and in X and Y
+        let rows = build(&thread_index_program(3, Some(2), None), &cs([8, 8, 1], true));
+        for (lx, ly) in [(0, 13), (11, 13), (0, 0)] {
+            let mem = runner::dispatch(&rows, [2, 2, 1], &io(lx, ly, 0), &[NONE; 256]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            for (k, &got) in mem.iter().enumerate() {
+                let (x, y) = (k as u32 % 16, k as u32 / 16);
+                let ran = (lx == 0 || x < lx) && (ly == 0 || y < ly);
+                assert_eq!(got, if ran { k as u32 } else { NONE }, "{name}, limit {lx} x {ly}: thread ({x}, {y})");
+            }
         }
     }
 }
@@ -8333,6 +10420,46 @@ fn ps_interp_p0_preserves_bits_and_p2_converts_to_float() {
     }
 }
 
+/// The ancillary VGPR (SPI_PS_INPUT_ENA bit 13) holds the sample index in [11:8];
+/// POS_FIXED_PT (bit 15) the integer pixel x in [15:0] and y in [31:16]. Each starts from its
+/// SV_ value, and SV_SampleIndex (which makes the PC PS run per sample) is declared only when
+/// the console's input signature has it.
+#[test]
+fn ps_ancillary_and_pos_fixed_vgprs() {
+    use super::PsInterface;
+    let ps = |ena: u32, inputs: Vec<crate::gpu::dxbc::SigElement>, src: u64| {
+        let code = prog(&[
+            ("V_BFE_U32", "ENC_VOP3", &[("VDST", 3), ("SRC0", V + src), ("SRC1", 136), ("SRC2", 132)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 1), ("VSRC0", 3), ("DONE", 1), ("VM", 1)], None),
+        ]);
+        let psi = PsInterface { inputs, outputs: vec![el("SV_Target", 0, 64, 1, 0, 0xF)], input_ena: ena, attrs: None };
+        let pt = translate(&code, &Options { mode: Mode::Pixel(psi), wave64: true, ..Default::default() }).unwrap();
+        assert!(pt.complete(), "{:?}\n{}", pt.unsupported_why, pt.hlsl);
+        if super::dxc::location().is_ok() {
+            super::dxc::compile(&pt.hlsl, "main", "ps_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{}", pt.hlsl));
+        }
+        pt.hlsl
+    };
+    // sample index (and render-target array index) in the ancillary VGPR v2
+    let h = ps(0x2002, vec![el("SV_SampleIndex", 0, 10, 1, 0, 1)], 2);
+    assert!(h.contains("uint xcl_si : SV_SampleIndex;") && !h.contains("uint v2 = 0u;"), "{h}");
+    assert!(h.contains("uint v2 = ((xi.xcl_si & 0xFu) << 8);"), "{h}");
+    // SV_RenderTargetArrayIndex links to an output of the stage before, which the translated
+    // VS / GS do not write (`ranked` drops it): it stays undeclared, its bits 0
+    let h = ps(0x2002, vec![el("SV_SampleIndex", 0, 10, 1, 0, 1), el("SV_RenderTargetArrayIndex", 0, 4, 1, 1, 1)], 2);
+    assert!(h.contains("uint v2 = ((xi.xcl_si & 0xFu) << 8);") && !h.contains("SV_RenderTargetArrayIndex"), "{h}");
+    // the ancillary VGPR without either in the signature: no per-sample PS
+    let h = ps(0x2002, vec![], 2);
+    assert!(h.contains("uint v2 = 0u;") && !h.contains("SV_SampleIndex"), "{h}");
+    // POS_FIXED_PT in v2, from SV_Position
+    let h = ps(0x8002, vec![], 2);
+    assert!(h.contains("uint v2 = ((uint)xi.xcl_pos.x & 0xFFFFu) | ((uint)xi.xcl_pos.y << 16);"), "{h}");
+    // neither: the interface and start values are those of before
+    let h = ps(0x0302, vec![el("SV_Position", 0, 1, 3, 0, 0xF)], 2);
+    assert!(h.contains("struct XclIn {\n    float4 xcl_pos : SV_Position;\n};\nstruct XclOut {\n    uint4 t0 : SV_Target0;\n};\n"), "{h}");
+    assert!(h.contains("uint v2 = asuint(xi.xcl_pos.x);") && h.contains("uint v3 = asuint(xi.xcl_pos.y);") && h.contains("uint v0 = 0u;"), "{h}");
+}
+
 #[test]
 fn gpu_ds_swizzle_and_bpermute_zero_inactive_lanes() {
     let run_case = |wave64: bool, split_wave64: bool| {
@@ -8387,6 +10514,113 @@ fn gpu_ds_swizzle_and_bpermute_zero_inactive_lanes() {
     if gpu_ready() {
         run_case(true, true);
     }
+}
+
+/// `ds_permute_b32` as RDNA2 hardware runs it (measured in native wave64 and wave32 on an RDNA2
+/// gfx1036, and in #925): each active lane sends DATA0 to lane `((ADDR + offset) >> 2) & 31` of
+/// its own 32-lane half; of several senders the highest lane wins, an active lane no one sends
+/// to gets 0, inactive lanes neither send nor receive.
+fn ds_permute_reference(lanes: usize, exec: u64, addr: &[u32], offset: u32, data: &[u32], old: u32) -> Vec<u32> {
+    let mut tmp = vec![0u32; lanes];
+    for i in 0..lanes {
+        if exec >> i & 1 == 1 {
+            tmp[(i & 32) | (addr[i].wrapping_add(offset) >> 2) as usize & 31] = data[i];
+        }
+    }
+    (0..lanes).map(|i| if exec >> i & 1 == 1 { tmp[i] } else { old }).collect()
+}
+
+/// The reference model itself, on values read from RDNA2 hardware (gfx1036, native wave64):
+/// a reversal and a cross-half address stay in each 32-lane half, and `ADDR = 4 * lane + 2`
+/// with offset 2 moves each lane on by one (an address and offset shifted apart would give
+/// the identity).
+#[test]
+fn ds_permute_reference_matches_rdna2_values() {
+    let data: Vec<u32> = (0..64).map(|l| 0x1000 + l).collect();
+    let rev: Vec<u32> = (0..64).map(|l| 4 * (63 - l)).collect();
+    let r = ds_permute_reference(64, u64::MAX, &rev, 0, &data, 0);
+    assert_eq!((r[0], r[31], r[32], r[63]), (0x101F, 0x1000, 0x103F, 0x1020));
+    let cross: Vec<u32> = (0..64).map(|l| 4 * ((l + 32) % 64)).collect();
+    assert_eq!(ds_permute_reference(64, u64::MAX, &cross, 0, &data, 0), data);
+    let a: Vec<u32> = (0..64).map(|l| 4 * l + 2).collect();
+    let r = ds_permute_reference(64, u64::MAX, &a, 2, &data, 0);
+    assert_eq!((r[0], r[31], r[32], r[63]), (0x101F, 0x101E, 0x103F, 0x103E));
+}
+
+#[test]
+fn gpu_ds_permute_b32() {
+    let run_case = |wave64: bool, split_wave64: bool| {
+        let lanes = if wave64 { 64 } else { 32 };
+        let exec: u64 = if wave64 { 0xF0F0_FF0F_7777_FFFE } else { 0x7777_FFFE };
+        let mut insns: Vec<(&str, &str, &[(&str, u64)], Option<u32>)> = vec![("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 255)], Some(exec as u32))];
+        if wave64 {
+            insns.push(("S_MOV_B32", "ENC_SOP1", &[("SDST", 127), ("SSRC0", 255)], Some((exec >> 32) as u32)));
+        }
+        insns.extend_from_slice(&[
+            // reversal: within each 32-lane half in wave64, not across them
+            ("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 10), ("ADDR", 1), ("DATA0", 0)], None),
+            // two senders per lane (the higher wins), the upper lanes get nothing; high address bits ignored
+            ("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 11), ("ADDR", 2), ("DATA0", 0)], None),
+            // the offset field moves every lane on by two, wrapping in its half
+            ("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 12), ("ADDR", 3), ("DATA0", 0), ("OFFSET0", 8)], None),
+            // offset 128 = 32 lanes: the identity, it does not move a lane to the other half
+            ("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 13), ("ADDR", 3), ("DATA0", 0), ("OFFSET0", 128)], None),
+            // address and offset are added before the shift: 4 * lane + 2 with offset 2 moves on by one
+            ("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 14), ("ADDR", 4), ("DATA0", 0), ("OFFSET0", 2)], None),
+        ]);
+        let code = prog(&insns);
+        let t = translate(&code, &Options { wave64, split_wave64, ..Default::default() }).unwrap();
+        assert!(t.complete(), "{:?}\n{}", t.unsupported_why, t.hlsl);
+        let dxil = super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{}", t.hlsl));
+        let mut st = KernelState::default();
+        let (mut data, mut a1, mut a2, mut a3, mut a4) = (vec![], vec![], vec![], vec![], vec![]);
+        for l in 0..lanes {
+            data.push(0x1000 + l as u32);
+            a1.push(4 * (lanes - 1 - l) as u32);
+            a2.push(4 * (l / 2) as u32 + 0x0001_0000);
+            a3.push(4 * l as u32);
+            a4.push(4 * l as u32 + 2);
+        }
+        for (l, r) in st.vgpr.iter_mut().take(lanes).enumerate() {
+            (r[0], r[1], r[2], r[3], r[4]) = (data[l], a1[l], a2[l], a3[l], a4[l]);
+            for dst in 10..=14 {
+                r[dst] = 0xCAFE_BABE;
+            }
+        }
+        let r = runner::run(&dxil, &st, &[]).unwrap();
+        let want = [
+            ds_permute_reference(lanes, exec, &a1, 0, &data, 0xCAFE_BABE),
+            ds_permute_reference(lanes, exec, &a2, 0, &data, 0xCAFE_BABE),
+            ds_permute_reference(lanes, exec, &a3, 8, &data, 0xCAFE_BABE),
+            ds_permute_reference(lanes, exec, &a3, 128, &data, 0xCAFE_BABE),
+            ds_permute_reference(lanes, exec, &a4, 2, &data, 0xCAFE_BABE),
+        ];
+        for l in 0..lanes {
+            for (k, w) in want.iter().enumerate() {
+                assert_eq!(r.vgpr[l][10 + k], w[l], "wave{lanes} split={split_wave64} lane {l}: v{}", 10 + k);
+            }
+        }
+    };
+    for wave64 in gpu_waves() {
+        run_case(wave64, false);
+    }
+    if gpu_ready() {
+        run_case(true, true);
+    }
+}
+
+/// `ds_permute_b32` is refused in a wave64 VS / PS that may run in 32-lane waves (lanes 32..63
+/// of the console wave do not exist there), and translated in compute.
+#[test]
+fn ds_permute_b32_refused_where_upper_lanes_do_not_exist() {
+    let code = prog(&[("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 10), ("ADDR", 1), ("DATA0", 0)], None)]);
+    let ps = Mode::Pixel(super::PsInterface { inputs: vec![], outputs: vec![], input_ena: 0x7F, attrs: None });
+    let t = translate(&code, &Options { mode: ps.clone(), wave64: true, split_wave64: true, ..Default::default() }).unwrap();
+    assert_eq!(t.unsupported.get("ds_permute_b32"), Some(&1), "{:?}", t.unsupported);
+    let t = translate(&code, &Options { mode: ps, wave64: true, split_wave64: false, ..Default::default() }).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+    let t = translate(&code, &Options { wave64: true, split_wave64: true, ..Default::default() }).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
 }
 
 #[test]
@@ -8632,6 +10866,51 @@ fn gpu_fmt_encode_direct_dxil_int_sat_and_f16_rtz() {
         assert_eq!(r.mem[0x228 / 4], 0x8000_0000, "{backend}: 16_16_FLOAT subnormal RTZ / -0.0");
         assert_eq!(r.mem[0x22C / 4], 0x3DF | (0x7C0 << 10) | (0x7BF << 21), "{backend}: 11_11_10_FLOAT overflow + inf");
         assert_eq!(r.mem[0x230 / 4], 0x3F0 | (0x3C0 << 21), "{backend}: 11_11_10_FLOAT NaN / neg / RTZ");
+    }
+}
+
+/// The 2-bit component of a 2_10_10_10_SNORM format store is ±1 from a magnitude of 0.5 up and 0
+/// below; RDNA2 does not round it to nearest even (AnyPS5#25877, a store sweep of 75 formats on
+/// gfx1036: only this component differs). 12 lanes store x = 0.5, y = 0.25, z = -0.75 and their own w;
+/// the f32 neighbours just below ±0.5 (0x3effffff, 0xbeffffff) store 0, which `floor(|x| + 0.5)`
+/// misses: 0.49999997 + 0.5 rounds to 1.0 in f32.
+#[test]
+fn gpu_buffer_store_two_bit_snorm_rounds_half_away() {
+    if !gpu_ready() {
+        return;
+    }
+    let ident = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let code = prog(&[
+        ("BUFFER_STORE_FORMAT_XYZW", "ENC_MUBUF", &[("VDATA", 4), ("VADDR", 1), ("SRSRC", 3), ("SOFFSET", 128), ("OFFEN", 1)], None),
+    ]);
+    // (w, packed word): x, y, z are 10-bit at 0 / 10 / 20, w 2-bit at 30
+    let cases: [(f32, u32); 12] = [
+        (0.5, 0x6812_0100),
+        (-0.5, 0xE812_0100),
+        (0.49, 0x2812_0100),
+        (-0.75, 0xE812_0100),
+        (1.0, 0x6812_0100),
+        (-1.0, 0xE812_0100),
+        (0.499_999_9, 0x2812_0100),
+        (0.500_000_1, 0x6812_0100),
+        (f32::from_bits(0x3EFF_FFFF), 0x2812_0100),
+        (f32::from_bits(0xBEFF_FFFF), 0x2812_0100),
+        (f32::from_bits(0x3F00_0000), 0x6812_0100),
+        (f32::from_bits(0xBF00_0000), 0xE812_0100),
+    ];
+    let mut st = KernelState::default();
+    st.sgpr[12..16].copy_from_slice(&[0x100, 0, 0x100, ident | 51 << 12]); // 2_10_10_10_SNORM
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        r[1] = 4 * (l % cases.len()) as u32;
+        r[4] = f(0.5);
+        r[5] = f(0.25);
+        r[6] = f(-0.75);
+        r[7] = f(cases[l % cases.len()].0);
+    }
+    let mem = vec![0u32; 512];
+    let r = runner::run_code(&code, &st, &mem).unwrap();
+    for (k, &(w, want)) in cases.iter().enumerate() {
+        assert_eq!(r.mem[0x100 / 4 + k], want, "w = {w}: {:#010x}, want {want:#010x}", r.mem[0x100 / 4 + k]);
     }
 }
 
@@ -8959,6 +11238,118 @@ fn gpu_safe_s_barrier_multi_warp_and_early_endpgm() {
     for tid in 64..128usize {
         assert_eq!(out[(base + tid * 4) / 4], 0, "tid={tid}: exited wave must not store");
     }
+}
+
+/// `XCL_SAMPLE_BARRIER=<folder>` (a title's dumped shaders, `<data>\shaders`, or a part of them;
+/// `XCL_DIRECT_DXIL=1` as its runs have it): every compute and mesh program there with
+/// `s_barrier` in a thread group of several 32-lane hardware waves is refused by the direct
+/// translator for that reason, and translates completely on the HLSL path with 16 memory windows
+/// from the descriptor heap in the split form, which DXC compiles. The direct translator leaves
+/// those programs to the HLSL path's bounded barrier (`dxil::lower`'s s_barrier): one the HLSL
+/// path could not translate would lose its draws or dispatches altogether.
+#[test]
+#[ignore]
+fn programs_left_to_the_hlsl_path_for_their_barrier_translate_and_compile() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let Some(dir) = std::env::var_os("XCL_SAMPLE_BARRIER") else { return };
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut todo = vec![std::path::PathBuf::from(dir)];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if p.extension().is_some_and(|x| x == "bin") && !p.to_string_lossy().contains(".fssm") {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    const REFUSAL: &str = "s_barrier in a group of several hardware waves";
+    let windows = super::HEAP_WINDOWS | 16;
+    let next = AtomicUsize::new(0);
+    // programs with the barrier in a group of several waves, of them refused by the direct
+    // translator for it, complete on the HLSL path, compiled by DXC
+    let (n, refused, complete, compiled) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..super::dxc::compile_threads() {
+            s.spawn(|| loop {
+                let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                let blob = std::fs::read(path).unwrap();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let Some(sh) = crate::gpu::xbox::parse(&blob) else { continue };
+                for f in &sh.fssm {
+                    let Some(mode) = super::interface(&blob, &sh, f) else { continue };
+                    let threads = match &mode {
+                        Mode::Compute(cs) => cs.threads.iter().product::<u32>(),
+                        Mode::Mesh(ms) => ms.threads,
+                        _ => continue,
+                    };
+                    let Some(p) = f.programs.first() else { continue };
+                    let code = &f.data[p.offset..p.offset + p.len];
+                    let has_barrier = {
+                        let mut off = 0;
+                        let mut found = false;
+                        while off + 4 <= code.len() {
+                            let Ok(d) = crate::gpu::rdna2::decode(&code[off..], off as u64) else { break };
+                            found |= d.inst.name == "S_BARRIER";
+                            off += d.len;
+                        }
+                        found
+                    };
+                    if !has_barrier || threads <= 32 {
+                        continue;
+                    }
+                    n.fetch_add(1, Ordering::Relaxed);
+                    let wave64 = super::fssm_wave64(f, code);
+                    let o = crate::gpu::dxil::kernel::KernelOptions { wave64, split: wave64, mem_windows: windows, sampler_base: 0 };
+                    let direct = match &mode {
+                        Mode::Compute(cs) => crate::gpu::dxil::kernel::translate_compute(code, o, cs).map(|_| ()),
+                        Mode::Mesh(ms) => crate::gpu::dxil::kernel::translate_mesh(code, o, ms).map(|_| ()),
+                        _ => unreachable!(),
+                    };
+                    match direct {
+                        Err(e) if e.contains(REFUSAL) => {
+                            refused.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => failures.lock().unwrap().push(format!("{name}: the direct translator fails otherwise: {}", e.lines().next().unwrap_or(""))),
+                        Ok(()) => failures.lock().unwrap().push(format!("{name}: the direct translator took it ({threads} threads)")),
+                    }
+                    let opt = Options { mode: mode.clone(), wave64, split_wave64: true, mem_windows: windows, ..Default::default() };
+                    let t = match translate(code, &opt) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            failures.lock().unwrap().push(format!("{name}: HLSL path: {e}"));
+                            continue;
+                        }
+                    };
+                    if !t.complete() {
+                        failures.lock().unwrap().push(format!("{name}: HLSL path incomplete: {:?} {:?}", t.unsupported, t.unsupported_why));
+                        continue;
+                    }
+                    complete.fetch_add(1, Ordering::Relaxed);
+                    if !t.hlsl.contains("xcl_s_barrier();") {
+                        failures.lock().unwrap().push(format!("{name}: the HLSL has no bounded barrier"));
+                    }
+                    match super::dxc::compile_cached(&t.hlsl, "main", "cs_6_6") {
+                        Ok(_) => {
+                            compiled.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => failures.lock().unwrap().push(format!("{name}: DXC: {}", e.lines().find(|l| l.contains("error")).unwrap_or(e.lines().next().unwrap_or("")))),
+                    }
+                }
+            });
+        }
+    });
+    let (n, refused, complete, compiled) = (n.into_inner(), refused.into_inner(), complete.into_inner(), compiled.into_inner());
+    let failures = failures.into_inner().unwrap();
+    println!("barrier programs in groups of several waves: {n}; refused by the direct translator for the barrier: {refused}; complete on the HLSL path: {complete}; compiled: {compiled}");
+    for f in failures.iter().take(40) {
+        println!("  {f}");
+    }
+    assert!(failures.is_empty(), "{} of {n} programs", failures.len());
 }
 
 #[test]
@@ -9324,6 +11715,151 @@ fn jumps_to_outer_loop_heads_are_structured() {
     assert!(structured >= 100 && entered > 20, "{structured} structured, {entered} jumps into loops");
 }
 
+/// Compute shaders only declare `globallycoherent` on their flat memory windows (`mem`, `mem1`…
+/// and `XCL_HEAP_WINDOWS` heap views) when the program uses cross-workgroup coherence: memory
+/// atomics, `GLC`/`DLC`/`SLC` memory ops, or cache invalidations. Both the HLSL and direct DXIL
+/// backends follow the same predicate.
+#[test]
+fn compute_globallycoherent_only_when_needed() {
+    let cs = super::CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let enc = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
+    let prog = |insts: &[(&str, &str, &[(&str, u64)])]| {
+        let mut c = Vec::new();
+        for &(n, e, f) in insts {
+            c.extend(enc(n, e, f));
+        }
+        c.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+        c
+    };
+
+    // Plain compute: SMEM + MUBUF load/store + LDS + s_barrier, no GLC/DLC/SLC/atomics/inv.
+    let plain = prog(&[
+        ("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]),
+        ("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 1), ("ADDR", 0), ("SADDR", 0)]),
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 0), ("DATA0", 1)]),
+        ("S_BARRIER", "ENC_SOPP", &[]),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 1), ("SADDR", 0)]),
+    ]);
+
+    let coherent_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("smem glc", prog(&[("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125), ("GLC", 1)])])),
+        ("smem dlc", prog(&[("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125), ("DLC", 1)])])),
+        ("mubuf glc", prog(&[("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 1), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128), ("GLC", 1)])])),
+        ("global dlc", prog(&[("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 1), ("ADDR", 0), ("SADDR", 0), ("DLC", 1)])])),
+        ("mubuf slc", prog(&[("BUFFER_STORE_DWORD", "ENC_MUBUF", &[("VDATA", 1), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128), ("SLC", 1)])])),
+        ("buffer_atomic", prog(&[("BUFFER_ATOMIC_ADD", "ENC_MUBUF", &[("VDATA", 1), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128)])])),
+        ("global_atomic", prog(&[("GLOBAL_ATOMIC_ADD", "ENC_FLAT_GLBL", &[("VDST", 1), ("ADDR", 0), ("DATA", 2), ("SADDR", 0)])])),
+        ("flat_atomic", prog(&[("FLAT_ATOMIC_ADD", "ENC_FLAT", &[("VDST", 1), ("ADDR", 2), ("DATA", 4)])])),
+        ("s_dcache_inv", prog(&[("S_DCACHE_INV", "ENC_SMEM", &[])])),
+        ("s_gl1_inv", prog(&[("S_GL1_INV", "ENC_SMEM", &[])])),
+        ("buffer_gl0_inv", prog(&[("BUFFER_GL0_INV", "ENC_MUBUF", &[])])),
+        ("buffer_gl1_inv", prog(&[("BUFFER_GL1_INV", "ENC_MUBUF", &[])])),
+    ];
+
+    for (windows, heap) in [(1u32, false), (2, false), (2, true)] {
+        let opt = Options { mode: Mode::Compute(cs.clone()), wave64: false, mem_windows: windows, heap_windows: heap, ..Default::default() };
+        let t = translate(&plain, &opt).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported_why);
+        assert!(!t.hlsl.contains("globallycoherent"), "plain CS (windows={windows}, heap={heap}) must not emit globallycoherent:\n{}", t.hlsl);
+
+        for (label, code) in &coherent_cases {
+            let t = translate(code, &opt).unwrap();
+            assert!(t.complete(), "{label}: {:?}", t.unsupported_why);
+            assert!(t.hlsl.contains("globallycoherent"), "{label} (windows={windows}, heap={heap}) must emit globallycoherent");
+            if heap {
+                assert!(t.hlsl.contains("#define XCL_MW globallycoherent RWByteAddressBuffer"), "{label}: heap window accessor must be globallycoherent");
+            }
+        }
+    }
+
+    // Kernel mode stays non-coherent even with atomics.
+    let k = translate(&coherent_cases[6].1, &Options { mode: Mode::Kernel, wave64: false, ..Default::default() }).unwrap();
+    assert!(!k.hlsl.contains("globallycoherent"), "kernel mode must not emit globallycoherent");
+
+    // Direct DXIL backend: check the IsGloballyCoherent bit (0x4000) in annotateHandle properties
+    // (RAW_BUFFER=11 | IsUAV=0x1000 = 4107 vs RAW_BUFFER=11 | IsUAV=0x1000 | IsGloballyCoherent=0x4000 = 20491).
+    // (the plain program in a group of one 32-lane wave: its s_barrier in a group of several
+    // hardware waves is left to the HLSL path)
+    let one_wave = super::CsInterface { threads: [32, 1, 1], ..cs.clone() };
+    for mw in [1u32, super::HEAP_WINDOWS | 2] {
+        let o = crate::gpu::dxil::kernel::KernelOptions { wave64: false, split: false, mem_windows: mw, sampler_base: 0 };
+        let plain_k = crate::gpu::dxil::kernel::translate_compute(&plain, o, &one_wave).unwrap();
+        let coh_k = crate::gpu::dxil::kernel::translate_compute(&coherent_cases[6].1, o, &cs).unwrap();
+        if super::dxc::location().is_ok() {
+            let plain_dis = crate::gpu::dxil::validate::disassemble(&plain_k.dxil).unwrap();
+            let coh_dis = crate::gpu::dxil::validate::disassemble(&coh_k.dxil).unwrap();
+            assert!(!plain_dis.contains("i32 20491"), "direct DXIL plain CS (mw={mw:#x}) must not set IsGloballyCoherent:\n{plain_dis}");
+            assert!(coh_dis.contains("i32 20491"), "direct DXIL atomic CS (mw={mw:#x}) must set IsGloballyCoherent:\n{coh_dis}");
+        }
+    }
+}
+
+/// Real GPU check of both non-coherent (cached) and coherent (cross-workgroup atomic + GLC)
+/// compute shaders across HLSL and direct DXIL.
+#[test]
+fn gpu_compute_coherent_and_cached_loads() {
+    if !gpu_ready() {
+        return;
+    }
+    let cs = super::CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+    let enc = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
+
+    // 1. Plain cached compute: each thread reads a uniform dword via SMEM (s[0:1] = 0x100) and
+    //    writes (val + group_id * 32 + tid) to mem[0x200 + (group_id * 32 + tid) * 4].
+    let mut plain = Vec::new();
+    plain.extend(enc("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 4), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]));
+    plain.extend(enc("S_LSHL_B32", "ENC_SOP2", &[("SDST", 3), ("SSRC0", 2), ("SSRC1", 133)])); // s3 = tgid * 32
+    plain.extend(enc("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 3), ("VSRC1", 0)])); // v1 = tgid * 32 + v0
+    plain.extend(enc("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 4), ("VSRC1", 1)])); // v2 = mem[0x100] + idx
+    plain.extend(enc("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 130), ("VSRC1", 1)])); // v3 = idx * 4
+    plain.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 128)]));
+    plain.extend(enc("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 3), ("DATA", 2), ("SADDR", 0x7D), ("OFFSET", 0x200)]));
+    plain.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+    let t_plain = translate(&plain, &Options { mode: Mode::Compute(cs.clone()), wave64: false, ..Default::default() }).unwrap();
+    assert!(t_plain.complete(), "{:?}", t_plain.unsupported_why);
+    assert!(!t_plain.hlsl.contains("globallycoherent"));
+    let dxil_plain_hlsl = super::dxc::compile(&t_plain.hlsl, "main", "cs_6_6", &[]).unwrap();
+    let dxil_plain_direct = crate::gpu::dxil::kernel::translate_compute(&plain, crate::gpu::dxil::kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 }, &cs).unwrap().dxil;
+
+    let mut io = vec![0u32; super::KERNEL_SGPRS];
+    io[0] = 0x100;
+    let mut mem = vec![0u32; 0x400 / 4];
+    mem[0x100 / 4] = 0x1234_0000;
+    for (tag, dxil) in [("hlsl", &dxil_plain_hlsl), ("direct", &dxil_plain_direct)] {
+        let out = runner::dispatch(dxil, [4, 1, 1], &io, &mem).unwrap();
+        for idx in 0..128usize {
+            assert_eq!(out[(0x200 + idx * 4) / 4], 0x1234_0000 + idx as u32, "{tag} plain cached idx={idx}");
+        }
+    }
+
+    // 2. Cross-workgroup coherent compute: 16 groups of 32 threads atomically increment a shared
+    //    counter at mem[0x100] and record their returned ticket at mem[0x200 + ticket * 4].
+    let mut coh = Vec::new();
+    coh.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)])); // v1 = 0
+    coh.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 129)])); // v2 = 1
+    coh.extend(enc("GLOBAL_ATOMIC_ADD", "ENC_FLAT_GLBL", &[("VDST", 3), ("ADDR", 1), ("DATA", 2), ("SADDR", 0), ("GLC", 1)]));
+    coh.extend(enc("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 130), ("VSRC1", 3)])); // v4 = ticket * 4
+    coh.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 128)]));
+    coh.extend(enc("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 4), ("DATA", 3), ("SADDR", 0x7D), ("OFFSET", 0x200), ("GLC", 1)]));
+    coh.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+    let t_coh = translate(&coh, &Options { mode: Mode::Compute(cs.clone()), wave64: false, ..Default::default() }).unwrap();
+    assert!(t_coh.complete(), "{:?}", t_coh.unsupported_why);
+    assert!(t_coh.hlsl.contains("globallycoherent"));
+    let dxil_coh_hlsl = super::dxc::compile(&t_coh.hlsl, "main", "cs_6_6", &[]).unwrap();
+    let dxil_coh_direct = crate::gpu::dxil::kernel::translate_compute(&coh, crate::gpu::dxil::kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 }, &cs).unwrap().dxil;
+
+    let mem2 = vec![0u32; (0x200 + 512 * 4) / 4];
+    for (tag, dxil) in [("hlsl", &dxil_coh_hlsl), ("direct", &dxil_coh_direct)] {
+        let out = runner::dispatch(dxil, [16, 1, 1], &io, &mem2).unwrap();
+        assert_eq!(out[0x100 / 4], 512, "{tag} coherent cross-group counter");
+        for ticket in 0..512usize {
+            assert_eq!(out[(0x200 + ticket * 4) / 4], ticket as u32, "{tag} coherent ticket={ticket}");
+        }
+    }
+}
+
 #[test]
 fn gpu_bvh_triangle_types_2_and_3() {
     if !gpu_ready() {
@@ -9347,7 +11883,7 @@ fn gpu_bvh_triangle_types_2_and_3() {
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
 
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 1 << 24]);
     let set_ray = |r: &mut Vec<u32>, at: usize, node: u32, ox: f32, oy: f32| {
         r[at] = node;
         let v = [100.0f32, ox, oy, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0];
@@ -9819,148 +12355,6 @@ fn gpu_ps_mask_loop_on_a_primitive_edge_ends() {
     assert!(bad.is_empty(), "{} pixels wrong (passes, steps, 1, lane count), first {:?}", bad.len(), &bad[..bad.len().min(8)]);
 }
 
-/// Compute shaders only declare `globallycoherent` on their flat memory windows (`mem`, `mem1`…
-/// and `XCL_HEAP_WINDOWS` heap views) when the program uses cross-workgroup coherence: memory
-/// atomics, `GLC`/`DLC`/`SLC` memory ops, or cache invalidations. Both the HLSL and direct DXIL
-/// backends follow the same predicate.
-#[test]
-fn compute_globallycoherent_only_when_needed() {
-    let cs = super::CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 };
-    let enc = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
-    let prog = |insts: &[(&str, &str, &[(&str, u64)])]| {
-        let mut c = Vec::new();
-        for &(n, e, f) in insts {
-            c.extend(enc(n, e, f));
-        }
-        c.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
-        c
-    };
-
-    // Plain compute: SMEM + MUBUF load/store + LDS + s_barrier, no GLC/DLC/SLC/atomics/inv.
-    let plain = prog(&[
-        ("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]),
-        ("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 1), ("ADDR", 0), ("SADDR", 0)]),
-        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 0), ("DATA0", 1)]),
-        ("S_BARRIER", "ENC_SOPP", &[]),
-        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 1), ("SADDR", 0)]),
-    ]);
-
-    let coherent_cases: Vec<(&str, Vec<u8>)> = vec![
-        ("smem glc", prog(&[("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125), ("GLC", 1)])])),
-        ("smem dlc", prog(&[("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125), ("DLC", 1)])])),
-        ("mubuf glc", prog(&[("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 1), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128), ("GLC", 1)])])),
-        ("global dlc", prog(&[("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 1), ("ADDR", 0), ("SADDR", 0), ("DLC", 1)])])),
-        ("mubuf slc", prog(&[("BUFFER_STORE_DWORD", "ENC_MUBUF", &[("VDATA", 1), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128), ("SLC", 1)])])),
-        ("buffer_atomic", prog(&[("BUFFER_ATOMIC_ADD", "ENC_MUBUF", &[("VDATA", 1), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128)])])),
-        ("global_atomic", prog(&[("GLOBAL_ATOMIC_ADD", "ENC_FLAT_GLBL", &[("VDST", 1), ("ADDR", 0), ("DATA", 2), ("SADDR", 0)])])),
-        ("flat_atomic", prog(&[("FLAT_ATOMIC_ADD", "ENC_FLAT", &[("VDST", 1), ("ADDR", 2), ("DATA", 4)])])),
-        ("s_dcache_inv", prog(&[("S_DCACHE_INV", "ENC_SMEM", &[])])),
-        ("s_gl1_inv", prog(&[("S_GL1_INV", "ENC_SMEM", &[])])),
-        ("buffer_gl0_inv", prog(&[("BUFFER_GL0_INV", "ENC_MUBUF", &[])])),
-        ("buffer_gl1_inv", prog(&[("BUFFER_GL1_INV", "ENC_MUBUF", &[])])),
-    ];
-
-    for (windows, heap) in [(1u32, false), (2, false), (2, true)] {
-        let opt = Options { mode: Mode::Compute(cs.clone()), wave64: false, mem_windows: windows, heap_windows: heap, ..Default::default() };
-        let t = translate(&plain, &opt).unwrap();
-        assert!(t.complete(), "{:?}", t.unsupported_why);
-        assert!(!t.hlsl.contains("globallycoherent"), "plain CS (windows={windows}, heap={heap}) must not emit globallycoherent:\n{}", t.hlsl);
-
-        for (label, code) in &coherent_cases {
-            let t = translate(code, &opt).unwrap();
-            assert!(t.complete(), "{label}: {:?}", t.unsupported_why);
-            assert!(t.hlsl.contains("globallycoherent"), "{label} (windows={windows}, heap={heap}) must emit globallycoherent");
-            if heap {
-                assert!(t.hlsl.contains("#define XCL_MW globallycoherent RWByteAddressBuffer"), "{label}: heap window accessor must be globallycoherent");
-            }
-        }
-    }
-
-    // Kernel mode stays non-coherent even with atomics.
-    let k = translate(&coherent_cases[6].1, &Options { mode: Mode::Kernel, wave64: false, ..Default::default() }).unwrap();
-    assert!(!k.hlsl.contains("globallycoherent"), "kernel mode must not emit globallycoherent");
-
-    // Direct DXIL backend: check the IsGloballyCoherent bit (0x4000) in annotateHandle properties
-    // (RAW_BUFFER=11 | IsUAV=0x1000 = 4107 vs RAW_BUFFER=11 | IsUAV=0x1000 | IsGloballyCoherent=0x4000 = 20491).
-    for mw in [1u32, super::HEAP_WINDOWS | 2] {
-        let o = crate::gpu::dxil::kernel::KernelOptions { wave64: false, split: false, mem_windows: mw, sampler_base: 0 };
-        let plain_k = crate::gpu::dxil::kernel::translate_compute(&plain, o, &cs).unwrap();
-        let coh_k = crate::gpu::dxil::kernel::translate_compute(&coherent_cases[6].1, o, &cs).unwrap();
-        if super::dxc::location().is_ok() {
-            let plain_dis = crate::gpu::dxil::validate::disassemble(&plain_k.dxil).unwrap();
-            let coh_dis = crate::gpu::dxil::validate::disassemble(&coh_k.dxil).unwrap();
-            assert!(!plain_dis.contains("i32 20491"), "direct DXIL plain CS (mw={mw:#x}) must not set IsGloballyCoherent:\n{plain_dis}");
-            assert!(coh_dis.contains("i32 20491"), "direct DXIL atomic CS (mw={mw:#x}) must set IsGloballyCoherent:\n{coh_dis}");
-        }
-    }
-}
-
-/// Real GPU check of both non-coherent (cached) and coherent (cross-workgroup atomic + GLC)
-/// compute shaders across HLSL and direct DXIL.
-#[test]
-fn gpu_compute_coherent_and_cached_loads() {
-    if !gpu_ready() {
-        return;
-    }
-    let cs = super::CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
-    let enc = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
-
-    // 1. Plain cached compute: each thread reads a uniform dword via SMEM (s[0:1] = 0x100) and
-    //    writes (val + group_id * 32 + tid) to mem[0x200 + (group_id * 32 + tid) * 4].
-    let mut plain = Vec::new();
-    plain.extend(enc("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 4), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]));
-    plain.extend(enc("S_LSHL_B32", "ENC_SOP2", &[("SDST", 3), ("SSRC0", 2), ("SSRC1", 133)])); // s3 = tgid * 32
-    plain.extend(enc("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 3), ("VSRC1", 0)])); // v1 = tgid * 32 + v0
-    plain.extend(enc("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 4), ("VSRC1", 1)])); // v2 = mem[0x100] + idx
-    plain.extend(enc("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 130), ("VSRC1", 1)])); // v3 = idx * 4
-    plain.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 128)]));
-    plain.extend(enc("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 3), ("DATA", 2), ("SADDR", 0x7D), ("OFFSET", 0x200)]));
-    plain.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
-
-    let t_plain = translate(&plain, &Options { mode: Mode::Compute(cs.clone()), wave64: false, ..Default::default() }).unwrap();
-    assert!(t_plain.complete(), "{:?}", t_plain.unsupported_why);
-    assert!(!t_plain.hlsl.contains("globallycoherent"));
-    let dxil_plain_hlsl = super::dxc::compile(&t_plain.hlsl, "main", "cs_6_6", &[]).unwrap();
-    let dxil_plain_direct = crate::gpu::dxil::kernel::translate_compute(&plain, crate::gpu::dxil::kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 }, &cs).unwrap().dxil;
-
-    let mut io = vec![0u32; super::KERNEL_SGPRS];
-    io[0] = 0x100;
-    let mut mem = vec![0u32; 0x400 / 4];
-    mem[0x100 / 4] = 0x1234_0000;
-    for (tag, dxil) in [("hlsl", &dxil_plain_hlsl), ("direct", &dxil_plain_direct)] {
-        let out = runner::dispatch(dxil, [4, 1, 1], &io, &mem).unwrap();
-        for idx in 0..128usize {
-            assert_eq!(out[(0x200 + idx * 4) / 4], 0x1234_0000 + idx as u32, "{tag} plain cached idx={idx}");
-        }
-    }
-
-    // 2. Cross-workgroup coherent compute: 16 groups of 32 threads atomically increment a shared
-    //    counter at mem[0x100] and record their returned ticket at mem[0x200 + ticket * 4].
-    let mut coh = Vec::new();
-    coh.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)])); // v1 = 0
-    coh.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 129)])); // v2 = 1
-    coh.extend(enc("GLOBAL_ATOMIC_ADD", "ENC_FLAT_GLBL", &[("VDST", 3), ("ADDR", 1), ("DATA", 2), ("SADDR", 0), ("GLC", 1)]));
-    coh.extend(enc("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 130), ("VSRC1", 3)])); // v4 = ticket * 4
-    coh.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 128)]));
-    coh.extend(enc("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 4), ("DATA", 3), ("SADDR", 0x7D), ("OFFSET", 0x200), ("GLC", 1)]));
-    coh.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
-
-    let t_coh = translate(&coh, &Options { mode: Mode::Compute(cs.clone()), wave64: false, ..Default::default() }).unwrap();
-    assert!(t_coh.complete(), "{:?}", t_coh.unsupported_why);
-    assert!(t_coh.hlsl.contains("globallycoherent"));
-    let dxil_coh_hlsl = super::dxc::compile(&t_coh.hlsl, "main", "cs_6_6", &[]).unwrap();
-    let dxil_coh_direct = crate::gpu::dxil::kernel::translate_compute(&coh, crate::gpu::dxil::kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 }, &cs).unwrap().dxil;
-
-    let mem2 = vec![0u32; (0x200 + 512 * 4) / 4];
-    for (tag, dxil) in [("hlsl", &dxil_coh_hlsl), ("direct", &dxil_coh_direct)] {
-        let out = runner::dispatch(dxil, [16, 1, 1], &io, &mem2).unwrap();
-        assert_eq!(out[0x100 / 4], 512, "{tag} coherent cross-group counter");
-        for ticket in 0..512usize {
-            assert_eq!(out[(0x200 + ticket * 4) / 4], ticket as u32, "{tag} coherent ticket={ticket}");
-        }
-    }
-}
-
 #[test]
 fn gpu_v_dot8_u32_u4_edge_cases() {
     const CASES: [(u32, u32, u32); 16] = [
@@ -10004,5 +12398,59 @@ fn gpu_v_dot8_u32_u4_edge_cases() {
             assert_eq!(v[3], dot_u4(a, b, c, false), "wave{lanes} lane {l} unclamped v_dot8_u32_u4({a:#x}, {b:#x}, {c:#x})");
             assert_eq!(v[4], dot_u4(a, b, c, true), "wave{lanes} lane {l} clamped v_dot8_u32_u4({a:#x}, {b:#x}, {c:#x})");
         }
+    }
+}
+
+/// `geometry_es_gs_program(branches)` with its ES's tail (from the final s_setpc_b64 on)
+/// replaced by `tail`: (code, interface with `gs_start` after the new ES)
+fn geometry_with_es_tail(branches: bool, tail: &[u8]) -> (Vec<u8>, super::GsInterface) {
+    let (code, mut g) = geometry_es_gs_program(branches);
+    let s = g.gs_start.unwrap() as usize;
+    let mut es = code[..s - 4].to_vec();
+    es.extend_from_slice(tail);
+    g.gs_start = Some(es.len() as u64);
+    es.extend_from_slice(&code[s..]);
+    (es, g)
+}
+
+/// An ES with an early s_setpc_b64 on one branch: that branch goes to the GS, it does not fall
+/// through into the other branch's code, in the native wave64 form too.
+#[test]
+fn geometry_early_setpc_ends_the_es_in_every_wave_form() {
+    let e = |n: &str, enc: &str, f: &[(&str, u64)]| encode(n, enc, f, None).unwrap();
+    let mut tail = Vec::new();
+    // if (s3 != 0) { s8 = 1; s_setpc } s8 = 2; s_setpc
+    tail.extend(e("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 3), ("SSRC1", 128)]));
+    tail.extend(e("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 2)]));
+    tail.extend(e("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 129)]));
+    tail.extend(e("S_SETPC_B64", "ENC_SOP1", &[("SSRC0", 6)]));
+    tail.extend(e("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 130)]));
+    tail.extend(e("S_SETPC_B64", "ENC_SOP1", &[("SSRC0", 6)]));
+    let (code, g) = geometry_with_es_tail(false, &tail);
+    let s = g.gs_start.unwrap();
+    for split in [false, true] {
+        let t = translate(&code, &Options { mode: Mode::Geometry(g.clone()), wave64: true, split_wave64: split, ..Default::default() }).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported_why);
+        // each s_setpc_b64 jumps to the GS on its own, no fall-through into the second branch
+        // (the split form emits the code once per phase)
+        let jump = if split { format!("pc = select(xcl_es_phase, 0xFFFFFFFFu, {s}u);") } else { format!("pc = {s}u;") };
+        assert_eq!(t.hlsl.matches(&jump).count(), if split { 4 } else { 2 }, "split {split}: {}", t.hlsl);
+    }
+}
+
+/// Padding between the ES's s_setpc_b64 and the GS: no structured stretch starting in it runs
+/// across `gs_start`, whose `if (pc == gs_start)` entry stays.
+#[test]
+fn geometry_padding_before_gs_start_keeps_its_entry() {
+    let e = |n: &str, enc: &str, f: &[(&str, u64)]| encode(n, enc, f, None).unwrap();
+    let mut tail = Vec::new();
+    tail.extend(e("S_SETPC_B64", "ENC_SOP1", &[("SSRC0", 6)]));
+    tail.extend(e("S_NOP", "ENC_SOPP", &[("SIMM16", 0)]));
+    let (code, g) = geometry_with_es_tail(true, &tail);
+    let s = g.gs_start.unwrap();
+    for split in [false, true] {
+        let t = translate(&code, &Options { mode: Mode::Geometry(g.clone()), wave64: true, split_wave64: split, ..Default::default() }).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported_why);
+        assert!(t.hlsl.contains(&format!("if (pc == {s}u)")), "split {split}: {}", t.hlsl);
     }
 }
