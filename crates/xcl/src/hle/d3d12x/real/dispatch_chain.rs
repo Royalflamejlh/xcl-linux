@@ -304,6 +304,9 @@ pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUT
         indirect_noted: AtomicBool::new(false), whole_sent: AtomicBool::new(false) });
     // Initialize the journal on this preparation worker, never on the first recording call.
     let _ = indirect_used();
+    if EARLIER_INDIRECT_USED.contains(&record) {
+        queue_whole(&chain);
+    }
     PROGRAMS.fetch_add(1, Ordering::Relaxed);
     PIECES.fetch_add(plan.pieces.len() as u64, Ordering::Relaxed);
     *result = first.into_raw();
@@ -576,23 +579,29 @@ fn indirect_rounds() -> u32 {
 /// What `execute_indirect` did with a split program's indirect dispatch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::hle::d3d12x) enum Indirect {
-    /// its chain ran
+    /// its chain ran (while the whole form is still building or was refused)
     Ran,
-    /// not a split program, or one whose chain cannot run here: the whole form (`whole_ready`)
+    /// not a split program, whole form already ready, or chain cannot run here: run the whole form (`whole_ready`)
     Whole,
 }
 
-/// Run one Dispatch-only indirect command through an existing split chain: the pieces a direct
-/// dispatch runs, each round's root constants and groups from the slicer's commands
-/// (`pso::chain_command_signature`), so it waits for no other build. The slicer writes either
-/// bounded piece commands or the whole-form command, never a partial chain; the latter is left out
-/// while the whole form is not there (queued as for `whole_ready`, never waited for).
+fn indirect_prefers_whole<T>(ready: Option<Result<T, HRESULT>>) -> bool {
+    matches!(ready, Some(Ok(_)))
+}
+
+/// Run one Dispatch-only indirect command through an existing split chain while its whole form is
+/// still building (or if the driver refused the whole form). Once the whole form is ready, return
+/// `Indirect::Whole` immediately so the caller issues a single whole-form `ExecuteIndirect` without
+/// claiming split scratch or recording `XCL_SPLIT_INDIRECT_ROUNDS` rounds of every piece.
 pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
     list: &ID3D12GraphicsCommandList, original: usize, pso: usize, allocator: usize, args: u64,
     bind: impl FnOnce(usize) -> Result<(), String>,
 ) -> Result<Indirect, String> {
     let Some(chain) = CHAINS.lock().unwrap().get(&pso).cloned() else { return Ok(Indirect::Whole) };
     note_indirect_use(&chain);
+    if indirect_prefers_whole(chain.whole.ready()) {
+        return Ok(Indirect::Whole);
+    }
     let allocator = if super::super::alloc_pool::enabled() {
         super::super::alloc_pool::recording_backing(list.as_raw() as usize).unwrap_or(0)
     } else { allocator };
@@ -602,15 +611,9 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
         return Ok(Indirect::Whole);
     };
     let signature = pso::chain_command_signature(&chain.builder.device, &chain.builder.signature)?;
-    let tail_signature = pso::dispatch_command_signature(&chain.builder.device)?;
-    // for a dispatch whose groups do not fit the slicer's rounds
-    let whole = match chain.whole.ready() {
-        Some(result) => result.ok(),
-        None => {
-            queue_whole(&chain);
-            None
-        }
-    };
+    if chain.whole.ready().is_none() {
+        queue_whole(&chain);
+    }
     let rounds = indirect_rounds();
     let command_bytes = pso::chain_tail_offset(rounds) + 12;
     let commands = commands_for(
@@ -623,11 +626,6 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
     )?;
     let bound = bind(chain.builder.signature.as_raw() as usize);
     if bound.is_ok() {
-        if let Some(whole) = &whole {
-            super::bind_pipeline_exact(list.as_raw(), original, whole.as_raw() as usize);
-            list.ExecuteIndirect(&tail_signature, 1, &commands.buffer,
-                pso::chain_tail_offset(rounds), None::<&ID3D12Resource>, 0);
-        }
         pso::record_dispatch_chain_indirect(
             list, &signature, &commands.buffer, rounds, &scratch.buffer, std::iter::once(&first).chain(&chain.tail),
             |piece| super::bind_pipeline_exact(list.as_raw(), original, piece.as_raw() as usize),
@@ -780,13 +778,12 @@ mod tests {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::transmute_copy(&rs),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() }, ..Default::default() };
             let first: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
-            let whole = WholeBuild::new();
-            whole.get_or_build(std::time::Instant::now(), || Ok(first.clone())).unwrap();
             let builder = Arc::new(PipelineBuilder { device: dev.clone(), create: never, signature: rs.clone(), samplers: Vec::new(),
                 flags: D3D12_PIPELINE_STATE_FLAG_NONE, node: 0, record: 0, mode: ComputeBuild::DirectChain });
             let key = first.as_raw() as usize;
+            // Whole form not yet built (and marked queued so no background build runs here).
             CHAINS.lock().unwrap().insert(key, Arc::new(Chain { builder, tail: vec![first.clone()], words: 4,
-                whole_code: Vec::new(), whole, indirect_noted: AtomicBool::new(false), whole_sent: AtomicBool::new(false) }));
+                whole_code: Vec::new(), whole: WholeBuild::new(), indirect_noted: AtomicBool::new(false), whole_sent: AtomicBool::new(true) }));
             let ty = D3D12_COMMAND_LIST_TYPE_COMPUTE;
             let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
             let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, ty, &alloc, None).unwrap();
@@ -858,6 +855,15 @@ mod tests {
             assert_eq!(execute_indirect(&list, key, key, allocator, args.GetGPUVirtualAddress(), bind), Ok(Indirect::Ran));
             let ran = CHAINS.lock().unwrap().get(&key).cloned().unwrap();
             assert!(ran.whole.ready().is_none(), "the whole form was not built");
+            // Once the whole form finishes building, indirect dispatches hand back to it instead of
+            // re-running the slicer + multi-round split chain.
+            ran.whole.get_or_build(std::time::Instant::now(), || Ok(first.clone())).unwrap();
+            assert_eq!(
+                execute_indirect(&list, key, key, allocator, args.GetGPUVirtualAddress(), |_| {
+                    panic!("whole-ready indirect dispatch must not bind the split chain")
+                }),
+                Ok(Indirect::Whole)
+            );
             type Close = unsafe extern "system" fn(*mut c_void) -> HRESULT;
             let close: Close = std::mem::transmute(super::super::orig_fn(list.as_raw(), 9));
             assert!(close(list.as_raw()) >= 0, "the recorded chain closes");
@@ -930,6 +936,22 @@ mod tests {
         });
         assert!(panicked.is_err());
         assert!(!build_is_late());
+    }
+
+    #[test]
+    fn indirect_prefers_whole_only_once_built_ok() {
+        let build: WholeBuild<u32> = WholeBuild::new();
+        assert!(!indirect_prefers_whole(build.ready()));
+        let at = std::time::Instant::now();
+        let oom: HRESULT = 0x8007_000Eu32 as i32;
+        let _ = build.get_or_build(at, || Err(oom));
+        assert!(!indirect_prefers_whole(build.ready()));
+        assert_eq!(build.get_or_build(at + WHOLE_RETRY, || Ok(42)), Ok(42));
+        assert!(indirect_prefers_whole(build.ready()));
+
+        let failed: WholeBuild<u32> = WholeBuild::new();
+        let _ = failed.get_or_build(at, || Err(crate::util::E_INVALIDARG));
+        assert!(!indirect_prefers_whole(failed.ready()));
     }
 
     #[test]
