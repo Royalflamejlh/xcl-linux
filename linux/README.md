@@ -30,6 +30,7 @@ stack keeps carrying them.
 changes as here in one commit.
 `main` `f97120dc` (2026-11-30, with #2753) is merged on top of that, so #2753 leaves the table; `main`'s rewritten
 late-release seal keeps its raw fence.
+`main` `1183cd43` (2026-11-30, with #2070) is merged on top of that, so #2070 leaves the table.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
@@ -38,7 +39,6 @@ late-release seal keeps its raw fence.
 | #2229 | `98a629a3` | the constant data that left the world flat grey |
 | #1975 | `72960386` | (with #2229 and #1803, now in `main`) the world in place of grey (its mesh barrier guard is left out: `main`'s wider one, 2ca91276, covers it) |
 | #2551 | `3567b2ef` | XCL's pipeline blob cache (the precompile builds every split program's whole form; `main` builds it only for those an earlier run used through `ExecuteIndirect`) |
-| #2070 | `86e96d09` | 64 MB stacks for offline pipeline builds (a dxil-spirv stack overflow) |
 | #1368 | `92ef1316` | pipelines built with `NodeMask` 0, so vkd3d-proton takes the offline pass's blobs (#2453) |
 | #2762 | `496ef578` | one texture per view-by-address, not one per padding pattern (#2743) |
 | #2864 | `68cce725` | `XCL_DSTORAGE_CACHE`, an opt-in cache for DirectStorage reads |
