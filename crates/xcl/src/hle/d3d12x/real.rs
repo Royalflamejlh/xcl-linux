@@ -3162,6 +3162,7 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     let f: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = std::mem::transmute(orig_fn(this, 24));
     f(this, if d0.sampler { n } else { 2 * n }, d0.pc_srv, s0.pc_srv, ty);
     super::console_heap::publish_range(&d0, n, &names);
+    super::texture_release::copied(&names);
     let mut tracked_copies = (!d0.sampler && super::vram::srv_tracking_enabled()).then(Vec::new);
     for k in 0..n as u64 {
         if let (Some(d), Some(s)) = (slot(dst + k * step), slot(src + k * step)) {
@@ -3778,6 +3779,7 @@ unsafe extern "system" fn dev_create_srv_at_x(this: *mut c_void, rdesc: *const u
         return super::console_heap::write(&slot, &words);
     }
     let r = resource_at(this, rdesc, va);
+    super::texture_release::viewed(r as usize, false);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     dev_create_srv_inner(this, r, &v, cpu);
 }
@@ -3803,6 +3805,7 @@ unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdesc: *const u
         return super::console_heap::write(&slot, &words);
     }
     let r = resource_at(this, rdesc, va);
+    super::texture_release::viewed(r as usize, true);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     dev_create_uav_x(this, r, std::ptr::null_mut(), &v, cpu);
 }

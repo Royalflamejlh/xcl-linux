@@ -421,6 +421,11 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   console shaders' hashes (`cs`, `vs` / `ps`, `ms` / `ps`, `vs` / `gs` / `ps`).
 - `XCL_TEXTURE_LEVEL_PAGES=1` gives sampled title textures backing as their mip levels stream in.
   Zero-filled mip uploads in a batch share one staging span and still clear any mapped tiles.
+- `XCL_TEXTURE_RELEASE=1` (off by default) takes the video memory pages of cold textures made for
+  views by address while less than `XCL_TEXTURE_RELEASE_BELOW_MB` (1024) of the video memory budget
+  is free: sampled ones no view was made of for `XCL_TEXTURE_RELEASE_IDLE_FRAMES` (600) frames,
+  streamed-out ones first. A texture gets its pages and its texels back when a view of it is made
+  or copied, or the title writes its memory.
 - `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` enables parallel CPU decompression for file-backed zlib
   requests with virtual destinations. Defaults: four workers and a shared 32 MiB staging budget
   (`XCL_DSTORAGE_WORKERS`, `XCL_DSTORAGE_MEMORY_BUDGET_MIB`). Requests retire in queue order.

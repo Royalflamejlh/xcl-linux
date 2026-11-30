@@ -422,6 +422,17 @@ pub fn resource_gone(res: usize) -> usize {
     nulled
 }
 
+/// Whether a descriptor of the shared heap names `res` now.
+pub(super) fn names_resource(res: usize) -> bool {
+    NAMES.get().is_some_and(|n| n.by.get(res).is_some_and(|indexes| indexes.iter().any(|&i| n.name(i) == res)))
+}
+
+/// Whether every view heap of the title has its descriptors in the shared heap: `names_resource`
+/// then knows of every view a shader can read.
+pub(super) fn all_views_shared() -> bool {
+    HEAPS.lock().unwrap().iter().all(|h| h.sampler || !h.pages.is_empty())
+}
+
 /// view slots per page of a heap's place in the shared heap (2 PC descriptors each)
 pub const PAGE_SLOTS: u32 = 256;
 /// a page with no place in the shared heap yet
