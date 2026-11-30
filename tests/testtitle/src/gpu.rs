@@ -478,11 +478,11 @@ pub fn console_device_methods() -> Result<(), String> {
         ensure!(*mem.add(7) == 0xC0DE_0007, "the title's memory went with the placed buffer");
         crate::XMemFree(mem as *mut c_void, graphics);
 
-        let register: unsafe extern "system" fn(*mut c_void, u64, u32, *mut u32) -> HRESULT = std::mem::transmute(slot(d, 74));
+        let register: unsafe extern "system" fn(*mut c_void, u64, u32, *mut u64) -> HRESULT = std::mem::transmute(slot(d, 74));
         let unregister: unsafe extern "system" fn(*mut c_void, u64) -> HRESULT = std::mem::transmute(slot(d, 75));
-        let mut pool = u32::MAX;
-        ensure!(register(d, 0x2_0000_0000, 16, &mut pool) == 0 && pool != u32::MAX, "RegisterPagePoolX");
-        ensure!(unregister(d, pool as u64) == 0 && unregister(d, pool as u64) < 0, "UnregisterPagePoolX");
+        let mut pool = 0xDEAD_BEEF_FFFF_FFFFu64;
+        ensure!(register(d, 0x2_0000_0000, 16, &mut pool) == 0 && (pool >> 32) == 0 && pool != u32::MAX as u64, "RegisterPagePoolX");
+        ensure!(unregister(d, pool) == 0 && unregister(d, pool) < 0, "UnregisterPagePoolX");
         let debug_flags: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT = std::mem::transmute(slot(d, 52));
         ensure!(debug_flags(d, 1) == 0, "SetDebugFlagsX");
         let serialize: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = std::mem::transmute(slot(d, 56));

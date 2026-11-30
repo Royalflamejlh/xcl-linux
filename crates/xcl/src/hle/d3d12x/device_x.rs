@@ -76,15 +76,43 @@ pub fn pc_queue_desc(d: [u32; 4]) -> [u32; 4] {
     [pc_list_type(d[0]), priority, d[2] & 1, if d[3] == 0 { 0 } else { 1 }]
 }
 
-/// device #8 CreateCommandQueue / #48 CreateCommandQueueX(desc, riid, queue)
-pub(super) unsafe extern "system" fn create_command_queue_x(this: *mut c_void, desc: *const [u32; 4], riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
-    let d = if desc.is_null() { [0; 4] } else { pc_queue_desc(desc.read_unaligned()) };
+/// D3D12XBOX_COMMAND_QUEUE_DESC { type, flags, engine/pipe index, queue index } (#48) → PC
+/// D3D12_COMMAND_QUEUE_DESC { type, priority, flags, node mask }.
+pub fn pc_queue_desc_xbox(d: [u32; 4]) -> [u32; 4] {
+    // Xbox encodes 4-bit hardware priority in Flags[27:24]: HIGH (3), HIGHER (5), HIGHEST (7)
+    // map to PC HIGH (100); MEDIUM (0), LOWEST (8), LOWER (10), LOW (13) map to PC NORMAL (0).
+    let priority = match (d[1] >> 24) & 0xF {
+        0x3 | 0x5 | 0x7 => 100,
+        _ => 0,
+    };
+    if d[1] & !0x0F00_0001 != 0 {
+        static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SEEN.swap(true, Ordering::Relaxed) {
+            crate::xlog_info!("D3D12.X: CreateCommandQueueX flags {:#x} (type {}, pipe {}, queue {}) – console-only bits are dropped", d[1], d[0], d[2], d[3]);
+        }
+    }
+    [pc_list_type(d[0]), priority, d[1] & 1, 0]
+}
+
+unsafe fn create_command_queue_inner(this: *mut c_void, d: [u32; 4], riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     let hr = real::dev_create_command_queue(this, d.as_ptr() as usize, riid, ppv);
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
         super::present::track_queue(*ppv as usize);
         super::list_x::on_queue_create(*ppv as usize, this as usize, D3D12_COMMAND_LIST_TYPE(d[0] as i32));
     }
     hr
+}
+
+/// device #8 CreateCommandQueue(desc, riid, queue)
+pub(super) unsafe extern "system" fn create_command_queue_x(this: *mut c_void, desc: *const [u32; 4], riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let d = if desc.is_null() { [0; 4] } else { pc_queue_desc(desc.read_unaligned()) };
+    create_command_queue_inner(this, d, riid, ppv)
+}
+
+/// device #48 CreateCommandQueueX(D3D12XBOX_COMMAND_QUEUE_DESC*, riid, queue)
+pub(super) unsafe extern "system" fn create_command_queue_xbox(this: *mut c_void, desc: *const [u32; 4], riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let d = if desc.is_null() { [0; 4] } else { pc_queue_desc_xbox(desc.read_unaligned()) };
+    create_command_queue_inner(this, d, riid, ppv)
 }
 
 /// device #9 CreateCommandAllocator(type, riid, allocator)
@@ -659,8 +687,8 @@ pub(super) unsafe extern "system" fn set_debug_flags_x(_this: *mut c_void, _flag
 
 static PAGE_POOLS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 
-/// device #74 RegisterPagePoolX(address, pages, index out)
-pub(super) unsafe extern "system" fn register_page_pool_x(_this: *mut c_void, va: u64, pages: u32, out: *mut u32) -> HRESULT {
+/// device #74 RegisterPagePoolX(address, pages, HANDLE* out)
+pub(super) unsafe extern "system" fn register_page_pool_x(_this: *mut c_void, va: u64, pages: u32, out: *mut u64) -> HRESULT {
     if va == 0 || pages == 0 {
         return E_INVALIDARG;
     }
@@ -670,7 +698,7 @@ pub(super) unsafe extern "system" fn register_page_pool_x(_this: *mut c_void, va
         p.len() - 1
     });
     if !out.is_null() {
-        *out = i as u32;
+        out.write_unaligned(i as u64);
     }
     S_OK
 }
@@ -1948,14 +1976,80 @@ mod tests {
     #[test]
     fn page_pools_register_once_and_unregister() {
         unsafe {
-            let mut i = u32::MAX;
+            // Non-zero upper 32 bits simulate an uninitialized 64-bit HANDLE on the caller's stack.
+            let mut i = 0xDEAD_BEEF_FFFF_FFFFu64;
             assert_eq!(register_page_pool_x(std::ptr::null_mut(), 0x1_0000_0000, 16, &mut i), S_OK);
-            let mut j = u32::MAX;
+            assert_eq!(i >> 32, 0, "RegisterPagePoolX must write all 64 bits of HANDLE*");
+            let mut j = 0xCAFE_BABE_FFFF_FFFFu64;
             assert_eq!(register_page_pool_x(std::ptr::null_mut(), 0x1_0000_0000, 16, &mut j), S_OK);
             assert_eq!(i, j);
             assert_eq!(register_page_pool_x(std::ptr::null_mut(), 0, 16, &mut j), E_INVALIDARG);
-            assert_eq!(unregister_page_pool_x(std::ptr::null_mut(), i as u64), S_OK);
-            assert_eq!(unregister_page_pool_x(std::ptr::null_mut(), i as u64), E_FAIL);
+            assert_eq!(unregister_page_pool_x(std::ptr::null_mut(), i), S_OK);
+            assert_eq!(unregister_page_pool_x(std::ptr::null_mut(), i), E_FAIL);
+        }
+    }
+
+    #[test]
+    fn create_command_queue_xbox_desc_translates_fields_and_runs_on_warp() {
+        // Odd EngineOrPipeIndex (1) must NOT set PC DISABLE_GPU_TIMEOUT; Flags[27:24] encodes priority;
+        // QueueIndex (3) must NOT become NodeMask.
+        assert_eq!(pc_queue_desc_xbox([2, 0, 1, 3]), [2, 0, 0, 0]);
+        assert_eq!(pc_queue_desc_xbox([2, 0x0300_0000, 1, 2]), [2, 100, 0, 0]);
+        assert_eq!(pc_queue_desc_xbox([2, 0x0500_0001, 3, 1]), [2, 100, 1, 0]);
+        assert_eq!(pc_queue_desc_xbox([2, 0x0700_0000, 0, 0]), [2, 100, 0, 0]);
+        assert_eq!(pc_queue_desc_xbox([XBOX_TYPE_DMA, 0x0D00_0000, 1, 4]), [3, 0, 0, 0]);
+        assert_eq!(pc_queue_desc_xbox([0, 0x0800_0000, 1, 1]), [0, 0, 0, 0]);
+
+        // Run the WARP CreateCommandQueueX hook in a child process so adopted WARP device/queue
+        // pointers never leak into global `present` / `list_x` tables of sibling GPU tests.
+        const CHILD: &str = "XCL_TEST_QUEUE_XBOX_WARP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hle::d3d12x::device_x::tests::create_command_queue_xbox_desc_translates_fields_and_runs_on_warp", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        unsafe {
+            let Ok(warp) = windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<windows::Win32::Graphics::Dxgi::IDXGIFactory4>()
+                .and_then(|f| f.EnumWarpAdapter::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>())
+            else {
+                crate::gpu::recomp::runner::skip_test("no WARP adapter");
+                return;
+            };
+            let mut dev_opt: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&warp, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut dev_opt).is_err() {
+                crate::gpu::recomp::runner::skip_test("no WARP D3D12 device");
+                return;
+            }
+            let dev = dev_opt.unwrap();
+            real::adopt(dev.as_raw(), real::Kind::Device);
+
+            // D3D12XBOX_COMMAND_QUEUE_DESC: Compute (2), HIGH priority (0x0300_0000), odd pipe (1), queue (3).
+            let xbox_desc = [2u32, 0x0300_0000, 1, 3];
+            let mut raw = std::ptr::null_mut();
+            let hr = create_command_queue_xbox(
+                dev.as_raw(),
+                &xbox_desc,
+                &ID3D12CommandQueue::IID as *const windows::core::GUID as *const GUID,
+                &mut raw,
+            );
+            assert!(hr >= 0 && !raw.is_null(), "create_command_queue_xbox failed: {hr:#x}");
+            let queue = ID3D12CommandQueue::from_raw(raw);
+            let got = queue.GetDesc();
+            assert_eq!(got.Type, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+            assert_eq!(got.Priority, 100, "Xbox HIGH priority must map to PC HIGH (100)");
+            assert_eq!(got.Flags, D3D12_COMMAND_QUEUE_FLAG_NONE, "odd EngineOrPipeIndex must not enable DISABLE_GPU_TIMEOUT");
+            assert!(got.NodeMask <= 1, "QueueIndex must not populate PC NodeMask (got {})", got.NodeMask);
         }
     }
 
