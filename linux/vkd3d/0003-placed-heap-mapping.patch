@@ -1,0 +1,218 @@
+What: ID3D12Device::SetPrivateData of a pointer under GUID 8c5e7a31-4b0e-4d58-9a55-58434c504c31 places the CPU mapping of the next heap this thread creates at that address (vkMapMemory2KHR with VK_MEMORY_MAP_PLACED_BIT_EXT); CreateHeap fails if the mapping does not land there, and the heap's release leaves the range reserved (VK_MEMORY_UNMAP_RESERVE_BIT_EXT).
+Why: XCL's unified memory wants driver memory at the title's own addresses (XCL_UMA_DRIVER); stock maps a heap wherever the driver likes, under Wine never in the window. Wine 11.21's winevulkan hides VK_EXT_map_memory_placed (make_vulkan, UNEXPOSED_EXTENSIONS) but win32u_vkMapMemory2KHR hands flags and pNext to the driver unchanged in a 64-bit process, so the feature is used without being enabled: outside the Vulkan spec, and dependent on that pass-through.
+Verified: NVIDIA 615.71.09, Wine 11.21. A Vulkan probe through winevulkan on the RTX 4070: the placed map lands at the VirtualAlloc'ed address for a system-memory and a device-local type, and a later plain map reads what was written through it. Kit next on the RTX 4060 Ti: XCL's gpu_placed_window_keeps_its_bytes_and_the_gpu_reads_them passes 3 of 3 (stock-master kit: Map elsewhere, the test skips); 11 unit test modules x 3 passes fail the same 11 tests as before it.
+---
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 08b9e26..b656269 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -67,6 +67,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
+ {
+     /* KHR extensions */
+     VK_EXTENSION(KHR_PUSH_DESCRIPTOR, KHR_push_descriptor),
++    VK_EXTENSION(KHR_MAP_MEMORY_2, KHR_map_memory2),
+     VK_EXTENSION(KHR_PIPELINE_LIBRARY, KHR_pipeline_library),
+     VK_EXTENSION_DISABLE_COND(KHR_RAY_TRACING_PIPELINE, KHR_ray_tracing_pipeline, VKD3D_CONFIG_FLAG_STATIC(NO_DXR)),
+     VK_EXTENSION_DISABLE_COND(KHR_ACCELERATION_STRUCTURE, KHR_acceleration_structure, VKD3D_CONFIG_FLAG_STATIC(NO_DXR)),
+@@ -3990,6 +3991,11 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_GetPrivateData(d3d12_device_iface
+     return vkd3d_get_private_data(&device->private_store, guid, data_size, data);
+ }
+ 
++/* {8c5e7a31-4b0e-4d58-9a55-58434c504c31}: SetPrivateData of a pointer on the device places the CPU mapping
++ * of the next heap this thread creates at that address (VK_EXT_map_memory_placed semantics). */
++static const GUID VKD3D_PLACED_HEAP_MAPPING =
++        {0x8c5e7a31, 0x4b0e, 0x4d58, {0x9a, 0x55, 0x58, 0x43, 0x4c, 0x50, 0x4c, 0x31}};
++
+ static HRESULT STDMETHODCALLTYPE d3d12_device_SetPrivateData(d3d12_device_iface *iface,
+         REFGUID guid, UINT data_size, const void *data)
+ {
+@@ -3998,6 +4004,14 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetPrivateData(d3d12_device_iface
+     TRACE("iface %p, guid %s, data_size %u, data %p.\n",
+             iface, debugstr_guid(guid), data_size, data);
+ 
++    if (IsEqualGUID(guid, &VKD3D_PLACED_HEAP_MAPPING))
++    {
++        if (data_size != sizeof(void *) || !device->vk_info.KHR_map_memory2)
++            return E_INVALIDARG;
++        d3d12_heap_place_next_mapping(*(void * const *)data);
++        return S_OK;
++    }
++
+     return vkd3d_set_private_data(&device->private_store, guid, data_size, data,
+             (vkd3d_set_name_callback) d3d12_device_set_name, device);
+ }
+diff --git a/libs/vkd3d/heap.c b/libs/vkd3d/heap.c
+index 341e3e5..0e5e056 100644
+--- a/libs/vkd3d/heap.c
++++ b/libs/vkd3d/heap.c
+@@ -299,6 +299,13 @@ static HRESULT validate_heap_desc(struct d3d12_device *device, const D3D12_HEAP_
+     return S_OK;
+ }
+ 
++static VKD3D_THREAD_LOCAL void *d3d12_heap_placed_mapping;
++
++void d3d12_heap_place_next_mapping(void *address)
++{
++    d3d12_heap_placed_mapping = address;
++}
++
+ static HRESULT d3d12_heap_init(struct d3d12_heap *heap, struct d3d12_device *device,
+         const D3D12_HEAP_DESC *desc, void* host_address)
+ {
+@@ -329,6 +336,15 @@ static HRESULT d3d12_heap_init(struct d3d12_heap *heap, struct d3d12_device *dev
+     memset(&alloc_info, 0, sizeof(alloc_info));
+     alloc_info.heap_desc = heap->desc;
+     alloc_info.host_ptr = host_address;
++    alloc_info.placed_ptr = d3d12_heap_placed_mapping;
++    d3d12_heap_placed_mapping = NULL;
++
++    if (alloc_info.placed_ptr && (host_address || (heap->desc.Flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) ||
++            !is_cpu_accessible_heap(&heap->desc.Properties)))
++    {
++        WARN("A placed mapping needs a CPU-visible heap that is neither imported nor write-watched.\n");
++        return E_INVALIDARG;
++    }
+ 
+     if ((alloc_info.heap_desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS) &&
+         d3d12_device_allow_image_heap_suballocation(device))
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index 4530073..e303c3c 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1365,6 +1365,17 @@ static void vkd3d_memory_allocation_free(const struct vkd3d_memory_allocation *a
+     if (allocation->flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER)
+         VK_CALL(vkDestroyBuffer(device->vk_device, allocation->resource.vk_buffer, NULL));
+ 
++    if (allocation->flags & VKD3D_ALLOCATION_FLAG_PLACED_MAP)
++    {
++        /* The address range belongs to the application: leave it reserved, not unmapped. */
++        VkMemoryUnmapInfoKHR unmap_info;
++        unmap_info.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR;
++        unmap_info.pNext = NULL;
++        unmap_info.flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT;
++        unmap_info.memory = allocation->device_allocation.vk_memory;
++        VK_CALL(vkUnmapMemory2KHR(device->vk_device, &unmap_info));
++    }
++
+     vkd3d_free_device_memory(device, &allocation->device_allocation);
+ }
+ 
+@@ -1636,6 +1647,41 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
+                 ERR("Failed to map memory, vr %d.\n", vr);
+         }
+     }
++    else if (info->placed_ptr)
++    {
++        VkMemoryMapPlacedInfoEXT placed_info;
++        VkMemoryMapInfoKHR map_info;
++
++        placed_info.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT;
++        placed_info.pNext = NULL;
++        placed_info.pPlacedAddress = info->placed_ptr;
++        map_info.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
++        map_info.pNext = &placed_info;
++        map_info.flags = VK_MEMORY_MAP_PLACED_BIT_EXT;
++        map_info.memory = allocation->device_allocation.vk_memory;
++        map_info.offset = 0;
++        map_info.size = VK_WHOLE_SIZE;
++
++        /* winevulkan hides VK_EXT_map_memory_placed but hands the flag and the address to the driver on Win64.
++         * A driver that does not place the mapping gives another pointer, or fails. */
++        if (!(type_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++            vr = VK_ERROR_MEMORY_MAP_FAILED;
++        else if (!(vr = VK_CALL(vkMapMemory2KHR(device->vk_device, &map_info, &allocation->cpu_address))) &&
++                allocation->cpu_address != info->placed_ptr)
++        {
++            VK_CALL(vkUnmapMemory(device->vk_device, allocation->device_allocation.vk_memory));
++            vr = VK_ERROR_MEMORY_MAP_FAILED;
++        }
++
++        if (vr)
++        {
++            ERR("Failed to map memory at %p, vr %d.\n", info->placed_ptr, vr);
++            vkd3d_memory_allocation_free(allocation, device, allocator);
++            return hresult_from_vk_result(vr);
++        }
++
++        allocation->flags |= VKD3D_ALLOCATION_FLAG_CPU_ACCESS | VKD3D_ALLOCATION_FLAG_PLACED_MAP;
++    }
+     else if (type_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+     {
+         allocation->flags |= VKD3D_ALLOCATION_FLAG_CPU_ACCESS;
+@@ -2211,7 +2257,7 @@ static bool vkd3d_memory_info_allow_suballocate(struct d3d12_device *device,
+         const struct vkd3d_allocate_memory_info *info)
+ {
+     /* pNext implies dedicated allocation or similar. Host pointer implies external memory import. */
+-    if (info->pNext || info->host_ptr)
++    if (info->pNext || info->host_ptr || info->placed_ptr)
+         return false;
+ 
+     /* We must never suballocate these. */
+@@ -2335,6 +2381,7 @@ HRESULT vkd3d_allocate_heap_memory(struct d3d12_device *device, struct vkd3d_mem
+     alloc_info.heap_properties = info->heap_desc.Properties;
+     alloc_info.heap_flags = info->heap_desc.Flags;
+     alloc_info.host_ptr = info->host_ptr;
++    alloc_info.placed_ptr = info->placed_ptr;
+     alloc_info.vk_memory_priority = info->vk_memory_priority;
+     alloc_info.explicit_global_buffer_usage = info->explicit_global_buffer_usage;
+ 
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index dfd4d01..78df6d2 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -179,6 +179,7 @@ struct vkd3d_vulkan_info
+     bool EXT_extended_dynamic_state2;
+     bool EXT_extended_dynamic_state3;
+     bool EXT_external_memory_host;
++    bool KHR_map_memory2;
+     bool EXT_shader_image_atomic_int64;
+     bool EXT_mesh_shader;
+     bool EXT_mutable_descriptor_type; /* EXT promotion of VALVE one. */
+@@ -792,6 +793,8 @@ enum vkd3d_allocation_flag
+     VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH  = (1u << 6),
+     VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION  = (1u << 7),
+     VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS = (1u << 8),
++    /* The CPU mapping was placed at an address the application gave. */
++    VKD3D_ALLOCATION_FLAG_PLACED_MAP        = (1u << 9),
+ };
+ 
+ #define VKD3D_MEMORY_CHUNK_SIZE (VKD3D_VA_BLOCK_SIZE * 8)
+@@ -806,6 +809,7 @@ struct vkd3d_allocate_memory_info
+     D3D12_HEAP_PROPERTIES heap_properties;
+     D3D12_HEAP_FLAGS heap_flags;
+     void *host_ptr;
++    void *placed_ptr;
+     const void *pNext;
+     uint32_t flags;
+     VkBufferUsageFlags2KHR explicit_global_buffer_usage;
+@@ -817,6 +821,7 @@ struct vkd3d_allocate_heap_memory_info
+ {
+     D3D12_HEAP_DESC heap_desc;
+     void *host_ptr;
++    void *placed_ptr;
+     uint32_t extra_allocation_flags;
+     float vk_memory_priority;
+     VkBufferUsageFlags2KHR explicit_global_buffer_usage;
+@@ -1064,6 +1069,7 @@ HRESULT d3d12_device_validate_custom_heap_type(struct d3d12_device *device,
+ 
+ ULONG d3d12_heap_incref(struct d3d12_heap *heap);
+ ULONG d3d12_heap_decref(struct d3d12_heap *heap);
++void d3d12_heap_place_next_mapping(void *address);
+ 
+ static inline struct d3d12_heap *impl_from_ID3D12Heap1(ID3D12Heap1 *iface)
+ {
+diff --git a/libs/vkd3d/vulkan_procs.h b/libs/vkd3d/vulkan_procs.h
+index 6b82391..2c87fef 100644
+--- a/libs/vkd3d/vulkan_procs.h
++++ b/libs/vkd3d/vulkan_procs.h
+@@ -295,6 +295,10 @@ VK_DEVICE_EXT_PFN(vkCmdSetRasterizationSamplesEXT)
+ /* VK_EXT_external_memory_host */
+ VK_DEVICE_EXT_PFN(vkGetMemoryHostPointerPropertiesEXT)
+ 
++/* VK_KHR_map_memory2 */
++VK_DEVICE_EXT_PFN(vkMapMemory2KHR)
++VK_DEVICE_EXT_PFN(vkUnmapMemory2KHR)
++
+ /* VK_EXT_mesh_shader */
+ VK_DEVICE_EXT_PFN(vkCmdDrawMeshTasksEXT)
+ VK_DEVICE_EXT_PFN(vkCmdDrawMeshTasksIndirectEXT)
