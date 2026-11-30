@@ -17,8 +17,10 @@
 //! dies leaves nothing behind once the others see it gone. A worker that cannot open them has a
 //! budget of its own, the default divided by the workers (`XCL_COMPILE_BUDGET_WORKERS`).
 //!
-//! What each compile took is recorded (`compile_costs`). `XCL_COMPILE_SCHED=0`: nothing is
-//! recorded.
+//! What each compile took is recorded (`compile_costs`), and a compile is expected to take what
+//! the record says in place of the fixed number for each byte, unless
+//! `XCL_COMPILE_BYTES_PER_DXIL_BYTE` is set, which then counts for those not on record.
+//! `XCL_COMPILE_SCHED=0`: nothing is recorded or read.
 
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -284,8 +286,10 @@ fn budget_of(set: Option<&str>, total_physical: Option<u64>, workers: Option<&st
     total_physical.unwrap_or(0).saturating_sub(TITLE_RESERVE).clamp(4 * GB, 32 * GB) / workers
 }
 
-fn per_byte_of(set: Option<&str>) -> u64 {
-    set.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096)
+const PER_BYTE: u64 = 4096;
+
+fn per_byte_of(set: Option<&str>) -> Option<u64> {
+    set.and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 fn total_physical() -> Option<u64> {
@@ -299,7 +303,7 @@ enum Process {
     Shared(Shared),
 }
 
-static BUDGET: OnceLock<(Process, u64)> = OnceLock::new();
+static BUDGET: OnceLock<(Process, Option<u64>, Option<crate::compile_costs::Costs>)> = OnceLock::new();
 
 pub(crate) fn scheduled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -320,7 +324,7 @@ pub(crate) const SHARED: &str = "XCL_COMPILE_BUDGET_SHARED";
 /// The budget takes a driver compile of `dxil_bytes`, after waiting for room with `waits`; its
 /// cost is recorded under `name`, its driver blob's.
 pub(crate) fn enter(name: Option<&str>, dxil_bytes: usize, waits: bool) -> Entered {
-    let (budget, per_byte) = BUDGET.get_or_init(|| {
+    let (budget, per_byte, costs) = BUDGET.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
         let set = var("XCL_COMPILE_BUDGET_MB");
         let per_byte = per_byte_of(var("XCL_COMPILE_BYTES_PER_DXIL_BYTE").as_deref());
@@ -332,7 +336,11 @@ pub(crate) fn enter(name: Option<&str>, dxil_bytes: usize, waits: bool) -> Enter
             }
             shared
         });
-        let note = format!("{per_byte} bytes expected for each byte of DXIL ({} MB at least)", LEAST_ESTIMATE / MB);
+        let costs = scheduled().then(|| crate::compile_costs::Costs::of(crate::compile_costs::load(&crate::compile_costs::path())));
+        let note = format!(
+            "{} bytes expected for each byte of DXIL ({} MB at least){}", per_byte.unwrap_or(PER_BYTE), LEAST_ESTIMATE / MB,
+            costs.as_ref().map_or_else(String::new, |c| format!(", {} compiles on record", c.len())),
+        );
         let budget = match shared {
             Some(shared) => {
                 crate::xlog_info!("Driver compile budget: {} MB shared with the other preparation workers, {note}", whole / MB);
@@ -348,9 +356,10 @@ pub(crate) fn enter(name: Option<&str>, dxil_bytes: usize, waits: bool) -> Enter
                 Process::Own(Budget::new(bytes))
             }
         };
-        (budget, per_byte)
+        (budget, per_byte, costs)
     });
-    let cost = estimate(dxil_bytes, *per_byte);
+    let known = costs.as_ref().zip(name).and_then(|(costs, name)| costs.expected(name, dxil_bytes, per_byte.is_none()));
+    let cost = known.map_or_else(|| estimate(dxil_bytes, per_byte.unwrap_or(PER_BYTE)), |(bytes, _)| bytes.max(LEAST_ESTIMATE));
     let admitted = match budget {
         Process::Own(budget) => budget.enter(cost, waits),
         Process::Shared(shared) => Admitted::Shared(shared, shared.enter(cost, waits)),
@@ -379,8 +388,8 @@ pub(crate) fn shared_name() -> Option<&'static str> {
 /// One line on the compiles that waited for the budget, when any did.
 pub(crate) fn log_summary() {
     let (waited, longest) = match BUDGET.get() {
-        Some((Process::Own(budget), _)) => budget.waits(),
-        Some((Process::Shared(shared), _)) => *shared.waits.lock().unwrap(),
+        Some((Process::Own(budget), ..)) => budget.waits(),
+        Some((Process::Shared(shared), ..)) => *shared.waits.lock().unwrap(),
         None => return,
     };
     if waited != 0 {
@@ -529,7 +538,7 @@ mod tests {
         assert_eq!(budget_of(Some("0"), Some(62 * GB), Some("8")), 0);
         assert_eq!(budget_of(Some(" 6000 "), Some(62 * GB), Some("8")), 6000 * MB);
         assert_eq!(budget_of(Some("much"), Some(64 * GB), None), 32 * GB);
-        assert_eq!(per_byte_of(None), 4096);
-        assert_eq!(per_byte_of(Some("512")), 512);
+        assert_eq!(per_byte_of(None), None);
+        assert_eq!(per_byte_of(Some("512")), Some(512));
     }
 }
