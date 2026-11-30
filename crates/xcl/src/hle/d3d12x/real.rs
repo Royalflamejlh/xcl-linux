@@ -6096,6 +6096,7 @@ fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool, record: Op
             huge_compile_turn(bytes)
         }
     });
+    let _budget = (!cached).then(|| crate::compile_budget::enter(bytes, budget_waits(std::thread::current().name())));
     drop(gate_stall);
     let waited = waited.elapsed();
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -6133,6 +6134,11 @@ fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool, record: Op
         crate::xlog_info!("D3D12.X: slow driver compile #{sequence}: {kind} PSO, {bytes} B DXIL{record}, {} ms on {thread}", took.as_millis());
     }
     (r, took)
+}
+
+/// A pipeline builder's thread waits for `compile_budget`; a title's thread is only counted there.
+fn budget_waits(thread: Option<&str>) -> bool {
+    thread.is_some_and(|n| ["xcl-pso", "xcl-pipeline", "xcl-graphics-pipeline", "xcl-corpus-pipeline", "xcl-prepare", "xcl-precompile"].iter().any(|p| n.starts_with(p)))
 }
 
 thread_local! {
@@ -8709,7 +8715,8 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
         copy.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     }
     let final_gs = shader_bytes(&copy.GS);
-    let bytes = vs_dxil.len() + ps_dxil.as_ref().map_or(0, Vec::len) + final_gs.map_or(0, <[u8]>::len);
+    let bytes = vs_dxil.len() + ps_dxil.as_ref().map_or(0, Vec::len) + final_gs.map_or(0, <[u8]>::len)
+        + copy.HS.BytecodeLength + copy.DS.BytecodeLength;
     let disk_key = depth_bounds_key(graphics_blob_key(&copy, &vs_dxil, ps_dxil.as_deref(), final_gs, &samplers), depth_bounds);
     let gkey = (disk_key.0, disk_key.1, rs as usize);
     let cacheable = graphics_blob_cacheable(cacheable, &copy, final_gs.is_some());

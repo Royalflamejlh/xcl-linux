@@ -71,6 +71,8 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             "XCL_PRECOMPILE_SLICE" | "XCL_PRECOMPILE_COVERAGE_MAP" | "XCL_PRECOMPILE_COVERAGE_DIR" |
             "XCL_DXC_THREADS" | "XCL_PIPELINE_THREADS" | "XCL_PREPARE_WORKERS" | "XCL_PIPELINE_LIBRARY_OUT" | "XCL_PREPARE" |
             "XCL_HUGE_PSO_CONCURRENCY" | "XCL_PSO_AHEAD" | "XCL_PSO_PRELOAD" |
+            "XCL_COMPILE_BUDGET_MB" | "XCL_COMPILE_BYTES_PER_DXIL_BYTE" | "XCL_COMPILE_BUDGET_WORKERS" |
+            "XCL_COMPILE_BUDGET_SHARED" |
             "XCL_PREPARE_HISTORY_PRESENT" | "XCL_PREPARE_HISTORY_SECONDS" |
             "XCL_PREPARE_GRAPHICS" | "XCL_PREPARE_ALL_LIVE" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
             "XCL_PRESS_AFTER_POLL" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
@@ -100,7 +102,7 @@ fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
     let worker = key(&[
         ("XCL_PRECOMPILE_PARENT", "812"), ("XCL_DXC_THREADS", "2"),
         ("XCL_HUGE_PSO_CONCURRENCY", "4"), ("XCL_PSO_AHEAD", "0"),
-        ("XCL_PSO_PRELOAD", "0"), ("xcl_direct_dxil", "1"),
+        ("XCL_PSO_PRELOAD", "0"), ("XCL_COMPILE_BUDGET_WORKERS", "12"), ("xcl_direct_dxil", "1"),
     ]);
     assert_eq!(offline, worker);
     assert_ne!(offline, key(&[("xcl_direct_dxil", "all")]));
@@ -2820,6 +2822,7 @@ impl Pipelines {
                 desc.CachedPSO = blob.map_or_else(Default::default, |b| D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr().cast(), CachedBlobSizeInBytes: b.len() });
                 #[cfg(test)]
                 self.native_creates.fetch_add(1, Ordering::Relaxed);
+                let _budget = blob.is_none().then(|| crate::compile_budget::enter(dxil.len(), true));
                 unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }
             },
             |pso| {
@@ -3143,6 +3146,7 @@ fn make_pipelines(pipelines: &Pipelines, mut jobs: Vec<PipelineJob>) {
     let used = jobs.iter().filter(|job| job.used).count();
     println!("pipelines: {} compute programs ({used} used earlier: first), {} driver compiles at once", jobs.len(), pipelines.most);
     run_pipeline_jobs(jobs, pipelines.most, |job| pipelines.make_selected(&job.compiled, job.prewarm_indirect, None));
+    crate::compile_budget::log_summary();
 }
 
 fn run_pipeline_jobs<T: Send>(jobs: Vec<T>, workers: usize, build: impl Fn(&T) + Sync) {
@@ -3572,7 +3576,10 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut 
     let summaries: Vec<Mutex<String>> = (0..workers).map(|_| Mutex::new(String::new())).collect();
     let mut children = Vec::new();
     for i in 0..workers {
-        match command(i).spawn() {
+        let mut worker = command(i);
+        worker.env(crate::compile_budget::WORKERS, workers.to_string());
+        if let Some(name) = crate::compile_budget::shared_name() { worker.env(crate::compile_budget::SHARED, name); }
+        match worker.spawn() {
             Ok(child) => children.push((i, child)),
             Err(e) => crate::xlog_warn!("Shader preparation: worker {i} did not start: {e}"),
         }
@@ -4011,6 +4018,7 @@ fn graphics_worker(job: &Path, windows: u32, requested: Option<usize>) -> i32 {
     });
     if let Some(book) = book { book.save(); }
     eprintln!("previously verified native graphics recipes: {}", verified.into_inner());
+    crate::compile_budget::log_summary();
     let (hits, _, stored) = real::driver_cache_stats();
     let mut failed = failed.into_inner();
     if failed == 0 {
