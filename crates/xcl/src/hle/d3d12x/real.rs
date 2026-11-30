@@ -13063,6 +13063,15 @@ mod dred_tests {
     }
 
     #[test]
+    fn dred_output_at_va_0_with_no_allocations_is_ambiguous() {
+        let line = dred_unplaced_page_fault(0, false, false).expect("VA 0 and no allocations is not logged as a fault at VA 0");
+        assert!(line.contains("no fault recorded, or"), "neither reading is ruled out: {line}");
+        assert_eq!(dred_unplaced_page_fault(0x1_2345_0000, false, false), None);
+        assert_eq!(dred_unplaced_page_fault(0, true, false), None, "an allocation named: logged as a fault");
+        assert_eq!(dred_unplaced_page_fault(0, false, true), None);
+    }
+
+    #[test]
     fn a_late_partially_executed_list_is_reported_before_unstarted_lists() {
         let progress = [0u32, 1, 2];
         let mut nodes = vec![D3D12_AUTO_BREADCRUMB_NODE::default(); 606];
@@ -13084,6 +13093,13 @@ mod dred_tests {
     }
 }
 
+/// The line for DRED's page-fault output when it is VA 0 with no allocations named. That is what
+/// it gives with no fault recorded, but the lists may be empty for a real fault too, so it is
+/// logged as either. `None`: an address other than 0 or an allocation named, a fault to log.
+fn dred_unplaced_page_fault(va: u64, existing: bool, freed: bool) -> Option<&'static str> {
+    (va == 0 && !existing && !freed).then_some("DRED page-fault output: VA 0x0, no allocations named (no fault recorded, or a fault DRED could not place)")
+}
+
 /// If the device was removed: the reason, DRED's page fault (address, the allocations around
 /// it) and the operations each command list got to – into the log, once.
 pub fn log_device_removed() {
@@ -13102,14 +13118,21 @@ pub fn log_device_removed() {
         crate::xlog_error!("system commit at the removal: {} of {} MB ({} MB left)", commit >> 20, limit >> 20, limit.saturating_sub(commit) >> 20);
     }
     unsafe {
-        // (DRED 1.2: 3 hung, 6 fault, 7 page fault; 0 when the removal did not come from work
-        // the GPU was doing – then there is no page fault and there are no breadcrumbs either)
+        // (DRED 1.2: 3 hung, 6 fault, 7 page fault; 0 is unknown, which does not rule out a fault
+        // of the GPU's work or a page fault)
         match dev.cast::<ID3D12DeviceRemovedExtendedData2>() {
-            Ok(d) => crate::xlog_error!("DRED device state: {}", d.GetDeviceState().0),
+            Ok(d) => {
+                let state = d.GetDeviceState();
+                crate::xlog_error!("DRED device state: {}{}", state.0, if state == D3D12_DRED_DEVICE_STATE_UNKNOWN { " (unknown)" } else { "" });
+            }
             Err(e) => crate::xlog_error!("DRED device state: not available ({:#x})", e.code().0 as u32),
         }
         let Ok(dred) = dev.cast::<ID3D12DeviceRemovedExtendedData>() else { return };
-        if let Ok(pf) = dred.GetPageFaultAllocationOutput() {
+        let page_fault = dred.GetPageFaultAllocationOutput();
+        if let Err(e) = &page_fault {
+            crate::xlog_error!("DRED page-fault output not available ({:#x})", e.code().0 as u32);
+        }
+        if let Ok(pf) = page_fault {
             let names = |mut n: *const D3D12_DRED_ALLOCATION_NODE| {
                 let mut v = Vec::new();
                 while !n.is_null() && v.len() < 8 {
@@ -13121,14 +13144,19 @@ pub fn log_device_removed() {
                 v.join(", ")
             };
             let va = pf.PageFaultVA;
-            let window = uma_window_vas().iter().position(|&w| va >= w && va < w + 0x1_0000_0000).map(|k| format!(" = window {k} + {:#x}", va - uma_window_vas()[k])).unwrap_or_default();
-            crate::xlog_error!("DRED page fault at GPU VA {va:#x}{window}; allocations there: [{}]; recently freed: [{}]", names(pf.pHeadExistingAllocationNode), names(pf.pHeadRecentFreedAllocationNode));
+            if let Some(line) = dred_unplaced_page_fault(va, !pf.pHeadExistingAllocationNode.is_null(), !pf.pHeadRecentFreedAllocationNode.is_null()) {
+                crate::xlog_error!("{line}");
+            } else {
+                let window = uma_window_vas().iter().position(|&w| va >= w && va < w + 0x1_0000_0000).map(|k| format!(" = window {k} + {:#x}", va - uma_window_vas()[k])).unwrap_or_default();
+                crate::xlog_error!("DRED page fault at GPU VA {va:#x}{window}; allocations there: [{}]; recently freed: [{}]", names(pf.pHeadExistingAllocationNode), names(pf.pHeadRecentFreedAllocationNode));
+            }
         }
         let breadcrumbs = dred.GetAutoBreadcrumbsOutput();
         match &breadcrumbs {
+            Ok(bc) if !bc.pHeadAutoBreadcrumbNode.is_null() => {}
+            _ if !crate::gpu::agility::dred_breadcrumbs_on() => crate::xlog_error!("DRED: no breadcrumbs (not switched on; XCL_DRED=1 does)"),
             Err(e) => crate::xlog_error!("DRED: no breadcrumbs ({:#x})", e.code().0 as u32),
-            Ok(bc) if bc.pHeadAutoBreadcrumbNode.is_null() => crate::xlog_error!("DRED: no breadcrumbs (no list was in flight)"),
-            Ok(_) => {}
+            Ok(_) => crate::xlog_error!("DRED: no breadcrumbs (empty output)"),
         }
         if let Ok(bc) = breadcrumbs {
             report_dred_lists(bc.pHeadAutoBreadcrumbNode, |node, done| {
