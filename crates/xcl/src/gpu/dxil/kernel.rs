@@ -252,12 +252,16 @@ fn translate_entry_with(
     let code = code.to_vec();
     #[cfg(test)]
     let no_select_fold = super::module::NO_SELECT_FOLD.with(|c| c.get());
+    #[cfg(test)]
+    let quad_op = super::lanes::QUAD_OP_IN_TEST.with(|c| c.get());
     std::thread::Builder::new()
         .name("xcl-dxil-translate".into())
         .stack_size(256 << 20)
         .spawn(move || {
             #[cfg(test)]
             super::module::NO_SELECT_FOLD.with(|c| c.set(no_select_fold));
+            #[cfg(test)]
+            super::lanes::QUAD_OP_IN_TEST.with(|c| c.set(quad_op));
             translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask)
         })
         .map_err(|e| format!("translator thread: {e}"))?
