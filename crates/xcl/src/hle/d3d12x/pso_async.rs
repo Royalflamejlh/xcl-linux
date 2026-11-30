@@ -12473,6 +12473,11 @@ pub fn is_pending(pso: usize) -> bool {
     entry(pso).is_some_and(|p| !*p.build.done.lock().unwrap())
 }
 
+/// `pso` is a stand-in with no real pipeline: still being built, or its build failed (it draws nothing).
+pub fn is_stand_in(pso: usize) -> bool {
+    entry(pso).is_some_and(|p| p.build.real.load(Ordering::Acquire) == 0)
+}
+
 /// `pso` is a stand-in whose real pipeline is being built or was built, and `resolved`, what a
 /// `resolve_wait` gave for it, is the stand-in (`pso` itself, or the driver pipeline a shared
 /// stand-in binds: `shared`): the bind has the stand-in, also when the build finished since (a
