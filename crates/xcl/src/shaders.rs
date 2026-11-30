@@ -2831,7 +2831,7 @@ impl Pipelines {
                 desc.CachedPSO = blob.map_or_else(Default::default, |b| D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr().cast(), CachedBlobSizeInBytes: b.len() });
                 #[cfg(test)]
                 self.native_creates.fetch_add(1, Ordering::Relaxed);
-                let _budget = blob.is_none().then(|| crate::compile_budget::enter(dxil.len(), true));
+                let _budget = blob.is_none().then(|| crate::compile_budget::enter(Some(&library_name), dxil.len(), true));
                 unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }
             },
             |pso| {

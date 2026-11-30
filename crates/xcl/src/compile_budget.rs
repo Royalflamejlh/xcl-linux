@@ -16,6 +16,9 @@
 //! holds an entry for each compile that runs or waits, with its process id, so a worker that
 //! dies leaves nothing behind once the others see it gone. A worker that cannot open them has a
 //! budget of its own, the default divided by the workers (`XCL_COMPILE_BUDGET_WORKERS`).
+//!
+//! What each compile took is recorded (`compile_costs`). `XCL_COMPILE_SCHED=0`: nothing is
+//! recorded.
 
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -298,13 +301,25 @@ enum Process {
 
 static BUDGET: OnceLock<(Process, u64)> = OnceLock::new();
 
+pub(crate) fn scheduled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_COMPILE_SCHED").map_or(true, |v| v.trim() != "0"))
+}
+
+/// A driver compile the budget counts and `compile_costs` measures until this drops.
+pub(crate) struct Entered {
+    _measured: Option<crate::compile_costs::Measured>,
+    _admitted: Admitted<'static>,
+}
+
 /// The worker processes that share the default budget of a worker that has its own, from their parent.
 pub(crate) const WORKERS: &str = "XCL_COMPILE_BUDGET_WORKERS";
 /// The name of the budget a preparation's worker processes share (`shared_name`), from their parent.
 pub(crate) const SHARED: &str = "XCL_COMPILE_BUDGET_SHARED";
 
-/// The budget takes a driver compile of `dxil_bytes`, after waiting for room with `waits`.
-pub(crate) fn enter(dxil_bytes: usize, waits: bool) -> Admitted<'static> {
+/// The budget takes a driver compile of `dxil_bytes`, after waiting for room with `waits`; its
+/// cost is recorded under `name`, its driver blob's.
+pub(crate) fn enter(name: Option<&str>, dxil_bytes: usize, waits: bool) -> Entered {
     let (budget, per_byte) = BUDGET.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
         let set = var("XCL_COMPILE_BUDGET_MB");
@@ -336,10 +351,14 @@ pub(crate) fn enter(dxil_bytes: usize, waits: bool) -> Admitted<'static> {
         (budget, per_byte)
     });
     let cost = estimate(dxil_bytes, *per_byte);
-    match budget {
+    let admitted = match budget {
         Process::Own(budget) => budget.enter(cost, waits),
         Process::Shared(shared) => Admitted::Shared(shared, shared.enter(cost, waits)),
-    }
+    };
+    let measured = scheduled().then(|| {
+        crate::compile_costs::measure(name.map(|name| (crate::compile_costs::path(), name.to_string())), dxil_bytes, cost)
+    });
+    Entered { _measured: measured, _admitted: admitted }
 }
 
 /// The name of the budget this process's preparation workers share, made at the first call;

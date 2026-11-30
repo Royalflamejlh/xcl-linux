@@ -11,6 +11,7 @@ pub mod manifest;
 pub(crate) mod cli;
 pub mod config;
 mod compile_budget;
+mod compile_costs;
 pub mod disasm;
 pub mod eh;
 pub mod gpu;
