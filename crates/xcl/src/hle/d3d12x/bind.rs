@@ -5659,7 +5659,10 @@ void main(uint t : SV_GroupIndex) {
             };
             let run = |list: &ID3D12GraphicsCommandList, close: &dyn Fn()| {
                 close();
-                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                {
+                    let _list_guard = real::UnadoptGuard::new(list.as_raw());
+                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                }
                 let v = done.GetCompletedValue() + 1;
                 queue.Signal(&done, v).unwrap();
                 fence::wait(&done, v, &dev, None, 10_000).unwrap();
