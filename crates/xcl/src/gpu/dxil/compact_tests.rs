@@ -587,3 +587,80 @@ fn gpu_nested_compact_matches_plain_and_flat() {
         .expect("nested budget GPU run");
     assert_eq!((got3.sgpr, got3.vgpr, got3.scc), (plain3.sgpr, plain3.vgpr, plain3.scc), "nested loop budget");
 }
+
+/// `f` with `XCL_DIRECT_COMPACT_MIN` taken as `min` by the translations of this thread.
+fn with_compact_min<R>(min: Option<usize>, f: impl FnOnce() -> R) -> R {
+    let before = super::compact::COMPACT_MIN_FOR_TEST.with(|c| c.replace(Some(min)));
+    let r = f();
+    super::compact::COMPACT_MIN_FOR_TEST.with(|c| c.set(before));
+    r
+}
+
+/// `XCL_DIRECT_COMPACT_MIN`: a compute program of at least that many instructions takes the
+/// compact form, below the automatic choice's size; a smaller one, or a kernel, keeps the plain
+/// form.
+#[test]
+fn a_compute_program_from_the_compact_size_takes_the_compact_form() {
+    if compact_mode().is_some() {
+        return;
+    }
+    use crate::gpu::recomp::CsInterface;
+    let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1, ..Default::default() };
+    let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    // 100 copies: 900 instructions, below the automatic thresholds
+    let code = repeated(100);
+    let compute = |min| with_compact_min(min, || super::kernel::translate_compute(&code, o, &cs)).unwrap().dxil.len();
+    let plain = compute(None);
+    assert!(compute(Some(500)) * 3 < plain, "compact {} B, plain {plain} B", compute(Some(500)));
+    assert_eq!(compute(Some(5000)), plain, "below the size");
+    let kernel = |min| with_compact_min(min, || translate_full(&code, o)).unwrap().dxil;
+    assert_eq!(kernel(Some(500)), kernel(None), "a kernel keeps its form");
+}
+
+/// A compute program in the compact form `XCL_DIRECT_COMPACT_MIN` gives it runs as in the plain
+/// one: every thread of a 2-D wave32 group stores its own (group, y, x).
+#[test]
+fn gpu_compute_compact_form_from_the_size_runs_as_the_plain_form() {
+    use crate::gpu::recomp::{CsInterface, KERNEL_SGPRS};
+    match runner::wave32_supported() {
+        Ok(true) => {}
+        Ok(false) => return runner::skip_test("no wave32"),
+        Err(e) => return runner::skip_test(&e),
+    }
+    const V: u64 = 256;
+    let i = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
+    let mut code = Vec::new();
+    code.extend(i("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 131), ("VSRC1", 1)])); // y · 8
+    code.extend(i("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", V), ("VSRC1", 2)])); // + x
+    code.extend(i("S_LSHL_B32", "ENC_SOP2", &[("SDST", 4), ("SSRC0", 2), ("SSRC1", 134)])); // gid · 64
+    code.extend(i("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 4), ("VSRC1", 2)])); // i
+    // v3 = x · (y + 1): a loop of y + 1 passes, each lane leaving EXEC after its own
+    code.extend(i("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 128)]));
+    code.extend(i("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", V + 1)]));
+    code.extend(i("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 3), ("SRC0", V), ("VSRC1", 3)])); // loop: v3 += x
+    code.extend(i("V_SUBREV_NC_U32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 129), ("VSRC1", 5)])); // v5 -= 1
+    code.extend(i("V_CMP_GT_I32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 5)])); // vcc = 0 > v5
+    code.extend(i("S_ANDN2_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 106)])); // exec &= !vcc
+    code.extend(i("S_CBRANCH_EXECNZ", "ENC_SOPP", &[("SIMM16", 0xFFFB)]));
+    code.extend(i("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 193)])); // exec = all
+    code.extend(i("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 2)])); // 4i
+    code.extend(i("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]));
+    code.extend(i("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 3), ("SADDR", 0x7D)]));
+    code.extend(i("S_ENDPGM", "ENC_SOPP", &[]));
+    let cs = CsInterface { threads: [8, 4, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 2, ..Default::default() };
+    let o = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let groups = 4u32;
+    let mut want = vec![0xFFFF_FFFFu32; 64 * groups as usize];
+    for g in 0..groups {
+        for y in 0..4 {
+            for x in 0..8 {
+                want[(g * 64 + y * 8 + x) as usize] = x * (y + 1);
+            }
+        }
+    }
+    for min in [None, Some(1)] {
+        let k = with_compact_min(min, || super::kernel::translate_compute(&code, o, &cs)).unwrap_or_else(|e| panic!("{min:?}: {e}"));
+        let mem = runner::dispatch(&k.dxil, [groups, 1, 1], &vec![0u32; KERNEL_SGPRS], &vec![0xFFFF_FFFFu32; want.len()]).expect("GPU run");
+        assert_eq!(&mem[..want.len()], &want[..], "compact size {min:?}");
+    }
+}
