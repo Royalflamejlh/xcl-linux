@@ -33,6 +33,22 @@ impl Screen {
 
 pub(super) fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 
+/// The fewest shaders an earlier run's list must hold before preparation keeps to them. A run
+/// that reached the retail title's world leaves about 3,000; one that ended in the menus or
+/// crashed early leaves a few, and preparing only those left world entry to build cold. The
+/// idea is from VIctory-NVIDIA's preload (commit `32b38669`, GPL-3.0); this code is XCL's own.
+const USED_LIST_MIN: usize = 1000;
+
+/// `XCL_PREPARE_USED_MIN`: the minimum above, as a number of shaders (0 keeps any non-empty list).
+fn used_list_min(v: Option<&str>) -> usize {
+    v.and_then(|v| v.trim().parse().ok()).unwrap_or(USED_LIST_MIN).max(1)
+}
+
+/// Whether preparation keeps to the `used` shaders of earlier runs (else every record).
+fn keeps_to_used(used: usize, min: usize, prepare_all: bool) -> bool {
+    !prepare_all && used >= min
+}
+
 pub(crate) fn before_guest(boot: &Boot) -> Result<(), String> {
     // This handle was opened by the launcher on itself, then inherited by this host.
     let parent = std::env::var("XCL_PREPARATION_PARENT").ok()
@@ -56,8 +72,16 @@ pub(crate) fn before_guest(boot: &Boot) -> Result<(), String> {
     }
     // (the shader records earlier runs of the title used go first and alone: the rest are built
     // when the title asks for them; `XCL_PREPARE_ALL=1` prepares every record)
-    let only = Some(crate::hle::d3d12x::pso_async::earlier_used_shaders())
-        .filter(|used| !used.is_empty() && !std::env::var("XCL_PREPARE_ALL").is_ok_and(|v| v.trim() == "1"));
+    let used = crate::hle::d3d12x::pso_async::earlier_used_shaders();
+    let min = used_list_min(std::env::var("XCL_PREPARE_USED_MIN").ok().as_deref());
+    if !used.is_empty() && used.len() < min {
+        crate::xlog_info!(
+            "Shader preparation: earlier runs used only {} shaders (fewer than {min}, XCL_PREPARE_USED_MIN): every record is prepared",
+            used.len()
+        );
+    }
+    let all = std::env::var("XCL_PREPARE_ALL").is_ok_and(|v| v.trim() == "1");
+    let only = Some(used).filter(|used| keeps_to_used(used.len(), min, all));
     if let Some(used) = &only {
         crate::xlog_info!("Shader preparation: only the {} shaders earlier runs used (XCL_PREPARE_ALL=1: every record)", used.len());
     }
@@ -295,6 +319,25 @@ fn percent(done: usize, total: usize, ready: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_used_list_needs_the_minimum_unless_set() {
+        assert_eq!(used_list_min(None), USED_LIST_MIN);
+        assert_eq!(used_list_min(Some(" 250 ")), 250);
+        assert_eq!(used_list_min(Some("bad")), USED_LIST_MIN);
+        // (0 keeps any non-empty list, as before the minimum; an empty one never counts)
+        assert_eq!(used_list_min(Some("0")), 1);
+
+        let min = used_list_min(None);
+        // a menu-only or crashed run's handful prepares every record; a world run's list is kept
+        assert!(!keeps_to_used(5, min, false));
+        assert!(!keeps_to_used(min - 1, min, false));
+        assert!(keeps_to_used(min, min, false));
+        assert!(keeps_to_used(2944, min, false));
+        assert!(!keeps_to_used(0, used_list_min(Some("0")), false));
+        assert!(keeps_to_used(1, used_list_min(Some("0")), false));
+        assert!(!keeps_to_used(2944, min, true));
+    }
 
     #[test]
     fn clock_advances_during_a_stall_and_remembers_recovery() {
