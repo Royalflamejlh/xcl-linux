@@ -1,0 +1,94 @@
+What: a compute shader blob that starts with the 32-byte header "XSPV" (version, header size, SPIR-V size, workgroup size, wave sizes) is used as the pipeline's SPIR-V as it is; dxil-spirv is not run for it.
+Why: a supported way for XCL to hand vkd3d-proton SPIR-V for a compute pipeline, where stock only has the debug switch VKD3D_SHADER_OVERRIDE (a directory of files by hash, no metadata, pipeline-library SPIR-V off). The SPIR-V must already use the bindings vkd3d-proton gives that root signature on that device; the blob's hash keys the caches like any shader's.
+Verified: RTX 4060 Ti, Wine 11.21, kit next: XCL's gpu_a_spirv_blob_runs_as_the_dxil_it_was_converted_from (one compute shader as DXIL and as its SPIR-V from the submodule's dxil-spirv tool, 64 values each) gives the same output both ways, 3 of 3 runs; without this patch (kit next-p3) the pipeline is refused with E_FAIL. 11 unit test modules x 3 passes: the same 11 failures as before it.
+---
+diff --git a/libs/vkd3d-shader/vkd3d_shader_main.c b/libs/vkd3d-shader/vkd3d_shader_main.c
+index 449c385..5f8a728 100644
+--- a/libs/vkd3d-shader/vkd3d_shader_main.c
++++ b/libs/vkd3d-shader/vkd3d_shader_main.c
+@@ -193,6 +193,75 @@ static int vkd3d_shader_validate_compile_args(const struct vkd3d_shader_compile_
+     return VKD3D_OK;
+ }
+ 
++/* A compute shader blob that starts with this header carries SPIR-V for vkd3d-proton's
++ * own binding layout in place of DXBC or DXIL; it is used as it is. */
++#define VKD3D_SHADER_SPIRV_BLOB_MAGIC 0x56505358u /* "XSPV" */
++
++struct vkd3d_shader_spirv_blob_header
++{
++    uint32_t magic;
++    uint32_t version;       /* 1 */
++    uint32_t header_size;   /* the SPIR-V starts here */
++    uint32_t spirv_size;    /* in bytes */
++    uint16_t cs_workgroup_size[3];
++    uint16_t reserved0;
++    uint8_t cs_wave_size_min;
++    uint8_t cs_wave_size_max;
++    uint8_t cs_wave_size_preferred;
++    uint8_t reserved1;
++    uint32_t reserved2;
++};
++
++static bool vkd3d_shader_is_spirv_blob(const struct vkd3d_shader_code *dxbc)
++{
++    uint32_t magic;
++
++    if (dxbc->size < sizeof(struct vkd3d_shader_spirv_blob_header))
++        return false;
++    memcpy(&magic, dxbc->code, sizeof(magic));
++    return magic == VKD3D_SHADER_SPIRV_BLOB_MAGIC;
++}
++
++static int vkd3d_shader_take_spirv_blob(const struct vkd3d_shader_code *dxbc,
++        struct vkd3d_shader_code *spirv, const struct vkd3d_shader_interface_info *shader_interface_info)
++{
++    struct vkd3d_shader_spirv_blob_header header;
++    uint32_t spirv_magic;
++    void *code;
++
++    memcpy(&header, dxbc->code, sizeof(header));
++
++    if (shader_interface_info->stage != VK_SHADER_STAGE_COMPUTE_BIT || header.version != 1 ||
++            header.header_size < sizeof(header) || header.header_size > dxbc->size ||
++            header.spirv_size > dxbc->size - header.header_size ||
++            header.spirv_size < 5 * sizeof(uint32_t) || (header.spirv_size % sizeof(uint32_t)))
++    {
++        WARN("Invalid SPIR-V blob.\n");
++        return VKD3D_ERROR_INVALID_SHADER;
++    }
++
++    memcpy(&spirv_magic, (const char *)dxbc->code + header.header_size, sizeof(spirv_magic));
++    if (spirv_magic != SpvMagicNumber)
++        return VKD3D_ERROR_INVALID_SHADER;
++
++    if (!(code = vkd3d_malloc(header.spirv_size)))
++        return VKD3D_ERROR_OUT_OF_MEMORY;
++    memcpy(code, (const char *)dxbc->code + header.header_size, header.spirv_size);
++
++    memset(&spirv->meta, 0, sizeof(spirv->meta));
++    spirv->meta.hash = vkd3d_shader_hash(dxbc);
++    memcpy(spirv->meta.cs_workgroup_size, header.cs_workgroup_size, sizeof(header.cs_workgroup_size));
++    spirv->meta.cs_wave_size_min = header.cs_wave_size_min;
++    spirv->meta.cs_wave_size_max = header.cs_wave_size_max;
++    spirv->meta.cs_wave_size_preferred = header.cs_wave_size_preferred;
++    spirv->code = code;
++    spirv->size = header.spirv_size;
++
++    vkd3d_shader_extract_feature_meta(spirv);
++    vkd3d_shader_dump_spirv_shader(spirv->meta.hash, spirv);
++    return VKD3D_OK;
++}
++
+ int vkd3d_shader_compile_dxbc(const struct vkd3d_shader_code *dxbc,
+         struct vkd3d_shader_code *spirv,
+         struct vkd3d_shader_code_debug *spirv_debug,
+@@ -209,6 +278,9 @@ int vkd3d_shader_compile_dxbc(const struct vkd3d_shader_code *dxbc,
+     if ((ret = vkd3d_shader_validate_compile_args(compile_args)) < 0)
+         return ret;
+ 
++    if (vkd3d_shader_is_spirv_blob(dxbc))
++        return vkd3d_shader_take_spirv_blob(dxbc, spirv, shader_interface_info);
++
+     is_dxil = shader_is_dxil(dxbc->code, dxbc->size);
+     /* Shader models 4 through 6.x are handled externally through dxil-spirv. */
+     spirv->meta.hash = 0;

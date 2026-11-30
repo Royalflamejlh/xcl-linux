@@ -3,3 +3,4 @@
 0001-accept-replaced-vtables.patch
 0002-command-pool-release-switch.patch
 0003-placed-heap-mapping.patch
+0004-spirv-blob-for-compute.patch

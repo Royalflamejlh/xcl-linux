@@ -1,5 +1,5 @@
-//! What the branch's own vkd3d-proton (`linux/vkd3d/`) does for XCL. Each test passes on Windows
-//! as well, and fails on a stock vkd3d-proton.
+//! What the branch's own vkd3d-proton (`linux/vkd3d/`) does for XCL. Each test fails on a stock
+//! vkd3d-proton; the SPIR-V one runs under Wine only, the other passes on Windows as well.
 
 use std::ffi::c_void;
 
@@ -79,5 +79,83 @@ fn gpu_a_list_and_allocator_with_replaced_vtables_record_and_submit() {
         list.CopyBufferRegion(&dst, 4, &src, 0, 4);
         run(&dev, &queue, &list);
         assert_eq!(to.add(1).read_volatile(), 0x9abc_def0);
+    }
+}
+
+/// `spirv` in the container the branch's vkd3d-proton takes in place of DXIL for a compute shader.
+fn spirv_blob(spirv: &[u8], workgroup: [u16; 3]) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(32 + spirv.len());
+    blob.extend_from_slice(b"XSPV");
+    for word in [1u32, 32, spirv.len() as u32] {
+        blob.extend_from_slice(&word.to_le_bytes());
+    }
+    for n in workgroup {
+        blob.extend_from_slice(&n.to_le_bytes());
+    }
+    blob.resize(32, 0);
+    blob.extend_from_slice(spirv);
+    blob
+}
+
+/// `own_vkd3d/affine.hlsl` (`buf[i] = buf[i] * 3 + 7 + i`) over `input`, from shader bytes `cs`.
+unsafe fn affine(dev: &ID3D12Device, queue: &ID3D12CommandQueue, cs: &[u8], input: &[u32]) -> windows::core::Result<Vec<u32>> {
+    let len = 4 * input.len() as u64;
+    let param = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+        Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: &param, ..Default::default() };
+    let mut serialized = None;
+    D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut serialized, None)?;
+    let serialized = serialized.unwrap();
+    let root: ID3D12RootSignature = dev.CreateRootSignature(0, std::slice::from_raw_parts(serialized.GetBufferPointer() as *const u8, serialized.GetBufferSize()))?;
+    let pso: ID3D12PipelineState = dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::transmute_copy(&root),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const c_void, BytecodeLength: cs.len() },
+        ..Default::default()
+    })?;
+
+    let src = buffer(dev, D3D12_HEAP_TYPE_UPLOAD, len, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    let work = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, len, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    let dst = buffer(dev, D3D12_HEAP_TYPE_READBACK, len, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    std::ptr::copy_nonoverlapping(input.as_ptr(), mapped(&src), input.len());
+    // one submit per step: a buffer is back in COMMON after each
+    let step = |record: &dyn Fn(&ID3D12GraphicsCommandList)| {
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        record(&list);
+        run(dev, queue, &list);
+    };
+    step(&|list| list.CopyBufferRegion(&work, 0, &src, 0, len));
+    step(&|list| {
+        list.SetComputeRootSignature(&root);
+        list.SetPipelineState(&pso);
+        list.SetComputeRootUnorderedAccessView(0, work.GetGPUVirtualAddress());
+        list.Dispatch(input.len() as u32 / 4, 1, 1);
+    });
+    step(&|list| list.CopyBufferRegion(&dst, 0, &work, 0, len));
+    Ok(std::slice::from_raw_parts(mapped(&dst), input.len()).to_vec())
+}
+
+/// `own_vkd3d/affine.spv` is `affine.dxil` through the dxil-spirv of `third_party/vkd3d-proton`
+/// (`dxil-spirv affine.dxil --output affine.spv --root-descriptor uav 0 0`).
+#[test]
+fn gpu_a_spirv_blob_runs_as_the_dxil_it_was_converted_from() {
+    if !crate::util::under_wine() {
+        return crate::gpu::recomp::runner::skip_test("SPIR-V blobs are vkd3d-proton's");
+    }
+    let Some(dev) = device() else {
+        return crate::gpu::recomp::runner::skip_test("no D3D12 device");
+    };
+    unsafe {
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let input: Vec<u32> = (0..64).map(|i| 1000 + 17 * i).collect();
+        let want: Vec<u32> = input.iter().enumerate().map(|(i, v)| v * 3 + 7 + i as u32).collect();
+        let from_dxil = affine(&dev, &queue, include_bytes!("own_vkd3d/affine.dxil"), &input).expect("the DXIL pipeline");
+        assert_eq!(from_dxil, want);
+        let blob = spirv_blob(include_bytes!("own_vkd3d/affine.spv"), [4, 1, 1]);
+        let from_spirv = affine(&dev, &queue, &blob, &input).expect("a pipeline from a SPIR-V blob");
+        assert_eq!(from_spirv, from_dxil);
     }
 }
