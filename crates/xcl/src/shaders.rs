@@ -2797,7 +2797,7 @@ impl Pipelines {
         };
         if _claim.is_some() {
             // The previous owner can publish and close between our first lookup and OPEN_ALWAYS.
-            loaded = path.as_deref().and_then(driver_cache::load);
+            loaded = path.as_deref().and_then(driver_cache::reload);
             cached = loaded.as_ref().map(driver_cache::LoadedBlob::shared);
             if cached.is_none() && over_cap {
                 self.capped.fetch_add(1, Ordering::Relaxed);
@@ -2809,7 +2809,7 @@ impl Pipelines {
         let _permit = RunningPermit::enter(&self.running, self.most);
         // (another process may have written the blob while this one waited for its turn)
         if cached.is_none() {
-            loaded = path.as_deref().and_then(driver_cache::load);
+            loaded = path.as_deref().and_then(driver_cache::reload);
             cached = loaded.as_ref().map(driver_cache::LoadedBlob::shared);
         }
         // (a blob is written where this process may write it: it claimed the pipeline, or the
