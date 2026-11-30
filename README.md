@@ -437,6 +437,10 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
     interval (`SetFrameIntervalX`) is kept. `0`, `off` or `uncapped` removes the cap, so
     `WaitFrameEventX` returns at once with a fresh token. A number of microseconds is an upper
     bound on the interval, never below 1000: `8333` for 120 Hz, `4167` for 240 Hz.
+  - `XCL_SLEEP_HOLD=<ms>`: the shortest title sleep from which time XCL holds the thread
+    waiting for a pipeline still being built is not counted (100 ms by default). Shorter
+    sleeps pass through unchanged. `0` counts held time as well; a value that is not a
+    number keeps the default.
   - `XCL_WAIT_TIMEOUT_MS` and `XCL_GPU_WAIT_TIMEOUT_MS`, for diagnostics: the longest XCL waits
     for a `Wait32BitValueX` / `Wait64BitValueX` that nothing satisfies (2000 ms) and the
     watchdog for a GPU queue wait (5000 ms). A value that is not a number above 0 keeps the
