@@ -2208,6 +2208,8 @@ mod pipeline_cap_tests {
         use super::{Pipelines, recomp, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
         use windows::Win32::Graphics::Direct3D12::*;
+        // its pipelines go into any library build another test has active
+        let _serial = crate::shaders::pipeline_library::BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
 
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
