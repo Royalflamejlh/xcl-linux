@@ -209,6 +209,9 @@ fn map_image_ex(path: &Path, is_main: bool) -> Result<Arc<MappedModule>, String>
 
     // 6. page protections
     unsafe {
+        if is_main {
+            crate::image_patches::apply(base, size, &name);
+        }
         let mut old = 0u32;
         VirtualProtect(base as *const c_void, pe.size_of_headers as usize, PAGE_READONLY, &mut old);
         for s in &pe.sections {

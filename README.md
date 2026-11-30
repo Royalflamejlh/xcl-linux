@@ -462,6 +462,10 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
     waiting for a pipeline still being built is not counted (100 ms by default). Shorter
     sleeps pass through unchanged. `0` counts held time as well; a value that is not a
     number keeps the default.
+  - `XCL_IMAGE_PATCHES=<file>`: byte patches of the main executable that you supply, applied after it is
+    mapped and before it runs. One site a line, in hex: `<offset> <bytes there> -> <bytes to write>`, or
+    `<offset> <bytes there> =` to only check a site; `#` starts a comment. Nothing is written unless
+    every line's bytes are there. XCL ships no patch file.
   - `XCL_WAIT_TIMEOUT_MS` and `XCL_GPU_WAIT_TIMEOUT_MS`, for diagnostics: the longest XCL waits
     for a `Wait32BitValueX` / `Wait64BitValueX` that nothing satisfies (2000 ms) and the
     watchdog for a GPU queue wait (5000 ms). A value that is not a number above 0 keeps the

@@ -10,6 +10,7 @@ This branch is for trying things, not for merging. It is `linux/stack` (see `REA
     `XCL_COMPILE_BUDGET_MB=0` turns it off);
   - `XCL_TEXTURE_RELEASE=1`: cold by-address textures give their video-memory pages back and get them again on use;
   - `XCL_PREPARE_TITLE_PSO_CACHE=1`: the launch pass also builds the pipelines of the title's own pipeline cache;
+  - `XCL_IMAGE_PATCHES=<file>`: byte patches of the main executable from a file you supply (XCL ships none).
 - **Its own vkd3d-proton**: a submodule at `third_party/vkd3d-proton` with the patches in `linux/vkd3d/`, built by
   `linux/build-vkd3d.sh` (see "The branch's own vkd3d-proton" in `README.md` here). Stock vkd3d-proton `master` works too.
 
