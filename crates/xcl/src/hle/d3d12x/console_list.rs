@@ -649,10 +649,10 @@ unsafe extern "system" fn cl_copy_texture_region(this: *mut c_void, dst: *const 
 unsafe extern "system" fn cl_barrier(this: *mut c_void, _n: u32, _barriers: *const c_void) {
     push(this as usize, &[BARRIER_MARKER]);
 }
-unsafe extern "system" fn cl_allocate_upload_memory(this: *mut c_void, size: usize, align: usize) -> *mut u8 {
+unsafe extern "system" fn cl_allocate_upload_memory(this: *mut c_void, size: u32, align: u32) -> *mut u8 {
     let Some(u) = crate::gpu::uma::get() else { return std::ptr::null_mut() };
-    let size = size.max(16);
-    let align = align.max(16);
+    let size = (size as usize).max(16);
+    let align = (align as usize).max(16);
     if size <= crate::gpu::uma::ARENA_BLOCK / 2 {
         if let Some(p) = with_list(this as usize, |st| st.arena.take(u, size, align, &mut st.uma)).flatten() {
             return p;
@@ -1395,6 +1395,46 @@ mod tests {
             assert_eq!((bound.len(), has_sampler), (2, true));
 
             list.Close().unwrap();
+        }
+    }
+
+    #[test]
+    fn allocate_from_command_allocator_ignores_upper_32_register_bits() {
+        type RawAllocFn = unsafe extern "system" fn(*mut c_void, u64, u64) -> *mut u8;
+        let poisoned_size = 0xDEAD_BEEF_0000_0040u64;
+        let poisoned_align = 0xCAFE_BABE_0000_0020u64;
+
+        // 1. Default command list hook (`bind::allocate_from_command_allocator_x`, slot #148).
+        let list = 0x7301_AB01usize as *mut c_void;
+        let raw_bind: RawAllocFn = unsafe { std::mem::transmute(super::super::bind::allocate_from_command_allocator_x as usize) };
+        let p = unsafe { raw_bind(list, poisoned_size, poisoned_align) };
+        assert!(!p.is_null(), "bind #148 must ignore upper 32 bits of UINT size/alignment");
+        assert_eq!(p as usize % 0x20, 0, "allocation must honor 32-byte alignment");
+        super::super::bind::forget(list);
+
+        // 2. Console compute command list hook (`cl_allocate_upload_memory`, slot #148).
+        let cl = 0x7301_AB02usize as *mut c_void;
+        LISTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(
+            cl as usize,
+            ListState {
+                pc: 0,
+                allocator: 0,
+                refs: 1,
+                chunks: Vec::new(),
+                uma: Vec::new(),
+                arena: crate::gpu::uma::Arena::default(),
+            },
+        );
+        let raw_cl: RawAllocFn = unsafe { std::mem::transmute(cl_allocate_upload_memory as usize) };
+        let p2 = unsafe { raw_cl(cl, poisoned_size, poisoned_align) };
+        assert!(!p2.is_null(), "console_list #148 must ignore upper 32 bits of UINT size/alignment");
+        assert_eq!(p2 as usize % 0x20, 0, "console_list allocation must honor 32-byte alignment");
+        if let Some(st) = LISTS.lock().unwrap().as_mut().and_then(|m| m.remove(&(cl as usize))) {
+            if let Some(u) = crate::gpu::uma::get() {
+                for ptr in st.uma {
+                    u.free(ptr);
+                }
+            }
         }
     }
 }
