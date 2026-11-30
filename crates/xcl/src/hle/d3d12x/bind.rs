@@ -3162,6 +3162,7 @@ unsafe fn prepare_two_pass_stage(
     let first = first_window(super::real::uma_window_va(0), u.shadowed())?;
     let (layout, args, heaps) = with(this, |s| (s.layout_gfx.clone(), s.args_gfx.clone(), s.heaps));
     want_root_views(layout.as_deref(), &args, super::view_want::Path::MeshStage);
+    super::texture_release::bound(u, layout.as_deref(), &args);
     let copy = |bytes: &[u8]| -> Result<usize, String> {
         let p = with(this, |s| s.arena.take(u, bytes.len().max(16), 256, &mut s.uma)).ok_or("unified memory is full")?;
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
@@ -5395,6 +5396,7 @@ unsafe fn bind_abi_with_root_resolved(
     let prepared = prepare_abi_state(this, u, gfx, user_sgprs)?;
     let PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator, heaps } = prepared;
     want_root_views(layout.as_deref(), &args, super::view_want::Path::RootView);
+    super::texture_release::bound(u, layout.as_deref(), &args);
     if super::placements::any_superseded() {
         note_superseded_in_tables(u, layout.as_deref(), &args);
     }
