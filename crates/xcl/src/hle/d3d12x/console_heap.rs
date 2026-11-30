@@ -1083,6 +1083,15 @@ fn finish_view_slot(h: &Heap, k: u32, page: Option<(u32, u32)>) -> Slot {
     Slot { generation: h.generation, at: h.shadow + (k * SLOT) as usize, index, pc_srv: h.pc_cpu + (2 * k * h.inc) as u64, pc_uav: h.pc_cpu + uav, pc_gpu_uav, sampler: false, shared_srv, k, remaining: h.n - k }
 }
 
+/// Remaining 32-byte view slots from `addr` to the end of the containing registered view heap,
+/// without allocating shared-heap pages. Returns `None` if `addr` is not inside a view heap.
+pub fn view_heap_remaining_slots(addr: usize) -> Option<usize> {
+    let heaps = HEAPS.lock().unwrap();
+    let h = heaps.iter().find(|h| !h.sampler && addr >= h.shadow && addr < h.shadow + (h.n as usize) * (SLOT as usize))?;
+    let k = (addr - h.shadow) / (SLOT as usize);
+    Some((h.n as usize).saturating_sub(k))
+}
+
 /// The slot behind a console CPU handle (None: not one of XCL's console heaps). A view slot
 /// of a heap in the shared heap gets its page's place there now if the page has none yet; one
 /// whose page finds no room there gets index 0, the null SRV / UAV pair.

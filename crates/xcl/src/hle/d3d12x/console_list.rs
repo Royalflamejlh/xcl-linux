@@ -66,12 +66,22 @@ pub enum Param {
     Table { at: u32 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableRange {
+    /// Descriptor slot offset from the start of the descriptor table.
+    pub start: u32,
+    /// Number of descriptors (`None` = unbounded, `u32::MAX` in RTS0).
+    pub count: Option<u32>,
+}
+
 /// Where a root signature's arguments go: all of them packed in order (`at`, `size` bytes);
 /// the first `inline` bytes of that are passed in user SGPRs (compute from s4, graphics
 /// stages from s8: `inline_gfx` bytes), the rest is the table.
 #[derive(Debug, Default)]
 pub struct Layout {
     pub params: Vec<Param>,
+    /// Declared SRV/UAV descriptor intervals per descriptor-table parameter (`(at, ranges)`).
+    pub table_ranges: Vec<(u32, Vec<TableRange>)>,
     pub size: u32,
     pub inline: u32,
     pub inline_gfx: u32,
@@ -150,6 +160,7 @@ pub fn layout_from_blob(blob: &[u8]) -> Option<Layout> {
         None => blob.to_vec(),
     };
     let r = |o: usize| rts0.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let version = r(0)?;
     let (n, poff) = (r(4)? as usize, r(8)? as usize);
     let flags = r(20).unwrap_or(0);
     let mut l = Layout { heaps: [CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, SAMPLER_HEAP_DIRECTLY_INDEXED].map(|f| flags & f != 0), ..Default::default() };
@@ -164,7 +175,34 @@ pub fn layout_from_blob(blob: &[u8]) -> Option<Layout> {
         let p = match ty {
             1 => Param::Constants { at: l.size, count: r(pay + 8)? },
             2..=4 => Param::Descriptor { at: l.size },
-            _ => Param::Table { at: l.size },
+            _ => {
+                if ty == 0 {
+                    let mut ranges = Vec::new();
+                    if let (Some(nr), Some(roff)) = (r(pay), r(pay + 4)) {
+                        let stride = if version >= 2 { 24usize } else { 20usize };
+                        let off_field = if version >= 2 { 20usize } else { 16usize };
+                        let mut next_offset = 0u32;
+                        for j in 0..nr as usize {
+                            let Some(base) = (roff as usize).checked_add(j.checked_mul(stride).unwrap_or(usize::MAX)) else { break };
+                            let (Some(rty), Some(num), Some(raw_off)) = (r(base), r(base + 4), r(base + off_field)) else { break };
+                            let start = if raw_off == u32::MAX { next_offset } else { raw_off };
+                            let count = if num == u32::MAX { None } else { Some(num) };
+                            next_offset = match count {
+                                Some(c) => start.saturating_add(c),
+                                None => u32::MAX,
+                            };
+                            // 0 = SRV, 1 = UAV (only views that can reference a placed target)
+                            if (rty == 0 || rty == 1) && num != 0 {
+                                ranges.push(TableRange { start, count });
+                            }
+                        }
+                    }
+                    if !ranges.is_empty() {
+                        l.table_ranges.push((l.size, ranges));
+                    }
+                }
+                Param::Table { at: l.size }
+            }
         };
         let bytes = match p {
             Param::Constants { count, .. } => count.checked_mul(4)?,
@@ -1310,6 +1348,42 @@ mod tests {
         assert_eq!(got[8], 0x200);
         assert_eq!(got[9], 7);
         assert_eq!(&got[16..], &[1, 2, 0x5000, 4, 0x80]);
+    }
+
+    /// A root signature whose only parameter is a descriptor table, in RTS0 `version` (1: 1.0,
+    /// 2: 1.1), with `ranges` of (range type, descriptors, offset from the table start).
+    fn rts0_table(version: u32, ranges: &[(u32, u32, u32)]) -> Vec<u8> {
+        // header (24 B), one parameter (12 B), its table payload (8 B), then the ranges
+        let (param, pay, roff) = (24u32, 36u32, 44u32);
+        let mut r = vec![version, 1, param, 0, 0, 0, 0, 0, pay, ranges.len() as u32, roff];
+        for &(ty, num, off) in ranges {
+            if version >= 2 {
+                r.extend([ty, num, 0, 0, 0, off]);
+            } else {
+                r.extend([ty, num, 0, 0, off]);
+            }
+        }
+        r.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// A table's SRV and UAV ranges are kept with their offsets from the table start (appended
+    /// ones after the range before them, unbounded ones without a count); CBV and sampler ranges
+    /// cannot name a placed target and are left out. Both range layouts (1.0: 20 bytes, 1.1: 24).
+    #[test]
+    fn descriptor_tables_keep_their_srv_and_uav_ranges() {
+        const APPEND: u32 = u32::MAX;
+        for version in [1, 2] {
+            // SRV 4 at 0, CBV 2 appended (4..6), UAV unbounded appended (6..), sampler 1 at 0
+            let blob = rts0_table(version, &[(0, 4, 0), (2, 2, APPEND), (1, u32::MAX, APPEND), (3, 1, 0)]);
+            let l = layout_from_blob(&blob).expect("layout");
+            assert_eq!(l.table_ranges, vec![(0, vec![TableRange { start: 0, count: Some(4) }, TableRange { start: 6, count: None }])], "version {version}");
+            // an SRV range past the first 256 slots, at an explicit offset
+            let blob = rts0_table(version, &[(1, 8, 300)]);
+            assert_eq!(layout_from_blob(&blob).expect("layout").table_ranges, vec![(0, vec![TableRange { start: 300, count: Some(8) }])], "version {version}");
+            // a table of constant buffers only: nothing to look at
+            let blob = rts0_table(version, &[(2, 16, 0)]);
+            assert!(layout_from_blob(&blob).expect("layout").table_ranges.is_empty(), "version {version}");
+        }
     }
 
     #[test]
