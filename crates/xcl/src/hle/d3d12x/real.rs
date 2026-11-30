@@ -4539,6 +4539,7 @@ unsafe extern "system" fn dev_create_committed_resource_x(this: *mut c_void, pro
     let hr = dev_create_committed_resource(this, props, flags, desc, st as usize, clear, riid, ppv);
     if hr >= 0 && pc_full.is_some() && !ppv.is_null() && !(*ppv).is_null() {
         super::depth_uav::note_created(*ppv, &(console_desc as *const [u8; 0x38]).read_unaligned(), None, st);
+        super::barrier_groups::note_created(*ppv as usize, st);
         super::lut3d::created("CreateCommittedResource (a PC resource: not in the title's memory)", *ppv, Some(&(console_desc as *const [u8; 0x38]).read_unaligned()), None, false, st);
     }
     if hr < 0 {
@@ -5217,6 +5218,7 @@ unsafe fn placed_in_heap_x(this: *mut c_void, heap: usize, offset: usize, desc: 
     let hr = hr3.unwrap_or(hr2);
     if hr >= 0 && is_texture && !ppv.is_null() && !(*ppv).is_null() {
         super::depth_uav::note_created(*ppv, &x, None, st);
+        super::barrier_groups::note_created(*ppv as usize, st);
     }
     hr
 }
@@ -5257,6 +5259,7 @@ unsafe fn own_memory_if_larger_on_the_pc(this: *mut c_void, heap: usize, offset:
     }
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
         super::depth_uav::note_created(*ppv, &x, None, made_in);
+        super::barrier_groups::note_created(*ppv as usize, made_in);
     }
     static N: AtomicU64 = AtomicU64::new(0);
     if N.fetch_add(1, Ordering::Relaxed) < 8 {
