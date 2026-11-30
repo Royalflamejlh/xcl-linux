@@ -132,8 +132,12 @@ pub fn backend() -> Backend {
     backend_with_remap(false)
 }
 
-pub(crate) fn backend_before_guest() -> Backend {
-    backend_with_remap(true)
+pub(crate) fn backend_before_guest() -> Result<Backend, String> {
+    let backend = backend_with_remap(true);
+    match crate::shaders::pipeline_library::startup_error() {
+        Some(reason) => Err(reason.to_owned()),
+        None => Ok(backend),
+    }
 }
 
 /// Call a function of the system d3d12.dll by name.

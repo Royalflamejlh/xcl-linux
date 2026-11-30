@@ -27,9 +27,12 @@ struct Active {
 }
 
 static ACTIVE: std::sync::OnceLock<Active> = std::sync::OnceLock::new();
+static STARTUP_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-pub(crate) fn activate(device: &ID3D12Device) -> std::result::Result<(), String> {
-    let Some(ready) = super::warm_library::take_ready() else { return Ok(()) };
+fn open_ready(
+    device: &ID3D12Device,
+    ready: super::warm_library::Ready,
+) -> std::result::Result<Active, String> {
     let driver = crate::hle::d3d12x::real::preparation_driver_identity(device)
         .ok_or("Pipeline library: runtime driver identity is unavailable")?;
     if driver != ready.driver { return Err("Pipeline library: runtime adapter or driver differs from the prepared cache".into()) }
@@ -42,10 +45,38 @@ pub(crate) fn activate(device: &ID3D12Device) -> std::result::Result<(), String>
     if let Some((path, bytes)) = ready.migration {
         write_atomic(&path, &bytes).map_err(|e| format!("Pipeline library: writing migrated receipt: {e}"))?;
     }
-    if ACTIVE.set(Active { graphics, compute, names: std::array::from_fn(|_| std::sync::Mutex::new(())) }).is_ok() {
-        crate::xlog_info!("Pipeline library: activated prepared PSOs for lazy runtime loading");
+    Ok(Active { graphics, compute, names: std::array::from_fn(|_| std::sync::Mutex::new(())) })
+}
+
+fn activation_failure(reason: String, strict: bool) -> Option<String> {
+    if strict { Some(reason) } else { None }
+}
+
+pub(crate) fn activate(device: &ID3D12Device) {
+    let Some(ready) = super::warm_library::take_ready() else { return };
+    match open_ready(device, ready) {
+        Ok(active) => {
+            if ACTIVE.set(active).is_ok() {
+                crate::xlog_info!("Pipeline library: activated prepared PSOs for lazy runtime loading");
+            }
+        }
+        Err(reason) => match activation_failure(
+            reason.clone(),
+            std::env::var("XCL_PREPARE_CACHE_ONLY").is_ok_and(|v| v.trim() == "1"),
+        ) {
+            Some(reason) => {
+                crate::xlog_error!("{reason}");
+                let _ = STARTUP_ERROR.set(reason);
+            }
+            None => crate::xlog_warn!(
+                "{reason}; prepared cache ignored, continuing with runtime pipeline creation"
+            ),
+        },
     }
-    Ok(())
+}
+
+pub(crate) fn startup_error() -> Option<&'static str> {
+    STARTUP_ERROR.get().map(String::as_str)
 }
 
 fn with_name<T>(name: &str, f: impl FnOnce(&Active) -> Option<windows::core::Result<T>>) -> Option<T> {
@@ -239,7 +270,9 @@ impl NativeLibrary {
 
 #[cfg(test)]
 mod tests {
-    use super::{abort, begin, finish, store, NativeLibrary, BUILD_TEST};
+    use super::{
+        abort, activation_failure, begin, finish, open_ready, store, NativeLibrary, BUILD_TEST,
+    };
     use crate::gpu::recomp;
     use crate::shaders::Pipelines;
     use std::mem::ManuallyDrop;
@@ -277,6 +310,35 @@ void main() { output.Store(0, 42); }
         let dxil = recomp::dxc::compile(source, "main", "cs_6_6", &[]).expect("DXC compile");
         let root = unsafe { pipelines.dev.CreateRootSignature(0, &dxil) }.expect("root signature");
         Some((pipelines, dxil, root))
+    }
+
+    #[test]
+    fn activation_failure_continues_normally_and_stops_cache_only_launches() {
+        assert_eq!(activation_failure("bad library".into(), false), None);
+        assert_eq!(activation_failure("bad library".into(), true).as_deref(), Some("bad library"));
+    }
+
+    #[test]
+    fn corrupt_ready_bytes_are_rejected_by_the_runtime_device() {
+        let pipelines = match Pipelines::new() {
+            Ok(pipelines) => pipelines,
+            Err(reason) => { recomp::runner::skip_test(&format!("no D3D12 device: {reason}")); return; }
+        };
+        if !NativeLibrary::supported(&pipelines.dev) {
+            recomp::runner::skip_test("adapter does not support D3D12 pipeline libraries");
+            return;
+        }
+        let ready = super::super::warm_library::Ready {
+            graphics: Some(vec![0x5a; 256].into()),
+            compute: None,
+            driver: crate::hle::d3d12x::real::preparation_driver_identity(&pipelines.dev).unwrap(),
+            migration: None,
+        };
+        let error = match open_ready(&pipelines.dev, ready) {
+            Ok(_) => panic!("corrupt pipeline-library bytes were accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("graphics activation failed"), "{error}");
     }
 
     fn compute_desc(dxil: &[u8], root: &ID3D12RootSignature) -> D3D12_COMPUTE_PIPELINE_STATE_DESC {
