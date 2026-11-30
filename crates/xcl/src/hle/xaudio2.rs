@@ -1778,7 +1778,7 @@ mod tests {
                 let voices = DECODED_VOICES.lock().unwrap();
                 let h = voices.as_ref().and_then(|m| m.get(&(voice as usize))).expect("decoded voice");
                 let live = h.state.live_buffers.lock().unwrap();
-                live.values().find(|b| b.orig_context == ctx).map(|b| b._pcm.to_vec()).unwrap_or_default()
+                live.values().find(|b| b.orig_context == ctx).map(|b| b._pcm.iter().flat_map(|v| v.to_le_bytes()).collect()).unwrap_or_default()
             };
             let fresh = || xma_stream_config(fmt).unwrap().and_then(xma2::Decoder::new).unwrap();
             let pcm_bytes = |s: Vec<i16>| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };

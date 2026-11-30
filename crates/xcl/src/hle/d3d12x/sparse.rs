@@ -8274,6 +8274,12 @@ impl State {
     }
 }
 
+/// `before_execute` without a look, for the integration test of its queue waits.
+#[doc(hidden)]
+pub unsafe fn before_execute_for_test(queue: &ID3D12CommandQueue, dirty: &[usize], page: usize) {
+    before_execute(queue, dirty, page, None);
+}
+
 /// Before a title submit on `queue`: what the title committed and decommitted mapped and unmapped
 /// on the GPU, the tiles over CPU views and what they show, and the CPU writes at `dirty` (pages
 /// of `page` bytes, sorted) uploaded; the queue then waits for all of it. `look`

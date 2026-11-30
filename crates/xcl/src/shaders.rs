@@ -1470,7 +1470,7 @@ mod worker_stack_tests {
         // (a missing file: no translation, no device, nothing written to a cache)
         let missing = std::env::temp_dir().join(format!("xcl-precompile-stack-{}.bin", std::process::id()));
         let input = super::Input::Files(vec![missing]);
-        super::precompile(&input, 1, 4, Some(false), None, false, None, None, None, std::time::Instant::now(), None, None).unwrap();
+        super::precompile(&input, 1, 4, Some(false), None, None, None, None, std::time::Instant::now(), None, None).unwrap();
         let seen = PRECOMPILE_THREADS.lock().unwrap();
         assert!(!seen.is_empty());
         for (stack, name) in seen.iter() {

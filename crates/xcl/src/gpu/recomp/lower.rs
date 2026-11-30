@@ -3823,7 +3823,7 @@ pub(crate) mod tests {
             fn read_lane(&mut self, v: u32, l: u32) -> u32 { self.inner.read_lane(v, l) }
             fn read_lane_half(&mut self, v: u32, l: u32) -> u32 { self.inner.read_lane_half(v, l) }
             fn count_bits(&mut self, v: u32) -> u32 { self.inner.count_bits(v) }
-            fn foreign(&mut self, _d: &Decoded, guard: u32, inputs: &[(Var, u32)], outputs: &[Var]) -> R<Vec<u32>> {
+            fn foreign(&mut self, _d: &Decoded, guard: u32, _mask: Option<(u32, u32)>, inputs: &[(Var, u32)], outputs: &[Var]) -> R<Vec<u32>> {
                 let scc_in = inputs.iter().find_map(|&(v, x)| (v == Var::Scc).then_some(x));
                 self.foreign_scc.push(scc_in);
                 let scc_val = match scc_in {

@@ -5228,7 +5228,7 @@ pub(super) mod tests {
             let rt_known: texture_upload::Known = Default::default();
             for (r, at, k, target) in [(res, gpu, &known, false), (rt, gpu + PAGE, &rt_known, true)] {
                 texture_upload::all_sent(k, at, PAGE);
-                let e = Entry { device: 0, va: at, src: at, in_gpu_view: true, paged: true, tex: Arc::clone(&tex), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(k), target, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true };
+                let e = Entry { device: 0, va: at, src: at, in_gpu_view: true, paged: true, tex: Arc::clone(&tex), cap: None, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(k), target, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true };
                 TEXTURES.lock().unwrap().insert(r, e);
                 TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
             }
@@ -5296,7 +5296,7 @@ pub(super) mod tests {
             let res = 0x7E57_0000_D000usize;
             let known: texture_upload::Known = Default::default();
             texture_upload::all_sent(&known, gpu, PAGE);
-            let e = Entry { device: 0, va: gpu, src: gpu, in_gpu_view: true, paged: true, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true };
+            let e = Entry { device: 0, va: gpu, src: gpu, in_gpu_view: true, paged: true, tex, cap: None, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true };
             TEXTURES.lock().unwrap().insert(res, e);
             TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
             let all: Vec<usize> = (gpu..gpu + PAGE).step_by(0x1000).collect();
@@ -7096,6 +7096,7 @@ pub(super) mod tests {
             src: va,
             in_gpu_view: false,
             tex: Arc::clone(&tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written: false,

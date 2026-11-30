@@ -292,6 +292,7 @@ fn a_worker_reads_a_file_on_a_handle_of_its_own() {
         id: 0x7E57_0001,
         path: path.to_string_lossy().encode_utf16().collect(),
         file: Mutex::new(Some(handle.clone())),
+        cache: OnceLock::new(),
     });
     thread::spawn(move || {
         let mut bytes = [0u8; 4];
@@ -301,7 +302,7 @@ fn a_worker_reads_a_file_on_a_handle_of_its_own() {
         let own = own.expect("the worker opened the file again");
         assert!(!Arc::ptr_eq(&own, &handle), "not the title's handle");
         // a path that no longer opens: the request's own handle
-        let gone = Arc::new(FileInner { id: 0x7E57_0002, path: "Z:\\no\\such\\file".encode_utf16().collect(), file: Mutex::new(Some(handle.clone())) });
+        let gone = Arc::new(FileInner { id: 0x7E57_0002, path: "Z:\\no\\such\\file".encode_utf16().collect(), file: Mutex::new(Some(handle.clone())), cache: OnceLock::new() });
         read_source(&Source { file: gone, handle: handle.clone(), offset: 8 }, &mut bytes[..2]).unwrap();
         assert_eq!(&bytes[..2], b"89");
         let mut past = [0u8; 4];

@@ -43,17 +43,17 @@ fn a_wait_for_a_later_signal_on_another_queue_does_not_hang() {
         let done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
 
         // A: earlier work, then a wait for what B signals later
-        sparse::before_execute(&qa, &[], 0x1000);
+        sparse::before_execute_for_test(&qa, &[], 0x1000);
         qa.ExecuteCommandLists(&[Some(la.clone())]);
         qa.Wait(&f, 1).unwrap();
         // the CPU writes, A submits
         std::ptr::write_bytes(a as *mut u8, 1, 0x1000);
-        sparse::before_execute(&qa, &[a], 0x1000);
+        sparse::before_execute_for_test(&qa, &[a], 0x1000);
         qa.ExecuteCommandLists(&[Some(la2)]);
         qa.Signal(&done, 1).unwrap();
         // the CPU writes again, B submits and signals F
         std::ptr::write_bytes((a + 0x1_0000) as *mut u8, 2, 0x1000);
-        sparse::before_execute(&qb, &[a + 0x1_0000], 0x1000);
+        sparse::before_execute_for_test(&qb, &[a + 0x1_0000], 0x1000);
         qb.ExecuteCommandLists(&[Some(lb)]);
         qb.Signal(&f, 1).unwrap();
 

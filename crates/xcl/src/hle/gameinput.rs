@@ -1758,16 +1758,10 @@ mod tests {
 
         let gate = Arc::new(CallbackGate::new());
         let g = input();
-        let mut token = 0u64;
-        unsafe {
-            assert_eq!(
-                register_reading_callback(g, std::ptr::null_mut(), KIND_GAMEPAD, 0.0, Arc::as_ptr(&gate) as *mut c_void, Some(self_unreg_then_block), &mut token),
-                S_OK
-            );
-        }
+        let token = track_test_reading_callback(Arc::as_ptr(&gate) as *mut c_void, self_unreg_then_block);
 
         let dispatch_thread = std::thread::spawn(|| {
-            dispatch_reading_callbacks(GamepadState { buttons: A, ..Default::default() });
+            dispatch_test_reading(A);
         });
         gate.wait_entered();
 
@@ -1794,15 +1788,9 @@ mod tests {
         let _serial = READING_CB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let gate = Arc::new(CallbackGate::new());
         let g = input();
-        let mut token = 0u64;
-        unsafe {
-            assert_eq!(
-                register_reading_callback(g, std::ptr::null_mut(), KIND_GAMEPAD, 0.0, Arc::as_ptr(&gate) as *mut c_void, Some(gated_reading_cb), &mut token),
-                S_OK
-            );
-        }
+        let token = track_test_reading_callback(Arc::as_ptr(&gate) as *mut c_void, gated_reading_cb);
         let dispatch_thread = std::thread::spawn(|| {
-            dispatch_reading_callbacks(GamepadState { buttons: B, ..Default::default() });
+            dispatch_test_reading(B);
         });
         gate.wait_entered();
         unsafe { stop_callback(g, token) };
