@@ -171,7 +171,7 @@ fn sdwa_compare_destination_is_a_write_to_the_analyses() {
         insts.push(d);
     }
     assert_eq!((insts[4].inst.name, insts[5].inst.name, insts[6].inst.name), ("IMAGE_SAMPLE", "V_CMP_LT_F32", "IMAGE_SAMPLE"));
-    let samplers = super::constant_samplers(&insts, &Default::default());
+    let samplers = super::constant_samplers(&insts, &Default::default(), true);
     assert_eq!(samplers.into_iter().collect::<Vec<_>>(), [(insts[4].pc, [1, 2, 3, 4])]);
 }
 

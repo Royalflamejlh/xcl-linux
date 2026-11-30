@@ -3176,7 +3176,7 @@ mod shader_cache_tests {
         //    write neither `.bin` nor `.err`, and allow a valid translation afterward.
         let blob1 = b"console-bad-whole-dxil";
         let err = translated::cached_rerouted(&dir, ident, 7, blob1, Stage::Compute, 0, 1, false, || {
-            Ok((Compiled { dxil: bad_bytes.clone(), samplers: Vec::new(), dispatch_chain: None }, true))
+            Ok((Compiled { dxil: bad_bytes.clone(), samplers: Vec::new(), dispatch_chain: None, dispatch_remap: None }, true))
         })
         .err()
         .expect("cached_rerouted must reject invalid whole DXIL");
