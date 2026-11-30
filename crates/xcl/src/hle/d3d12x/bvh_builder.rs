@@ -7,6 +7,10 @@
 //! compute programs through the sparse windows, which none of those see: in a retail title all
 //! of a build's destination tiles and every compaction copy's had none, so what the builder
 //! wrote went nowhere and the structures read as zeros (rays found nothing).
+//!
+//! A build's scratch needs more: the title maps physical pages there whose bytes XCL keeps at
+//! another address, so the address stays reserved and no commit lists its tiles at all
+//! (`sparse::will_write_unbacked` gives them tiles of their own).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -87,19 +91,24 @@ fn hook_for(name: &str) -> Option<(&'static AtomicUsize, usize)> {
     }
 }
 
-/// What build `b` writes on the GPU: its destination, for the bytes the builder's own
-/// `prebuild` gives as the most it writes there (remembered in `sizes` for a copy of it).
-unsafe fn build_writes(prebuild: PrebuildFn, this: *mut c_void, b: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, sizes: &mut HashMap<u64, u64>) -> Option<(u64, u64)> {
+/// What build `b` writes on the GPU: its destination and its scratch, for the bytes the
+/// builder's own `prebuild` gives as the most it writes there (the destination's remembered in
+/// `sizes` for a copy of it).
+unsafe fn build_writes(prebuild: PrebuildFn, this: *mut c_void, b: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, sizes: &mut HashMap<u64, u64>) -> Vec<(u64, u64)> {
     if b.DestAccelerationStructureData == 0 {
-        return None;
+        return Vec::new();
     }
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     prebuild(this, &b.Inputs, std::ptr::null(), &mut info);
-    if info.ResultDataMaxSizeInBytes == 0 {
-        return None;
+    let mut out = Vec::new();
+    if info.ResultDataMaxSizeInBytes != 0 {
+        sizes.insert(b.DestAccelerationStructureData, info.ResultDataMaxSizeInBytes);
+        out.push((b.DestAccelerationStructureData, info.ResultDataMaxSizeInBytes));
     }
-    sizes.insert(b.DestAccelerationStructureData, info.ResultDataMaxSizeInBytes);
-    Some((b.DestAccelerationStructureData, info.ResultDataMaxSizeInBytes))
+    if b.ScratchAccelerationStructureData != 0 && info.ScratchDataSizeInBytes != 0 {
+        out.push((b.ScratchAccelerationStructureData, info.ScratchDataSizeInBytes));
+    }
+    out
 }
 
 /// What a copy of `source` to `dest` writes: as much as `source`'s build could write (a clone
@@ -111,9 +120,11 @@ fn copy_writes(dest: u64, source: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUC
     sizes.get(&source).map(|&n| (dest, n))
 }
 
-/// The GPU writes `[va, va + len)`: its tiles get video memory before the list runs.
+/// The GPU writes `[va, va + len)`: its tiles get video memory before the list runs, those
+/// listed with none and those no commit listed.
 fn give(va: u64, len: u64) {
     super::sparse::will_write(va as usize, len as usize);
+    super::sparse::will_write_unbacked(va as usize, len as usize);
 }
 
 unsafe fn give_build(this: *mut c_void, b: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC) {
@@ -124,9 +135,8 @@ unsafe fn give_build(this: *mut c_void, b: &D3D12_BUILD_RAYTRACING_ACCELERATION_
         return;
     }
     let prebuild: PrebuildFn = std::mem::transmute(pf);
-    let mut g = SIZES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((va, len)) = build_writes(prebuild, this, b, g.get_or_insert_with(HashMap::new)) {
-        drop(g);
+    let writes = build_writes(prebuild, this, b, SIZES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new));
+    for (va, len) in writes {
         give(va, len);
     }
 }
@@ -173,17 +183,19 @@ mod tests {
         *out = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO { ResultDataMaxSizeInBytes: 0x3000, ScratchDataSizeInBytes: 0x1800, UpdateScratchDataSizeInBytes: 0 };
     }
 
-    /// A build writes its destination for the size the builder's own query gives, and that size
-    /// is what a compacted or cloned copy of it writes; other copy modes, unknown sources and
-    /// builds without a destination give nothing.
+    /// A build writes its destination and its scratch for the sizes the builder's own query
+    /// gives, and the destination's is what a compacted or cloned copy of it writes; other copy
+    /// modes, unknown sources and builds without a destination give nothing.
     #[test]
     fn a_build_and_its_copies_write_the_builders_own_result_size() {
         let mut sizes = HashMap::new();
         let mut b = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { DestAccelerationStructureData: 0x10_4000_0000, ScratchAccelerationStructureData: 0x11_7051_0000, ..Default::default() };
         unsafe {
-            assert_eq!(build_writes(fake_prebuild, std::ptr::null_mut(), &b, &mut sizes), Some((0x10_4000_0000, 0x3000)));
+            assert_eq!(build_writes(fake_prebuild, std::ptr::null_mut(), &b, &mut sizes), vec![(0x10_4000_0000, 0x3000), (0x11_7051_0000, 0x1800)]);
+            b.ScratchAccelerationStructureData = 0;
+            assert_eq!(build_writes(fake_prebuild, std::ptr::null_mut(), &b, &mut sizes), vec![(0x10_4000_0000, 0x3000)], "no scratch");
             b.DestAccelerationStructureData = 0;
-            assert_eq!(build_writes(fake_prebuild, std::ptr::null_mut(), &b, &mut sizes), None, "no destination");
+            assert_eq!(build_writes(fake_prebuild, std::ptr::null_mut(), &b, &mut sizes), vec![], "no destination");
         }
         assert_eq!(sizes.len(), 1);
         assert_eq!(copy_writes(0x10_5000_0000, 0x10_4000_0000, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT, &sizes), Some((0x10_5000_0000, 0x3000)));
