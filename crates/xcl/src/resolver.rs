@@ -181,7 +181,7 @@ fn resolve_export_of_mapped_inner(
         ImportName::Ordinal(o) => m.exports.by_ordinal.get(&(*o as u32))?,
     };
     match t {
-        ExportTarget::Rva(r) => Some(m.base + *r as usize),
+        ExportTarget::Rva(r) => Some(crate::hle::d3d12x::bvh_builder::intercept(m, what, *r, m.base + *r as usize)),
         ExportTarget::Forwarder(f) => {
             if depth > 8 {
                 return None;
