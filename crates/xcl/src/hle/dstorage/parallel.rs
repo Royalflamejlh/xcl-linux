@@ -1,7 +1,7 @@
 //! Bounded preparation of file-backed zlib requests. The queue thread owns
-//! file reads, cancellation checks, and retirement; decoders own private buffers.
+//! cancellation checks and retirement; workers read and decode into private buffers.
 
-use super::{cpu_range, in_sparse_memory, note_request, read_exact_at, writable, Entry, FileInner, QueueInner, Request, E_ABORT, E_ACCESS_VIOLATION, E_FILE_HANDLE, E_ZLIB_DATA};
+use super::{cpu_range, in_sparse_memory, note_request, read_exact_at, writable, Entry, FileInner, QueueInner, Request, E_ABORT, E_ACCESS_VIOLATION, E_END_OF_FILE, E_FILE_HANDLE, E_ZLIB_DATA};
 use crate::util::{HRESULT, S_OK};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -124,9 +124,43 @@ pub(super) enum TestEvent {
 #[cfg(test)]
 pub(super) type TestHook = Arc<dyn Fn(TestEvent) + Send + Sync>;
 
+/// Where a task's compressed bytes are read from (by the worker, `read_source`).
+struct Source {
+    file: Arc<FileInner>,
+    /// the request's file handle (the one the title opened), when the worker has none of its own
+    handle: Arc<std::fs::File>,
+    offset: u64,
+}
+
+/// Handles of their own the workers open on a file, by `FileInner::id`: reads of one file on one
+/// handle wait for each other (a synchronous handle takes one I/O at a time), so each worker
+/// opens the file again to keep several of its reads in flight. At most `OWN_HANDLES` per worker.
+const OWN_HANDLES: usize = 16;
+
+thread_local! {
+    static OWN: std::cell::RefCell<HashMap<u32, Option<Arc<std::fs::File>>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// The compressed bytes of `source` into `into`, on this worker's own handle of the file if it
+/// could open one (else the request's).
+fn read_source(source: &Source, into: &mut [u8]) -> Result<(), HRESULT> {
+    let own = OWN.with(|own| {
+        let mut own = own.borrow_mut();
+        if !own.contains_key(&source.file.id) && own.len() >= OWN_HANDLES {
+            own.clear();
+        }
+        own.entry(source.file.id)
+            .or_insert_with(|| String::from_utf16(&source.file.path).ok().and_then(|name| std::fs::File::open(name).ok()).map(Arc::new))
+            .clone()
+    });
+    read_exact_at(own.as_deref().unwrap_or(&source.handle), source.offset, into)
+}
+
 struct DecompressTask {
     seq: u64,
+    /// filled by the worker from `source`
     compressed: StagingBuffer,
+    source: Source,
     output: Reservation,
     codec_state: Reservation,
     target_size: usize,
@@ -198,10 +232,11 @@ impl DecompressPool {
             };
             #[cfg(test)]
             let counters = &shared.budget.metrics;
-            let DecompressTask { seq, compressed, output, codec_state, target_size, tx, #[cfg(test)] hook } = task;
+            let DecompressTask { seq, mut compressed, source, output, codec_state, target_size, tx, #[cfg(test)] hook } = task;
             // A worker owns each reservation until the associated allocation goes away.
             // Convert a panicking task into a completion so its queue cannot wait forever.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                read_source(&source, &mut compressed.bytes)?;
                 #[cfg(test)]
                 if let Some(hook) = hook {
                     hook(TestEvent::BeforeDecode(seq));
@@ -428,19 +463,25 @@ impl<'a> Pipeline<'a> {
             if !in_sparse_memory(at, n) && !writable(at, n) {
                 return Err(E_ACCESS_VIOLATION);
             }
-            let handle = task.file.as_ref().and_then(|file| file.handle()).ok_or(E_FILE_HANDLE)?;
-            let mut input = StagingBuffer::new(reservation.split(req.source_size as usize))?;
-            read_exact_at(&handle, req.offset, &mut input.bytes)?;
-            Ok(input)
+            let file = task.file.clone().ok_or(E_FILE_HANDLE)?;
+            let handle = file.handle().ok_or(E_FILE_HANDLE)?;
+            // A range past the end of the file fails here, as when this thread read it: no worker
+            // takes it (the worker's read reports any other error).
+            if handle.metadata().is_ok_and(|meta| req.offset.saturating_add(req.source_size as u64) > meta.len()) {
+                return Err(E_END_OF_FILE);
+            }
+            let input = StagingBuffer::new(reservation.split(req.source_size as usize))?;
+            Ok((input, Source { file, handle, offset: req.offset }))
         })();
         self.in_flight.push_back(task);
         match loaded {
-            Ok(compressed) => {
+            Ok((compressed, source)) => {
                 let codec_state = reservation.split(CODEC_STATE_BYTES);
                 self.outstanding_workers += 1;
                 self.pool.dispatch(DecompressTask {
                     seq,
                     compressed,
+                    source,
                     output: reservation,
                     codec_state,
                     target_size: stage1_len,
