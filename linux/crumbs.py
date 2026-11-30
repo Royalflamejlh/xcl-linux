@@ -22,6 +22,8 @@ for line in open(sys.argv[1], errors="replace"):
     if m and m.group(1) == m.group(2):
         done = True
         print(f"a queue whose last list (context {m.group(1)}) is complete: nothing of a command list pending on it")
+    elif text.startswith("Command list context") and "is complete" in text:
+        print(text)
     elif done:
         done = not text.startswith("Done analyzing")
     elif text.startswith("Found pending") or text.startswith("Done analyzing") or "End of command buffer" in text:
