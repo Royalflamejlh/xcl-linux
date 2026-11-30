@@ -4949,7 +4949,7 @@ fn preload_backlog() -> Option<&'static Preload> {
 fn spawn_backlog_worker(q: &'static Preload) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let k = NEXT.fetch_add(1, Ordering::Relaxed);
-    let _ = std::thread::Builder::new().name(format!("xcl-pso-ahead-{k}")).stack_size(64 << 20).spawn(move || {
+    let _ = std::thread::Builder::new().name(format!("xcl-pso-ahead-{k}")).stack_size(WORKER_STACK).spawn(move || {
         unsafe {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
