@@ -117,6 +117,32 @@ completed once, 1 run each:
 With the launch pass on (no `XCL_PREPARE=0`) a first run on a new kit spent all its time in that pass: 23,992 of 26,503
 records after 499 s, no frame.
 
+### What a direct SPIR-V path could save
+
+Measured with `0005` on `kits/next`, RTX 4070, 2026-11-30: XCL's offline pass (`xcl shaders <package> --precompile
+--only cs --pipelines`, `XCL_DIRECT_DXIL=1`, 8 DXC threads, `XCL_PSO_DISK_CACHE=0`) over every eighth record of the
+package (`XCL_PRECOMPILE_SLICE=0/8`): 336 compute programs, 1,210 pipelines, 136.8 MB of DXIL, 657.9 MB of SPIR-V. The
+DXIL was made beforehand. Each number is time inside the call, summed over the threads, with about 16 calls in
+flight, so it is an upper bound for each side; 1 pass per row.
+
+| vkd3d-proton's cache | Driver's disk cache (`__GL_SHADER_DISK_CACHE_PATH`) | Pass | dxil-spirv | `vkCreateComputePipelines` | dxil-spirv's share |
+|---|---|---|---|---|---|
+| empty | empty | 221 s | 46.9 s | 3,559 s | 1.3 % |
+| from the row above | empty | 250 s | 53.7 s | 4,042 s | 1.3 % |
+| empty | a copy of the first row's | 212 s | 42.5 s | 3,083 s | 1.4 % |
+| both the first row's own folders, again | | 198 s | 70.6 s | 3,482 s | 2.0 % |
+
+- dxil-spirv: median 15 ms a pipeline, 90 % under 87 ms, the slowest 2.3 s. The driver: median 785 ms, 90 % under 8.7 s,
+  the slowest 148 s. The 101 pipelines of 256 KB of DXIL and more took 61 % of the driver's time.
+- vkd3d-proton's cache held 231 KB for the 1,210 pipelines: on this driver it keeps shader module identifiers, not
+  SPIR-V. With the driver's cache empty every pipeline was converted and compiled again. In the last row 678 pipelines
+  came back from their identifier (no conversion, 44 s in the driver summed) and 532 were converted and compiled again;
+  why those missed was not found.
+- So the most a direct RDNA2-to-SPIR-V path could take off is the dxil-spirv column: 43-71 s summed for an eighth of
+  the package, by that about 6-9 minutes of thread time for all of it, under 2 % of the time the pipelines cost, and
+  nothing for a pipeline the driver still has. It could save more only if its SPIR-V compiled faster in the driver than
+  dxil-spirv's, which nothing here measures.
+
 ## vkd3d-proton
 
 Not there yet: the results below were measured on vkd3d-proton `v3.1-90-g30b0eb9b` with three local patches.
