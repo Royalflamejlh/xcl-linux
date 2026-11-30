@@ -74,14 +74,9 @@ impl Snapshot {
     }
 }
 
+/// The process's commit (`kernelx::process_private_bytes`: Wine leaves PrivateUsage 0).
 fn process_commit() -> Option<u64> {
-    unsafe {
-        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
-        let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
-        c.cb = std::mem::size_of_val(&c) as u32;
-        (K32GetProcessMemoryInfo(windows_sys::Win32::System::Threading::GetCurrentProcess(), &mut c as *mut _ as *mut _, c.cb) != 0)
-            .then(|| u64::try_from(c.PrivateUsage).unwrap_or(u64::MAX))
-    }
+    Some(crate::hle::kernelx::process_private_bytes())
 }
 
 fn video_memory(raw: *mut std::ffi::c_void) -> (Option<Segment>, Option<Segment>) {
