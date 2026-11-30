@@ -113,7 +113,12 @@ pub(crate) use super::compact::COMPACT_MIN_FOR_TEST;
 
 /// Non-default `XCL_DIRECT_COMPACT_NEST` cache tag for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
-    super::compact::nest_mode().cache_tag()
+    // (with a table limit other than the default too, `compact::table_words_tag`)
+    match (super::compact::nest_mode().cache_tag(), super::compact::table_words_tag()) {
+        (n, None) => n,
+        (None, t) => t,
+        (Some(n), Some(t)) => Some(format!("{n}-{t}")),
+    }
 }
 
 /// `translate_full` in the compact form (`compact = true`) or the plain one.
