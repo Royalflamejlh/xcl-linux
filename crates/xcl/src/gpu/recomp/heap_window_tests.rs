@@ -549,7 +549,7 @@ fn gpu_heap_windows_divergent_lanes_match_switch_form() {
 /// out-of-UMA 64-bit atomics return 0 and leave live window canaries untouched.
 #[test]
 fn gpu_heap_windows_64bit_atomics_match_switch_form() {
-    if !gpu_kernel_ready() {
+    if !gpu_kernel_ready() || super::tests::no_int64_atomics() {
         return;
     }
     if !atomic_int64_on_heap_supported() {
