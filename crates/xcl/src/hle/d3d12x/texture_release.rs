@@ -733,6 +733,122 @@ mod tests {
     }
 
     #[test]
+    fn a_named_texture_goes_when_no_table_showed_it_for_the_idle_time_and_three_frames() {
+        let all = [cold(1, 5000, 8, false, true), cold(2, 5901, 8, false, true), cold(3, 7000, 8, false, true)];
+        let went = |horizon: u32, by_index: bool| -> Vec<usize> {
+            pick(&all, &Clock { now: 10_000, idle: 4000, horizon, by_index }, 100, usize::MAX).iter().map(|c| c.res).collect()
+        };
+        assert_eq!(went(9000, false), [1, 2]);
+        assert_eq!(went(6000, false), [1], "2 may have been shown up to 100 ms after its stamp, in the frame at 6000");
+        assert!(went(0, false).is_empty(), "three frames were not seen yet");
+        assert!(went(9000, true).is_empty(), "shaders index the heap themselves");
+        assert_eq!(all[2].stays(&Clock { now: 10_000, idle: 4000, horizon: 9000, by_index: false }), Some(Stays::Used));
+        assert_eq!(all[1].stays(&Clock { now: 10_000, idle: 4000, horizon: 6000, by_index: false }), Some(Stays::Shown));
+        assert_eq!(all[0].stays(&Clock { now: 10_000, idle: 4000, horizon: 9000, by_index: true }), Some(Stays::ByIndex));
+    }
+
+    #[test]
+    fn an_unnamed_texture_needs_no_frames() {
+        let t = Clock { now: 10_000, idle: 4000, horizon: 0, by_index: true };
+        assert_eq!(cold(1, 6000, 8, false, false).stays(&t), None);
+        assert_eq!(cold(1, 6001, 8, false, false).stays(&t), Some(Stays::Used));
+        assert_eq!(cold(1, 6000, 0, false, false).stays(&t), Some(Stays::NoPages));
+    }
+
+    #[test]
+    fn streamed_out_go_before_unnamed_before_named() {
+        let all = [cold(1, 10, 2, false, true), cold(2, 30, 2, false, false), cold(3, 20, 2, false, false), cold(4, 40, 2, true, true), cold(5, 50, 2, true, false)];
+        let t = Clock { now: 10_000, idle: 4000, horizon: 9000, by_index: false };
+        let went = |need: usize| -> Vec<usize> { pick(&all, &t, need, usize::MAX).iter().map(|c| c.res).collect() };
+        assert_eq!(went(100), [4, 5, 3, 2, 1]);
+        assert_eq!(went(5), [4, 5, 3], "as many as give the pages wanted");
+        assert_eq!([all[0].class(), all[1].class(), all[3].class()], [Class::Named, Class::Unnamed, Class::StreamedOut]);
+    }
+
+    #[test]
+    fn the_horizon_is_when_the_frame_two_before_began() {
+        let mut f = Frames { frame: 0, began: [0; 3] };
+        assert_eq!(f.at(0, 50), 0);
+        assert_eq!(f.at(1, 100), 0);
+        assert_eq!(f.at(2, 200), 0);
+        assert_eq!(f.at(3, 300), 100);
+        assert_eq!(f.at(3, 9000), 100, "it does not move while the title does not present");
+        assert_eq!(f.at(4, 9100), 200);
+    }
+
+    #[test]
+    fn idle_time_and_quick_returns() {
+        assert!(used_lately(6001, 10_000, 4000) && !used_lately(6000, 10_000, 4000));
+        assert!(used_lately(10_000, 10_000, 0), "used just now");
+        assert!(used_lately(GONE, 10_000, 4000), "a slot that names a released texture");
+        assert!(shown_lately(900, 1000) && !shown_lately(899, 1000) && shown_lately(1, 0));
+        assert!(came_back_soon(14_999, 10_000) && !came_back_soon(15_000, 10_000));
+    }
+
+    #[test]
+    fn enough_goes_to_have_the_headroom_again() {
+        let need = pages_wanted(16 << 30, 16 << 30, 2 << 30, 0);
+        assert_eq!(need, (2 << 30) / PAGE);
+        let all: Vec<Cold> = (0..20_000).map(|k| cold(k, k as u32, 4, false, false)).collect();
+        let t = Clock { now: 100_000, idle: 4000, horizon: 0, by_index: false };
+        assert_eq!(pick(&all, &t, need, usize::MAX).len(), need / 4);
+        assert_eq!(pick(&all, &t, need, TAKE).len(), TAKE, "the rest at the next sweep, 250 ms later");
+        assert_eq!(pages_wanted(14 << 30, 16 << 30, 3 << 30, 0), (1 << 30) / PAGE, "room to bring textures back: none");
+        assert_eq!(pages_wanted(13 << 30, 16 << 30, 3 << 30, 0), 0);
+    }
+
+    #[test]
+    fn a_table_is_read_again_after_a_while_or_with_other_ranges() {
+        let mut s = Scanned(Vec::new());
+        assert!(s.due(0x2001_0000, 0x100, 1000));
+        assert!(!s.due(0x2001_0000, 0x100, 1099));
+        assert!(s.due(0x2001_0000, 0x200, 1099), "another root signature's ranges");
+        assert!(s.due(0x2001_0000, 0x100, 1100));
+        assert!(s.due(0x2001_0000 + 1024 * 32, 0x100, 1101), "another table in the same place");
+        assert!(s.due(0x2001_0000, 0x100, 1102));
+    }
+
+    #[test]
+    fn a_range_is_read_to_its_end_or_the_heaps_and_not_past_1024_slots() {
+        assert_eq!(range_slots(Some(8), 2, Some(100)), Some(8));
+        assert_eq!(range_slots(Some(8), 2, Some(5)), Some(3));
+        assert_eq!(range_slots(Some(8), 2, None), Some(8));
+        assert_eq!(range_slots(None, 2, Some(1026)), Some(1024));
+        assert_eq!(range_slots(None, 2, Some(1027)), None);
+        assert_eq!(range_slots(None, 0, None), None);
+        assert_eq!(range_slots(Some(4096), 0, Some(1_245_184)), None);
+    }
+
+    #[test]
+    fn views_in_slots_give_their_indexes() {
+        let mut slots = [0u8; 4 * 32];
+        let mut put = |k: usize, index: u32, kind: u8| {
+            slots[k * 32..k * 32 + 4].copy_from_slice(&index.to_le_bytes());
+            slots[k * 32 + 15] = kind << 4;
+        };
+        put(0, 7, 9);
+        put(1, 8, 3);
+        put(2, 0, 9);
+        put(3, 900_000, 15);
+        assert_eq!(slot_indexes(&slots).collect::<Vec<_>>(), [7, 900_000]);
+        assert_eq!(slot_indexes(&slots[..40]).collect::<Vec<_>>(), [7], "a cut slot is not read");
+    }
+
+    #[test]
+    fn slots_are_marked_unless_one_was_stamped_since() {
+        let used: Vec<AtomicU32> = [100, 200, 300, 0].into_iter().map(AtomicU32::new).collect();
+        let values = |used: &[AtomicU32]| used.iter().map(|s| s.load(Ordering::Relaxed)).collect::<Vec<_>>();
+        assert!(!mark(&used, &[0, 1, 2], 250), "index 2 was stamped at 300");
+        assert_eq!(values(&used), [250, 250, 300, 0]);
+        assert!(mark(&used, &[0, 1, 2, 9], 300));
+        assert_eq!(values(&used), [GONE, GONE, GONE, 0]);
+        assert!(mark(&used, &[0, 0], 300), "an index twice");
+        shown(&used, 3, 400);
+        unmark(&used, &[0, 1], 500);
+        assert_eq!(values(&used), [500, 500, GONE, 400]);
+    }
+
+    #[test]
     fn a_sweep_takes_no_more_textures_than_its_share() {
         let all: Vec<Cold> = (0..10).map(|k| cold(k, k as u32, 1, false, false)).collect();
         assert_eq!(pick(&all, &clock(1000, 600), 100, 3).iter().map(|c| c.res).collect::<Vec<_>>(), [0, 1, 2]);
