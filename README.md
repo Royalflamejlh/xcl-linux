@@ -483,6 +483,9 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   after the bounded in-memory blob cache fills. This is off by default on AMD;
   `XCL_PSO_DISK_CACHE=1` forces it on, and `XCL_PSO_DISK_CACHE=0` disables it elsewhere.
   Compute blobs with different ordered static-sampler root signatures use separate entries.
+  `XCL_PSO_DISK_CACHE_MAX_MB` keeps the blob files under that many MiB (no cap by default): once
+  a run, the least recently used ones are removed until three quarters of the cap are left. Set
+  it above the title's own set, or its pipelines are compiled again.
   Pipelines used by an earlier run are dequeued for preload before never-used speculative
   pipelines resume building ahead; demanded pipelines still overtake either kind.
 - On Linux/NVIDIA under Wine or Proton, if the Wine log shows an access violation in
