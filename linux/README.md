@@ -49,7 +49,8 @@ late-release seal keeps its raw fence.
 | #794 | `bee31d56` | hides the title's own 1920x1080 window, which Wine does not cloak (it showed white behind XCL's) |
 | #1462 | `813615c9` | the e2e title's cloak check accepts that hidden window |
 | (ours) | `c49ab7c9` | compute programs with scratch get direct DXIL again past `main`'s DispatchX prologue (offered on #3154) |
-| (ours, draft PR) | `157fd72c` | the launch pass's workers list the cache folder once for old receipts: under Wine each of 529 missing names listed its 145,872 files (about 80 s before the first record) |
+| #3506 (ours) | `157fd72c` | the launch pass's workers list the cache folder once for old receipts: under Wine each of 529 missing names listed its 145,872 files (about 80 s before the first record) |
+| #3507 (ours) | `8244a3ba` | the driver blob cache answers a missing name from a listing kept in memory: under Wine each missing `gfx-*.pso` listed the folder's 79,155 files (84 s of `getdents64` in 20 s of the title, 0.04 s with it) |
 | #3092 | `d40a1540` | a 2 MiB grain for allocator page size two (cherry-picked from its `nvidia-dev` branch, with `nvidia-dev`'s `Uma::block_len` for its test) |
 | #1520 | `6159773d` | test only: four list_x barrier tests stop leaking imported heap resource references (a RADV suite poison) |
 
