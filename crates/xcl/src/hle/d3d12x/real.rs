@@ -11029,6 +11029,14 @@ unsafe fn fallback_stream(desc: *const u8) -> Option<(Vec<u8>, [usize; 2])> {
                 let f = super::device_x::pc_view_format(u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()));
                 buf[at..at + 4].copy_from_slice(&f.to_le_bytes());
             }
+            // PRIMITIVE_TOPOLOGY: console rect-list (19), UNDEFINED (0), and PATCH (4, since
+            // HS/DS are stripped above) are rejected by PC D3D12 on the dummy VS+PS stream.
+            14 if psize >= 4 => {
+                let t = i32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+                if !(1..=3).contains(&t) {
+                    buf[at..at + 4].copy_from_slice(&D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0.to_le_bytes());
+                }
+            }
             12 | 19 => buf[at..at + 16].fill(0), // input layout, cached PSO
             7 => buf[at..at + 32].fill(0),        // stream output
             _ => {}
@@ -11221,8 +11229,11 @@ fn pc_topology_type(g: &mut D3D12_GRAPHICS_PIPELINE_STATE_DESC) {
         *f = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::device_x::pc_target_format(f.0 as u32) as i32);
     }
     sanitize_integer_rt_blend(&mut g.BlendState, g.NumRenderTargets, &g.RTVFormats, logic_op_supported());
-    if !(1..=4).contains(&g.PrimitiveTopologyType.0) {
-        g.PrimitiveTopologyType = if g.HS.pShaderBytecode.is_null() { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE } else { D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH };
+    let has_hs = !g.HS.pShaderBytecode.is_null() && g.HS.BytecodeLength != 0;
+    let valid_topo = (1..=3).contains(&g.PrimitiveTopologyType.0)
+        || (g.PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH && has_hs);
+    if !valid_topo {
+        g.PrimitiveTopologyType = if has_hs { D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH } else { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE };
     }
 }
 
@@ -11786,7 +11797,8 @@ unsafe fn rewrite_graphics_stream(
         }
         rt_count = u32::from_le_bytes(p[32..36].try_into().unwrap());
     }
-    let default_topo = if subs.iter().any(|(ty, p)| *ty == 4 && payload_shader(p).is_some()) { D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH } else { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE };
+    let has_hs = subs.iter().any(|(ty, p)| *ty == 4 && payload_shader(p).is_some());
+    let default_topo = if has_hs { D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH } else { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE };
     let (mut saw_topology, mut saw_rasterizer) = (false, false);
     for &(ty, payload) in subs {
         if matches!(ty, 0 | 1 | 2 | 19) || (ty == 5 && rect_gs.is_some()) { continue; }
@@ -11803,7 +11815,8 @@ unsafe fn rewrite_graphics_stream(
             14 if payload.len() >= 4 => {
                 saw_topology = true;
                 let t = i32::from_le_bytes(payload[0..4].try_into().unwrap());
-                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &if (1..=4).contains(&t) { D3D12_PRIMITIVE_TOPOLOGY_TYPE(t) } else { default_topo });
+                let valid = (1..=3).contains(&t) || (t == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH.0 && has_hs);
+                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &if valid { D3D12_PRIMITIVE_TOPOLOGY_TYPE(t) } else { default_topo });
             }
             15 if payload.len() >= 32 => {
                 let mut p = payload.to_vec();
@@ -11824,6 +11837,169 @@ unsafe fn rewrite_graphics_stream(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod pso_topology_sanitize_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    fn stream_topology(buf: &[u8]) -> Option<i32> {
+        let subs = stream_subobjects(buf)?;
+        subs.iter()
+            .find(|(ty, p)| *ty == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY.0 as u32 && p.len() >= 4)
+            .map(|(_, p)| i32::from_le_bytes(p[0..4].try_into().unwrap()))
+    }
+
+    #[test]
+    fn pc_topology_type_fallback_and_rewrite_sanitize_patch_without_hs_and_rect_list() {
+        let fake_hs = [0x44u8, 0x58, 0x42, 0x43];
+
+        // 1. pc_topology_type: PATCH without HS -> TRIANGLE; PATCH with HS -> PATCH;
+        //    RECT_LIST_TYPE (19) and UNDEFINED (0) -> TRIANGLE; POINT/LINE/TRIANGLE preserved.
+        let mut g: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+        g.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+        pc_topology_type(&mut g);
+        assert_eq!(g.PrimitiveTopologyType, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, "PATCH without HS must become TRIANGLE");
+
+        g.HS = D3D12_SHADER_BYTECODE { pShaderBytecode: fake_hs.as_ptr() as *const c_void, BytecodeLength: fake_hs.len() };
+        g.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+        pc_topology_type(&mut g);
+        assert_eq!(g.PrimitiveTopologyType, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH, "PATCH with HS must stay PATCH");
+
+        g.HS = D3D12_SHADER_BYTECODE::default();
+        for (raw, want) in [
+            (RECT_LIST_TYPE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+            (D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED.0, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+            (D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT.0, D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT),
+            (D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE.0, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE),
+            (D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+        ] {
+            g.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE(raw);
+            pc_topology_type(&mut g);
+            assert_eq!(g.PrimitiveTopologyType, want, "raw topology {raw}");
+        }
+
+        // 2. fallback_stream: strips HS/DS and rewrites RECT_LIST (19), UNDEFINED (0), and PATCH (4) to TRIANGLE.
+        for (raw, with_hs, want) in [
+            (RECT_LIST_TYPE, false, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0),
+            (D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED.0, false, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0),
+            (D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH.0, true, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0),
+            (D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE.0, false, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE.0),
+        ] {
+            let mut s = StreamOut::default();
+            s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &fake_hs);
+            s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &fake_hs);
+            if with_hs {
+                s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, &fake_hs);
+                s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, &fake_hs);
+            }
+            s.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &D3D12_PRIMITIVE_TOPOLOGY_TYPE(raw));
+            let desc: [usize; 2] = [s.0.len(), s.0.as_ptr() as usize];
+            let (rewritten, _) = unsafe { fallback_stream(desc.as_ptr() as *const u8) }.expect("fallback_stream");
+            assert_eq!(stream_topology(&rewritten), Some(want), "fallback_stream raw topology {raw}");
+        }
+
+        // 3. rewrite_graphics_stream: PATCH without HS -> TRIANGLE; PATCH with HS -> PATCH.
+        let mut no_hs = StreamOut::default();
+        no_hs.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &fake_hs);
+        no_hs.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH);
+        let subs_no_hs = stream_subobjects(&no_hs.0).unwrap();
+        let out_no_hs = unsafe { rewrite_graphics_stream(&subs_no_hs, std::ptr::null_mut(), &fake_hs, None, None, false, false) };
+        assert_eq!(stream_topology(&out_no_hs.0), Some(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0), "rewrite_graphics_stream PATCH without HS must become TRIANGLE");
+
+        let mut with_hs = StreamOut::default();
+        with_hs.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &fake_hs);
+        with_hs.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, &fake_hs);
+        with_hs.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH);
+        let subs_with_hs = stream_subobjects(&with_hs.0).unwrap();
+        let out_with_hs = unsafe { rewrite_graphics_stream(&subs_with_hs, std::ptr::null_mut(), &fake_hs, None, None, false, false) };
+        assert_eq!(stream_topology(&out_with_hs.0), Some(D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH.0), "rewrite_graphics_stream PATCH with HS must stay PATCH");
+    }
+
+    #[test]
+    fn warp_standin_graphics_and_fallback_stream_accept_patch_and_rect_list_topologies() {
+        unsafe {
+            let Ok(warp) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                return crate::gpu::recomp::runner::skip_test("no WARP adapter");
+            };
+            let mut dev: Option<ID3D12Device2> = None;
+            if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no WARP ID3D12Device2");
+            }
+            let Some(dev) = dev else { return crate::gpu::recomp::runner::skip_test("no WARP ID3D12Device2") };
+
+            let rs_desc = D3D12_ROOT_SIGNATURE_DESC::default();
+            let mut ser = None;
+            D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut ser, None).expect("serialize empty RS");
+            let blob = ser.expect("blob");
+            let rs: ID3D12RootSignature = dev
+                .CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()))
+                .expect("empty RS");
+
+            // 1. Graphics PSO stand-in / fallback from a tessellation desc (HS+DS + PATCH):
+            //    standin_graphics strips HS/DS and calls pc_topology_type; WARP must accept it.
+            let dummy_sh = dummy();
+            let fake_console = [0x44u8, 0x58, 0x42, 0x43];
+            let mut g: D3D12_GRAPHICS_PIPELINE_STATE_DESC = std::mem::zeroed();
+            g.pRootSignature = std::mem::ManuallyDrop::new(Some(rs.clone()));
+            g.VS = bytecode(&dummy_sh.vs);
+            g.PS = bytecode(&dummy_sh.ps);
+            g.HS = D3D12_SHADER_BYTECODE { pShaderBytecode: fake_console.as_ptr() as *const c_void, BytecodeLength: fake_console.len() };
+            g.DS = D3D12_SHADER_BYTECODE { pShaderBytecode: fake_console.as_ptr() as *const c_void, BytecodeLength: fake_console.len() };
+            g.SampleMask = u32::MAX;
+            g.RasterizerState = D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_BACK,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            g.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+            g.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+            g.NumRenderTargets = 1;
+            g.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            g.SampleDesc.Count = 1;
+
+            // Mirror standin_graphics / graphics_pso fallback: clear HS/DS and sanitize via pc_topology_type.
+            g.HS = D3D12_SHADER_BYTECODE::default();
+            g.DS = D3D12_SHADER_BYTECODE::default();
+            pc_topology_type(&mut g);
+            let pso: Result<ID3D12PipelineState, _> = dev.CreateGraphicsPipelineState(&g);
+            std::mem::ManuallyDrop::drop(&mut g.pRootSignature);
+            pso.expect("WARP must accept fallback graphics PSO derived from PATCH tessellation desc");
+
+            // 2. Stream PSO stand-in / fallback via fallback_stream for RECT_LIST (19), PATCH (4), and UNDEFINED (0).
+            for (label, raw_topo, with_hs) in [
+                ("RECT_LIST_TYPE (19)", RECT_LIST_TYPE, false),
+                ("PATCH (4) with stripped HS/DS", D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH.0, true),
+                ("UNDEFINED (0)", D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED.0, false),
+            ] {
+                let mut s = StreamOut::default();
+                let rs_raw = rs.as_raw() as usize;
+                s.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &rs_raw);
+                s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &fake_console);
+                s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &fake_console);
+                if with_hs {
+                    s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, &fake_console);
+                    s.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, &fake_console);
+                }
+                let mut rt = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+                rt.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                s.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &rt);
+                s.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &D3D12_PRIMITIVE_TOPOLOGY_TYPE(raw_topo));
+
+                let desc: [usize; 2] = [s.0.len(), s.0.as_ptr() as usize];
+                let (rewritten, _) = fallback_stream(desc.as_ptr() as *const u8).expect("fallback_stream");
+                let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                    SizeInBytes: rewritten.len(),
+                    pPipelineStateSubobjectStream: rewritten.as_ptr() as *mut c_void,
+                };
+                let pso: Result<ID3D12PipelineState, _> = dev.CreatePipelineState(&stream_desc);
+                pso.unwrap_or_else(|e| panic!("WARP rejected fallback_stream for {label}: {e}"));
+            }
+        }
+    }
 }
 
 struct GraphicsStreamBuild {
