@@ -267,6 +267,8 @@ pub fn host_main(boot_path: &Path) -> i32 {
             }
         });
     }
+    // `XCL_THREAD_SAMPLE=<from s>,<period ms>,<count>`: every thread's CPU time and stacks, to a file (`thread_sample`)
+    crate::thread_sample::start_from_env();
     crate::stubs::init_db(&boot.config.stub_returns);
     crate::hle::init(&boot.config);
     crate::hle::kernelx::fine_timer();
