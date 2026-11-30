@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the branch's own vkd3d-proton: third_party/vkd3d-proton + linux/vkd3d/series, into a kit dir.
-# usage: linux/build-vkd3d.sh [kit dir]     (env: NEXT_VKD3D_SRC, JOBS, SERIES)
+# usage: linux/build-vkd3d.sh [kit dir]     (env: NEXT_VKD3D_SRC, JOBS, SERIES, VKD3D_MESON_ARGS)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -44,7 +44,7 @@ done < "$series"
 stamp=$(g describe --always --exclude='*' --abbrev=15)
 
 meson setup "$src/build" "$src" --cross-file="$src/build-win64.txt" -Dbuildtype=release -Db_ndebug=true \
-    -Dstrip=true -Dprefix="$kit" -Dbindir=x64 -Dlibdir=x64 > "$src/meson.log" 2>&1 ||
+    -Dstrip=true -Dprefix="$kit" -Dbindir=x64 -Dlibdir=x64 ${VKD3D_MESON_ARGS:-} > "$src/meson.log" 2>&1 ||
     { tail -30 "$src/meson.log" >&2; echo "build-vkd3d: meson setup failed ($src/meson.log)" >&2; exit 1; }
 ninja -j"$jobs" -C "$src/build" install > "$src/ninja.log" 2>&1 ||
     { tail -40 "$src/ninja.log" >&2; echo "build-vkd3d: build failed ($src/ninja.log)" >&2; exit 1; }
@@ -72,10 +72,10 @@ ninja -j"$jobs" -C "$src/build" install > "$src/ninja.log" 2>&1 ||
     echo "## Build"
     echo
     echo '```'
-    echo "linux/build-vkd3d.sh $kit"
+    echo "${VKD3D_MESON_ARGS:+VKD3D_MESON_ARGS='$VKD3D_MESON_ARGS' }linux/build-vkd3d.sh $kit"
     echo "# which runs, in a clean export of the submodule with the series applied:"
     echo "meson setup build --cross-file=build-win64.txt -Dbuildtype=release -Db_ndebug=true \\"
-    echo "    -Dstrip=true -Dprefix=<kit dir> -Dbindir=x64 -Dlibdir=x64 && ninja -j$jobs -C build install"
+    echo "    -Dstrip=true -Dprefix=<kit dir> -Dbindir=x64 -Dlibdir=x64${VKD3D_MESON_ARGS:+ $VKD3D_MESON_ARGS} && ninja -j$jobs -C build install"
     echo '```'
     echo
     echo "## Result"
