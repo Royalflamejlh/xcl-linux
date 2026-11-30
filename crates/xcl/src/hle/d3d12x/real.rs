@@ -6826,7 +6826,7 @@ fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool, record: Op
             huge_compile_turn(bytes)
         }
     });
-    let _budget = (!cached).then(|| crate::compile_budget::enter(bytes, budget_waits(std::thread::current().name())));
+    let _budget = (!cached).then(|| crate::compile_budget::enter(None, bytes, budget_waits(std::thread::current().name())));
     drop(gate_stall);
     let waited = waited.elapsed();
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);

@@ -74,7 +74,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             "XCL_DXC_THREADS" | "XCL_PIPELINE_THREADS" | "XCL_PREPARE_WORKERS" | "XCL_PIPELINE_LIBRARY_OUT" | "XCL_PREPARE" |
             "XCL_HUGE_PSO_CONCURRENCY" | "XCL_PSO_AHEAD" | "XCL_PSO_PRELOAD" |
             "XCL_COMPILE_BUDGET_MB" | "XCL_COMPILE_BYTES_PER_DXIL_BYTE" | "XCL_COMPILE_BUDGET_WORKERS" |
-            "XCL_COMPILE_BUDGET_SHARED" |
+            "XCL_COMPILE_BUDGET_SHARED" | "XCL_COMPILE_SCHED" |
             "XCL_PREPARE_HISTORY_PRESENT" | "XCL_PREPARE_HISTORY_SECONDS" |
             "XCL_PREPARE_GRAPHICS" | "XCL_PREPARE_TITLE_PSO_CACHE" | "XCL_PREPARE_ALL_LIVE" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
             "XCL_PRESS_AFTER_POLL" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
@@ -3150,7 +3150,7 @@ impl Pipelines {
                 desc.CachedPSO = blob.map_or_else(Default::default, |b| D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr().cast(), CachedBlobSizeInBytes: b.len() });
                 #[cfg(test)]
                 self.native_creates.fetch_add(1, Ordering::Relaxed);
-                let _budget = blob.is_none().then(|| crate::compile_budget::enter(dxil.len(), true));
+                let _budget = blob.is_none().then(|| crate::compile_budget::enter(Some(&library_name), dxil.len(), true));
                 unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }
             },
             |pso| {
