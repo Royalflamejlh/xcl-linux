@@ -496,10 +496,14 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   textures that keep or lose unordered access (the first 8 lines, then at powers of two). PC D3D12 has no BGRX typed UAV, so BGRX retains sRGB
   sampling and rendering with unordered access stripped.
 - `XCL_TEXTURE_RELEASE=1` (off by default) takes the video memory pages of cold textures made for
-  views by address while less than `XCL_TEXTURE_RELEASE_BELOW_MB` (1024) of the video memory budget
-  is free: sampled ones no view was made of for `XCL_TEXTURE_RELEASE_IDLE_FRAMES` (600) frames,
-  streamed-out ones first. A texture gets its pages and its texels back when a view of it is made
-  or copied, or the title writes its memory.
+  views by address while less than `XCL_TEXTURE_RELEASE_BELOW_MB` (2048) of the video memory budget
+  is free: sampled ones not used for `XCL_TEXTURE_RELEASE_IDLE_MS` (4000) ms (and
+  `XCL_TEXTURE_RELEASE_IDLE_FRAMES` frames, when set), streamed-out ones first, then those no
+  descriptor names, then named ones no bound descriptor table showed. A texture gets its pages and
+  its texels back when a view of it is made or copied, a table that shows it is bound, the title
+  writes its memory, or there is room again. Textures a view heap names stay while shaders index
+  that heap themselves, unless `XCL_TEXTURE_RELEASE_BY_INDEX=1` (a guess: one that is sampled
+  reads zeros until there is room).
 - `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` enables parallel CPU decompression for file-backed zlib
   requests with virtual destinations. Defaults: four workers and a shared 32 MiB staging budget
   (`XCL_DSTORAGE_WORKERS`, `XCL_DSTORAGE_MEMORY_BUDGET_MIB`). Requests retire in queue order.
