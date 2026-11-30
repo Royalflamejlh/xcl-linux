@@ -636,6 +636,7 @@ labelled as missing; it does not infer significance or percentages.
 
 ```powershell
 .\scripts\test.ps1                         # build + benchmark smoke + all workspace tests
+.\scripts\smoke-timeout.tests.ps1          # smoke timeout regression, no game files or GPU needed
 .\scripts\perf-run.tests.ps1               # cold/warm runner fixture (no game is run)
 .\scripts\perf-compare.tests.ps1           # comparison fixture (synthetic artifacts)
 cargo bench -p xcl                          # synthetic performance benchmarks
@@ -660,6 +661,9 @@ fields for reproducible CI; set the CPU override on systems where automatic dete
 percentage, compares the observed medians, and exits 1 when any benchmark exceeds it. It refuses
 different benchmark sets or optional environment/hardware metadata. This is a deterministic
 threshold check, not a claim of statistical significance.
+
+`scripts/smoke.ps1` ends the launcher's process tree on a timeout, including the title process,
+so an unresponsive title does not keep the run waiting on its inherited output pipes.
 
 Unit tests, an end-to-end test with our own "console title" (`tests/testtitle`) and GPU tests
 (D3D12, SM 6.6; skipped without a GPU / DXC; `XCL_ADAPTER=1` or `XCL_ADAPTER=radeon` picks
