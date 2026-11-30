@@ -12,13 +12,19 @@ if len(sys.argv) > 2:
         if m:
             records[m.group(2)] = m.group(1)
 
-inside, args, shaders, fresh, shown = False, [], [], True, 0
+inside, args, shaders, fresh, shown, done = False, [], [], True, 0, False
 for line in open(sys.argv[1], errors="replace"):
     m = re.search(r"vkd3d_breadcrumb_tracer_report\w*: ?(.*)", line)
     if not m:
         continue
     text = m.group(1).strip()
-    if text.startswith("Found pending") or text.startswith("Done analyzing") or "End of command buffer" in text:
+    m = re.match(r"Found pending command list context (\d+), TOP_OF_PIPE marker 4294967295, .*context (\d+), marker 4294967295", text)
+    if m and m.group(1) == m.group(2):
+        done = True
+        print(f"a queue whose last list (context {m.group(1)}) is complete: nothing of a command list pending on it")
+    elif done:
+        done = not text.startswith("Done analyzing")
+    elif text.startswith("Found pending") or text.startswith("Done analyzing") or "End of command buffer" in text:
         print(text)
     elif "crash region BEGIN" in text:
         inside, args = True, []
@@ -46,4 +52,4 @@ for line in open(sys.argv[1], errors="replace"):
             print(f"  {name}({', '.join(args)})" + "".join(f"\n      shader {s}" for s in shaders[-3:]))
         args = []
 if not shown:
-    print("no command inside a crash region (no breadcrumb report in this log?)")
+    print("no command inside a crash region")

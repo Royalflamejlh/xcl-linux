@@ -1,0 +1,39 @@
+What: the NVIDIA breadcrumb report logs every checkpoint the driver returns, and reports the list the command processor is in when the last completed checkpoint is not inside it.
+Why: where the last completed checkpoint is a list's end marker the report was empty: run 20261130-134559-a ended in Xid 109 with "Device lost observed" and nothing after it, so one could not tell a queue with nothing pending from a report that failed.
+Verified: kit next-hang2 (without the "is complete" branch), run 20261130-135735-a, Xid 109: two checkpoints a queue, both the end marker of one list, on all five queues. With that branch: builds (kit next-hang3), not run on a card.
+---
+diff --git a/libs/vkd3d/breadcrumbs.c b/libs/vkd3d/breadcrumbs.c
+index b6d982a..c3425dc 100644
+--- a/libs/vkd3d/breadcrumbs.c
++++ b/libs/vkd3d/breadcrumbs.c
+@@ -535,6 +535,9 @@ static void vkd3d_breadcrumb_tracer_report_queue_nv(struct vkd3d_breadcrumb_trac
+         checkpoint_context_index = NV_CHECKPOINT_CONTEXT(checkpoints[i].pCheckpointMarker);
+         checkpoint_marker = NV_CHECKPOINT_COUNTER(checkpoints[i].pCheckpointMarker);
+ 
++        ERR("Checkpoint %u of queue %p: stage #%x, context %u, marker %u.\n", i, vk_queue,
++                checkpoints[i].stage, checkpoint_context_index, checkpoint_marker);
++
+         if (checkpoints[i].stage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT && checkpoint_marker > top_marker)
+         {
+             /* We want to find the latest TOP_OF_PIPE_BIT. Then we prove that command processor got to that point. */
+@@ -587,6 +590,20 @@ static void vkd3d_breadcrumb_tracer_report_queue_nv(struct vkd3d_breadcrumb_trac
+ 
+         ERR("Done analyzing command list.\n");
+     }
++    else if (top_context_index != UINT32_MAX && top_context_index == bottom_context_index && top_marker == bottom_marker)
++    {
++        ERR("Command list context %u is complete (marker %u): nothing of a command list is pending on this queue.\n",
++                top_context_index, top_marker);
++    }
++    else if (top_context_index != UINT32_MAX)
++    {
++        /* The last completed checkpoint is the end of an earlier list (marker UINT32_MAX), or there is none:
++         * everything from the start of the list the command processor is in, up to where it got. */
++        ERR("Found pending command list context %u, TOP_OF_PIPE marker %u, no completed checkpoint inside it (BOTTOM_OF_PIPE context %u, marker %u).\n",
++                top_context_index, top_marker, bottom_context_index, bottom_marker);
++        vkd3d_breadcrumb_tracer_report_command_list(&tracer->trace_contexts[top_context_index], top_marker, 0);
++        ERR("Done analyzing command list.\n");
++    }
+ 
+     vkd3d_free(checkpoints);
+ }

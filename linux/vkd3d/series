@@ -7,3 +7,4 @@
 0005-compute-pipeline-timing.patch
 0006-memory-log.patch
 0007-report-before-removed.patch
+0008-breadcrumbs-pending-list.patch
