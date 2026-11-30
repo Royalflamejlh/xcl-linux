@@ -114,11 +114,11 @@ fn geometry_forms_validate() {
 }
 
 /// The split form's ES phase meets its other half at a group barrier at every exchange (#1727's
-/// pattern; the HLSL path spins): with the safe barrier wanted the direct translator leaves such
+/// pattern; the HLSL path spins): unless `XCL_SAFE_BARRIER=0` the direct translator leaves such
 /// a pass to the HLSL path. The GS alone (no partner) and the native wave64 form stay direct.
 #[test]
 fn split_geometry_with_an_es_phase_is_left_to_the_hlsl_path() {
-    if !crate::gpu::recomp::emit::safe_barrier_wanted() {
+    if crate::gpu::recomp::emit::safe_barrier_set_off() {
         return;
     }
     let (code, g) = branchy_program();

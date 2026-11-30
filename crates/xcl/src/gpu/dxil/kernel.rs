@@ -165,7 +165,7 @@ pub fn translate_geometry(code: &[u8], o: KernelOptions, g: &GsInterface) -> Res
     // and lane read meets at a group barrier, the pattern that hung NVIDIA GPUs (#1727). The
     // HLSL path's exchange spins by default: such a pass is left to it (`XCL_SAFE_BARRIER=0`:
     // as before). The GS alone runs in the lower half without a partner.
-    if o.split && g.gs_start != Some(0) && crate::gpu::recomp::emit::safe_barrier_wanted() {
+    if o.split && g.gs_start != Some(0) && !crate::gpu::recomp::emit::safe_barrier_set_off() {
         return Err("split wave64 geometry: the ES phase exchanges at group barriers".into());
     }
     translate_geometry_unrefused(code, o, g)
