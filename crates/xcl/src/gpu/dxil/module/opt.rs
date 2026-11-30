@@ -2457,7 +2457,7 @@ mod tests {
         m.br(inner);
 
         m.set_block(inner);
-        let go = m.cmp(Pred::Eq, lane, z);
+        let go = m.cmp(Pred::Ne, lane, z);
         m.cond_br(go, body, exit);
 
         m.set_block(body);

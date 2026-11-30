@@ -35,7 +35,7 @@ late-release seal keeps its raw fence.
 | Pull request | Head | What it does on Linux |
 |---|---|---|
 | #684 | `e56dbc3f` | fixes the #662 crash in `xg::copy_from` |
-| #1860 | `bb2165b9` | dxil-spirv crashing on XCL's direct DXIL |
+| #1860 | `f404cfe9` | dxil-spirv crashing on XCL's direct DXIL |
 | #2229 | `98a629a3` | the constant data that left the world flat grey |
 | #1975 | `72960386` | (with #2229 and #1803, now in `main`) the world in place of grey (its mesh barrier guard is left out: `main`'s wider one, 2ca91276, covers it) |
 | #2551 | `3567b2ef` | XCL's pipeline blob cache (the precompile builds every split program's whole form; `main` builds it only for those an earlier run used through `ExecuteIndirect`) |
