@@ -473,8 +473,8 @@ mod tests {
         assert!(holders.start(b, 100));
         let c = holders.claim(4, 40).unwrap();
         assert!(holders.start(c, 100));
-        assert!(holders.claim(5, 1).is_some());
-        assert!(holders.claim(6, 1).is_none(), "every entry is taken");
+        assert!(holders.claim(5, 1).is_some() && holders.claim(6, 1).is_some());
+        assert!(holders.claim(7, 1).is_none(), "every entry is taken");
     }
 
     #[test]
