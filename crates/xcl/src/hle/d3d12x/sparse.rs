@@ -153,7 +153,7 @@ fn lazy_commits() -> bool {
 }
 
 /// `XCL_SPARSE_LAZY=1` was given
-fn lazy_asked() -> bool {
+pub(super) fn lazy_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("XCL_SPARSE_LAZY").is_ok_and(|v| v.trim() == "1"))
 }
