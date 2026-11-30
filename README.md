@@ -433,6 +433,10 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   - `XCL_RAM_MB=<MB>` / `XCL_RAM_MB=auto`: a hard maximum for the process's working set (unset: none);
     Windows then takes the pages used least out of RAM as it grows past it. `auto` keeps
     `XCL_RAM_FREE_MB` (6144 unless given) of the system's RAM available. Commit is unchanged.
+    - `XCL_GPU_AWAKE`: on AMD GPUs, a lightweight async-compute heartbeat keeps shader clocks from
+    dropping between a title's submits while it is actively submitting GPU work. Unset (or
+`auto`), it is on for AMD adapters only; `1`, `on` or `true` forces it on, and `0`, `off` or
+`false` turns it off.
   - `XCL_FRAME_INTERVAL_US`: changes the console frame clock. Unset, the title's own frame
     interval (`SetFrameIntervalX`) is kept. `0`, `off` or `uncapped` removes the cap, so
     `WaitFrameEventX` returns at once with a fresh token. A number of microseconds is an upper
