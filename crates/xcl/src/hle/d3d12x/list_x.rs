@@ -6418,13 +6418,15 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
             continue;
         }
         // Console cache hints must not discard the transition or memory ordering itself.
-        // Keep the PC split-barrier bits and let the PC perform its normal synchronization.
+        // PC D3D12 only allows split-barrier flags (BEGIN_ONLY / END_ONLY) on transition
+        // barriers; aliasing and UAV barriers must have Flags == 0 on PC (Xbox allows split UAV).
         const PC_FLAGS: u32 = (D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY.0) as u32;
-        if flags & !PC_FLAGS != 0 {
+        let allowed_flags = if ty == 0 { PC_FLAGS } else { 0 };
+        if flags & !allowed_flags != 0 {
             if N.fetch_add(1, Ordering::Relaxed) < 16 {
-                crate::xlog_warn!("D3D12.X: ResourceBarrier: console flag bits {:#x} dropped", flags & !PC_FLAGS);
+                crate::xlog_warn!("D3D12.X: ResourceBarrier: console flag bits {:#x} dropped", flags & !allowed_flags);
             }
-            b[1] &= PC_FLAGS;
+            b[1] &= allowed_flags;
         }
         if ty == 1 {
             // Keep the identity of textures that really share placed GPU memory.
@@ -7827,8 +7829,14 @@ mod tests {
         let uav = [2, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(captured_resource_barriers(&[transition]), vec![expected, uav]);
         // Explicit UAV barriers still cover all aliases, and duplicate UAV barriers collapse.
+        // Split-barrier flags (BEGIN_ONLY / END_ONLY) are legal on Xbox UAV barriers but invalid
+        // on PC D3D12 for both UAV and aliasing barriers, so their Flags must be cleared to 0.
         assert_eq!(captured_resource_barriers(&[[2, 4, 0x1234, 0, 0, 0, 0, 0], uav]), vec![uav]);
+        assert_eq!(captured_resource_barriers(&[[2, 1, 0x1234, 0, 0, 0, 0, 0]]), vec![uav]);
+        assert_eq!(captured_resource_barriers(&[[2, 2, 0x1234, 0, 0, 0, 0, 0]]), vec![uav]);
         assert_eq!(captured_resource_barriers(&[[1, 4, 0, 0, 0, 0, 0, 0]]), vec![[1, 0, 0, 0, 0, 0, 0, 0]]);
+        assert_eq!(captured_resource_barriers(&[[1, 1, 0, 0, 0, 0, 0, 0]]), vec![[1, 0, 0, 0, 0, 0, 0, 0]]);
+        assert_eq!(captured_resource_barriers(&[[1, 2, 0, 0, 0, 0, 0, 0]]), vec![[1, 0, 0, 0, 0, 0, 0, 0]]);
     }
 
     #[test]
