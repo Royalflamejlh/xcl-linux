@@ -3273,7 +3273,11 @@ impl<T> JobPool<T> {
                     return Some(job);
                 }
                 None if s.1 == 0 => return None,
-                _ => s = self.changed.wait_timeout(s, Self::LOOK).unwrap().0,
+                picked => {
+                    let asked = std::time::Instant::now();
+                    s = self.changed.wait_timeout(s, Self::LOOK).unwrap().0;
+                    if picked.is_some() { crate::compile_budget::waited(asked.elapsed()); }
+                }
             }
         }
     }
@@ -3796,6 +3800,7 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut 
                 for (_, child) in children.iter_mut() { let _ = child.kill(); }
                 return true;
             }
+            crate::compile_budget::pass_look();
             if children.iter_mut().all(|(_, child)| !matches!(child.try_wait(), Ok(None))) { return false; }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
@@ -3808,6 +3813,7 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut 
             Err(e) => { failed += 1; crate::xlog_warn!("Shader preparation: worker {i}: {e}"); }
         }
     }
+    crate::compile_budget::pass_end(workers);
     progress.workers.store(0, Ordering::Relaxed);
     progress.total.store(total_before, Ordering::Relaxed);
     progress.done.store(done_before, Ordering::Relaxed);
