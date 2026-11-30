@@ -2099,7 +2099,8 @@ unsafe extern "system" fn dev_create_descriptor_heap_x(this: *mut c_void, desc: 
     let pc = pc_descriptor_heap_desc(d, shared);
     let flags = pc[2];
     let hr = dev_create_descriptor_heap(this, pc.as_ptr() as usize, riid, ppv);
-    if hr >= 0 {
+    // a null `ppv` is D3D12's validation call: S_FALSE and no heap to register
+    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
         let raw = *ppv;
         let heap = ID3D12DescriptorHeap::from_raw_borrowed(&raw).unwrap();
         let dev = ID3D12Device::from_raw_borrowed(&this).unwrap();
