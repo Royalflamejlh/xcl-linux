@@ -706,6 +706,9 @@ pub(super) unsafe fn note_render_targets(this: *mut c_void, n: u32, rtvs: *const
     let handles = if read_count == 0 { Vec::new() } else { std::slice::from_raw_parts(rtvs, read_count).to_vec() };
     let d = dsv.as_ref().copied();
     with_bindings(this, |b| b.render_targets = Some(RenderTargets { num_targets, handles, single, dsv: d }));
+    if let Some(d) = d {
+        super::depth_uav::trace_dsv_bind(this as usize, d);
+    }
 }
 
 /// The render target views bound on `list` (each one of a single descriptor range too).
