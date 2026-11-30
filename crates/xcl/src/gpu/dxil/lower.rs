@@ -36,10 +36,43 @@ pub const VAR_XLW: u32 = VAR_BUDGET + 6;
 /// `tw0 + 1` of the last image store / atomic through the k-th T# of `Lw::img_writes` (16
 /// slots; the recompiler's `xcl_iw{srsrc}`)
 pub const VAR_IMG_WRITE: u32 = VAR_BUDGET + 8;
-/// loop iterations a lane may run (the recompiler's `xcl_budget`). The plain form of a compute
-/// program also counts each entry of a loop (`VAR_LOOP_PASSES`, `kernel::loop_passes`); the
-/// compact form (`compact`) and the per-lane form (`recomp::lower_dxil`) keep this budget alone.
+/// loop iterations a lane may run (the recompiler's `xcl_budget`; `loop_guard` changes it). The
+/// plain form of a compute program also counts each entry of a loop (`VAR_LOOP_PASSES`,
+/// `kernel::loop_passes`); the compact form (`compact`) and the per-lane form
+/// (`recomp::lower_dxil`) keep this budget alone. A compute program's lane has at most
+/// `LOOP_SHARE_ENTRIES` entries' worth of its dispatch's share in all (`loop_share_wanted`).
 pub const LOOP_BUDGET: u32 = 1 << 16;
+/// How many loop entries' worth of the dispatch's share (`kernel::dispatch_loop_cap`, between
+/// `DISPATCH_LOOP_PASSES_MIN` and the lane's budget) a compute lane may run in all loops
+/// together: the per-entry count alone lets nested loops (each entry of an inner loop starts
+/// afresh), loops after one another and every loop of the compact form (which has no per-entry
+/// count) run the lane's whole 65 536 passes, which on a large dispatch is far past the 2 s
+/// Windows waits before it removes the device: a retail loop measured 0.47 ms a pass on an RTX
+/// 3060 Ti in a 262 144-thread dispatch (`recomp::DISPATCH_LOOP_PASSES`), 31 s for 65 536 and
+/// 1.9 s for these 4 × 1024. Four entries keep what a working program runs (the tests'
+/// three full entries of a loop under a share, `counted_loops(1024, 3)`, as the HLSL path).
+pub const LOOP_SHARE_ENTRIES: u32 = 4;
+
+/// `XCL_DXIL_LOOP_GUARD=<n>`: the loop passes a lane of a direct DXIL program may run in all
+/// (`VAR_BUDGET`'s start, default `LOOP_BUDGET`), and the most a compute loop's entry gets;
+/// `0` emits no loop guard at all (a loop that never ends then hangs the GPU). Read once; a
+/// value that is not a number keeps the default.
+pub fn loop_guard() -> u32 {
+    static G: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *G.get_or_init(|| parse_loop_guard(std::env::var("XCL_DXIL_LOOP_GUARD").ok().as_deref()))
+}
+
+/// `XCL_DXIL_LOOP_GUARD`'s value: the lane's loop passes, `LOOP_BUDGET` when unset or not a number.
+pub fn parse_loop_guard(v: Option<&str>) -> u32 {
+    v.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(LOOP_BUDGET)
+}
+
+/// Whether a compute lane's whole loop budget follows its dispatch (`LOOP_SHARE_ENTRIES`;
+/// `XCL_DXIL_LOOP_SHARE=0`: the lane's `loop_guard` passes, as before). Read once.
+pub fn loop_share_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_DXIL_LOOP_SHARE").map_or(true, |v| v.trim() != "0"))
+}
 /// the passes left to the current entry of the loop whose header is CFG block `b`:
 /// `VAR_LOOP_PASSES + b` (above the temporaries and `reload::VAR_RELOAD`'s variables)
 pub const VAR_LOOP_PASSES: u32 = 1 << 30;
@@ -91,6 +124,9 @@ pub struct Init {
     /// the compact form: each register's local variable, and the block that loads them now
     pub slots: HashMap<u32, Value>,
     pub mem: Option<Block>,
+    /// `VAR_BUDGET`'s first value when it is not the constant `loop_guard` (a compute program's,
+    /// made in the entry block from its dispatch's share: `kernel::dispatch_loop_cap`)
+    pub budget: Option<Value>,
 }
 
 impl Init {
@@ -129,7 +165,7 @@ impl Init {
 
     fn first(&mut self, s: &mut Shader, var: u32) -> Value {
         if var == VAR_BUDGET {
-            return s.m.i32c(LOOP_BUDGET);
+            return self.budget.unwrap_or_else(|| s.m.i32c(loop_guard()));
         }
         if var == super::lower_round::VAR_F32_MODE {
             return s.m.i32c(super::lower_round::MODE_INIT);
@@ -192,6 +228,7 @@ mod init_tests {
             touched: BTreeSet::new(),
             slots: HashMap::new(),
             mem: None,
+            budget: None,
         };
         (s, init)
     }
@@ -210,6 +247,17 @@ mod init_tests {
         let _ = init.slot(&mut s, VAR_BUDGET);
         s.m.ret();
         s.try_finish([1, 1, 1], None).expect("compact register slot after an entry branch");
+    }
+
+    #[test]
+    fn the_loop_guard_is_the_lane_budget_unless_set_to_a_number() {
+        use super::{parse_loop_guard, LOOP_BUDGET};
+        assert_eq!(parse_loop_guard(None), LOOP_BUDGET);
+        assert_eq!(parse_loop_guard(Some("")), LOOP_BUDGET);
+        assert_eq!(parse_loop_guard(Some("lots")), LOOP_BUDGET);
+        assert_eq!(parse_loop_guard(Some("-1")), LOOP_BUDGET);
+        assert_eq!(parse_loop_guard(Some(" 0 ")), 0);
+        assert_eq!(parse_loop_guard(Some("4096")), 4096);
     }
 }
 

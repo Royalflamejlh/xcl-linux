@@ -578,6 +578,10 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   12 288 words: `XCL_COMPACT_TABLE_WORDS` raises that, up to 32 768) and `XCL_PER_LANE` keep
   only the thread's 65 536 passes in all. `XCL_DISPATCH_LOOP_BUDGET=0` leaves every loop the
   thread's 65 536 passes, as before (to compare).
+- With the direct translator a compute thread also runs at most four dispatch shares in all its
+  loops together (nested loops, loops one after another, and the compact form, which counts no
+  entry); `XCL_DXIL_LOOP_SHARE=0` leaves it the thread's 65 536 passes in all, and
+  `XCL_DXIL_LOOP_GUARD=<n>` sets those 65 536 (`0`: no loop guard at all).
 - A scalar that a compute program keeps in a lane of a vector register (`v_writelane`) and reads
   back (`v_readlane`) is taken from the thread's own copy by the direct DXIL translator (outside
   its compact form), so on a GPU with 32-lane waves the two halves of a wave64 program do not

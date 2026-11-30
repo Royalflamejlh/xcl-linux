@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::cfg::{Cfg, Term};
 use super::container::Stage;
-use super::lower::{ComputeInit, Init, Lw, Partner, LOOP_BUDGET, VAR_BUDGET, VAR_LOOP_PASSES, VAR_SCC, VAR_VGPR};
+use super::lower::{ComputeInit, Init, Lw, Partner, LOOP_SHARE_ENTRIES, VAR_BUDGET, VAR_LOOP_PASSES, VAR_SCC, VAR_VGPR};
 use super::module::{Block, Pred, Value};
 use super::shader::{RawUav, Shader};
 use super::ssa::Ssa;
@@ -236,10 +236,36 @@ pub(crate) fn split_reasons(insts: &[Decoded], threads: u32, compute: bool) -> s
     reasons
 }
 
+/// Non-default `XCL_DXIL_LOOP_GUARD` / `XCL_DXIL_LOOP_SHARE` cache tag for the translated cache
+/// identity (the loop guard is in every compute program with a loop).
+pub fn loop_guard_tag() -> Option<String> {
+    loop_guard_tag_for(super::lower::loop_guard(), super::lower::loop_share_wanted())
+}
+
+fn loop_guard_tag_for(guard: u32, share: bool) -> Option<String> {
+    (guard != super::lower::LOOP_BUDGET || !share).then(|| format!("xcl-dxil-loop-guard-{guard}{}", if share { "" } else { "-no-share" }))
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_changed_loop_guard_has_a_cache_tag() {
+    use super::lower::LOOP_BUDGET;
+    assert_eq!(loop_guard_tag_for(LOOP_BUDGET, true), None);
+    assert_eq!(loop_guard_tag_for(0, true).as_deref(), Some("xcl-dxil-loop-guard-0"));
+    assert_eq!(loop_guard_tag_for(4096, true).as_deref(), Some("xcl-dxil-loop-guard-4096"));
+    assert_eq!(loop_guard_tag_for(LOOP_BUDGET, false).as_deref(), Some("xcl-dxil-loop-guard-65536-no-share"));
+}
+
 /// `translate_full` in the compact form (`compact = true`) or the plain one.
 #[cfg(test)]
 pub fn translate_full_as(code: &[u8], o: KernelOptions, compact: bool) -> Result<Kernel, String> {
     translate_entry(code, o, Entry::Kernel, Some(compact), None)
+}
+
+/// `translate_compute` in the compact form (`compact = true`) or the plain one.
+#[cfg(test)]
+pub fn translate_compute_as(code: &[u8], o: KernelOptions, cs: &CsInterface, compact: bool) -> Result<Kernel, String> {
+    translate_entry(code, o, Entry::Compute(cs.clone()), Some(compact), None)
 }
 
 /// `translate_full` in the compact form with an explicit dispatch nesting policy.
@@ -691,7 +717,13 @@ fn translate_on_this_thread(
     }
     let switch = if two_phase { Some(lw.block(None)) } else { None };
     // a compute program's loops: each entry has its own count of passes besides the lane's budget
-    let passes = if compute && plan.is_none() && !cfg.headers.is_empty() { Some(loop_passes(&mut lw, &cfg, numthreads.iter().product())) } else { None };
+    // (the plain form), and the lane's budget is `LOOP_SHARE_ENTRIES` entries' worth (both forms)
+    let guard = super::lower::loop_guard();
+    let cap = if guard != 0 && compute && !cfg.headers.is_empty() { Some(dispatch_loop_cap(&mut lw, numthreads.iter().product(), guard)) } else { None };
+    if let (Some(cap), true) = (cap, super::lower::loop_share_wanted()) {
+        lw.init.budget = Some(share_budget(&mut lw, cap, guard));
+    }
+    let passes = cap.filter(|_| plan.is_none()).map(|cap| (cap, loop_passes(&mut lw, &cfg, cap)));
     // scalar loads the program repeats keep their first values (compute programs and kernels:
     // the other stages enter their code by edges the CFG does not hold; the compact form
     // lowers its blocks without them)
@@ -717,7 +749,7 @@ fn translate_on_this_thread(
             }
         }
         let end = if es_block { switch.unwrap() } else { exit };
-        if cfg.headers.contains(&b) {
+        if guard != 0 && cfg.headers.contains(&b) {
             if let Some((cap, inside)) = &passes {
                 // this entry of the loop has a pass less (`Em::loop_guard`'s `xcl_n<k>`), and the
                 // loops directly inside it start afresh. In a reducible CFG every path that enters
@@ -738,7 +770,11 @@ fn translate_on_this_thread(
                     lw.wr(VAR_LOOP_PASSES + c as u32, *cap);
                 }
             }
-            // a lane's loop iterations are capped (the recompiler's LOOP_GUARD)
+            // a lane's loop iterations are capped (the recompiler's LOOP_GUARD). The budget is
+            // the same in every lane of the console wave (and both halves of a split one): they
+            // pass the same heads, and a compute program's share is the dispatch's. So the
+            // whole wave leaves together, to `end`, where a multi-wave group's safe barrier
+            // stops counting it (`safe_barrier_exit`) and no loop is entered again.
             let left = lw.rd(VAR_BUDGET);
             let none = lw.cmpc(Pred::Eq, left, 0);
             let cont = lw.block(Some(1));
@@ -895,7 +931,7 @@ impl Lw {
         let mut lw = Lw {
             s,
             ssa: Ssa::new(i32),
-            init: Init { io: Some(io), compute: None, vgpr_base: None, entry: Block(0), touched: BTreeSet::new(), slots: HashMap::new(), mem: None },
+            init: Init { io: Some(io), compute: None, vgpr_base: None, entry: Block(0), touched: BTreeSet::new(), slots: HashMap::new(), mem: None, budget: None },
             wave64: o.wave64,
             split,
             lone: lone && split,
@@ -1540,10 +1576,9 @@ pub fn compute_gate(lw: &mut Lw, st: &ComputeStart, leave: bool) -> Value {
 
 /// A compute program's count of passes for each entry of a loop (the HLSL compute mode's
 /// `xcl_cap`): the dispatch's share for a group (`IO_LOOP_BUDGET`, loaded once in the entry
-/// block; 0 = not known: `LOOP_BUDGET`) among its `threads`, between `DISPATCH_LOOP_PASSES_MIN`
-/// and `LOOP_BUDGET`, set there for every loop. Returns it and the loops directly inside each
-/// loop (`cfg::loop_parents`), whose counts that loop's head sets back to it.
-fn loop_passes(lw: &mut Lw, cfg: &Cfg, threads: u32) -> (Value, BTreeMap<usize, Vec<usize>>) {
+/// block; 0 = not known: the lane's `guard`, `LOOP_BUDGET` by default) among its `threads`,
+/// between `DISPATCH_LOOP_PASSES_MIN` and `guard`.
+fn dispatch_loop_cap(lw: &mut Lw, threads: u32, guard: u32) -> Value {
     use crate::gpu::recomp::{DISPATCH_LOOP_PASSES_MIN, IO_LOOP_BUDGET};
     let cur = lw.cur();
     let before = lw.s.m.set_insert_before_term(true);
@@ -1555,10 +1590,40 @@ fn loop_passes(lw: &mut Lw, cfg: &Cfg, threads: u32) -> (Value, BTreeMap<usize, 
     let each = lw.bin(super::module::BinOp::UDiv, share, k);
     let lo = lw.c(DISPATCH_LOOP_PASSES_MIN);
     let each = lw.umax(each, lo);
-    let hi = lw.c(LOOP_BUDGET);
+    let hi = lw.c(guard);
     let each = lw.umin(each, hi);
     let unknown = lw.cmpc(Pred::Eq, share, 0);
     let cap = lw.sel(unknown, hi, each);
+    lw.s.m.set_block(cur);
+    lw.s.m.set_insert_before_term(before);
+    cap
+}
+
+/// A compute lane's whole loop budget (`VAR_BUDGET`'s first value): `LOOP_SHARE_ENTRIES`
+/// entries of `cap` (the dispatch's share, `dispatch_loop_cap`), at most `guard`. Made in the
+/// entry block; the same in every lane of the dispatch.
+fn share_budget(lw: &mut Lw, cap: Value, guard: u32) -> Value {
+    let cur = lw.cur();
+    let before = lw.s.m.set_insert_before_term(true);
+    lw.s.m.set_block(lw.init.entry);
+    // past guard / LOOP_SHARE_ENTRIES the product would pass `guard` (and might wrap): `guard`
+    let most = lw.c(guard / LOOP_SHARE_ENTRIES);
+    let over = lw.cmp(Pred::UGt, cap, most);
+    let k = lw.c(LOOP_SHARE_ENTRIES);
+    let total = lw.mul(cap, k);
+    let hi = lw.c(guard);
+    let budget = lw.sel(over, hi, total);
+    lw.s.m.set_block(cur);
+    lw.s.m.set_insert_before_term(before);
+    budget
+}
+
+/// Sets every loop's count of passes to `cap` in the entry block. Returns the loops directly
+/// inside each loop (`cfg::loop_parents`), whose counts that loop's head sets back to `cap`.
+fn loop_passes(lw: &mut Lw, cfg: &Cfg, cap: Value) -> BTreeMap<usize, Vec<usize>> {
+    let cur = lw.cur();
+    let before = lw.s.m.set_insert_before_term(true);
+    lw.s.m.set_block(lw.init.entry);
     let mut inside: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (h, around) in super::cfg::loop_parents(cfg) {
         lw.wr(VAR_LOOP_PASSES + h as u32, cap);
@@ -1568,7 +1633,7 @@ fn loop_passes(lw: &mut Lw, cfg: &Cfg, threads: u32) -> (Value, BTreeMap<usize, 
     }
     lw.s.m.set_block(cur);
     lw.s.m.set_insert_before_term(before);
-    (cap, inside)
+    inside
 }
 
 /// The mesh entry's registers (the HLSL mesh mode's prologue) for a group of `launched`

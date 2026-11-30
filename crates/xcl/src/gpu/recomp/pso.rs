@@ -388,6 +388,11 @@ mod translated {
         let id = if Backend::current() != Backend::Hlsl {
             identity_for(&id.to_string(), &format!("dispatch-split-{}", crate::gpu::dxil::kernel::dispatch_piece_limit()))
         } else { id };
+        // `XCL_DXIL_LOOP_GUARD` / `XCL_DXIL_LOOP_SHARE`: another loop guard in the direct programs
+        let id = match crate::gpu::dxil::kernel::loop_guard_tag() {
+            Some(tag) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), &tag),
+            _ => id,
+        };
         // `XCL_X_LDS_ORDER=0`: the split wave64 form without its LDS order, in both translators
         let id = if crate::gpu::recomp::emit::lds_order_wanted() { id } else { identity_for(&id.to_string(), "xcl-x-lds-order-0") };
         // `XCL_NATIVE_WAVE32=0`: the direct translator's lone halves keep the split form
@@ -738,6 +743,10 @@ mod translated {
         };
         let id = identity_for(&id.to_string(), &format!("dispatch-split-{split_limit}"));
         let id = if crate::gpu::dxil::kernel::native_wave32_wanted() { id } else { identity_for(&id.to_string(), "xcl-native-wave32-0") };
+        let id = match crate::gpu::dxil::kernel::loop_guard_tag() {
+            Some(tag) => identity_for(&id.to_string(), &tag),
+            None => id,
+        };
         if crate::gpu::recomp::lower_dxil::enabled() {
             identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))
         } else {

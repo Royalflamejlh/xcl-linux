@@ -1594,6 +1594,101 @@ fn gpu_direct_compute_loop_passes_follow_the_dispatch() {
     }
 }
 
+/// The budget a compute lane starts with (`kernel::share_budget`): `%b = select i1 %o, i32
+/// guard, i32 %t` with `%t = mul i32 cap, LOOP_SHARE_ENTRIES` and `%o = icmp ugt i32 cap,
+/// guard / LOOP_SHARE_ENTRIES` (`cap` from `loop_counts`). Its name, if the program has it.
+fn share_budget(dis: &str, cap: &str) -> Option<String> {
+    use super::lower::{loop_guard, LOOP_SHARE_ENTRIES};
+    let name = |l: &str| l.trim().split_once(" = ").map(|(n, _)| n.to_string());
+    let def = |hit: String| dis.lines().find(|l| l.contains(&hit)).and_then(name);
+    let t = def(format!("= mul i32 {cap}, {LOOP_SHARE_ENTRIES}"))?;
+    let o = def(format!("= icmp ugt i32 {cap}, {}", loop_guard() / LOOP_SHARE_ENTRIES))?;
+    def(format!("= select i1 {o}, i32 {}, i32 {t}", loop_guard()))
+}
+
+/// The loop guard of a direct compute program (`XCL_DXIL_LOOP_GUARD`, `LOOP_SHARE_ENTRIES`):
+/// besides each loop entry's count (the plain form), the lane's whole budget is
+/// `LOOP_SHARE_ENTRIES` entries of the dispatch's share, at most the guard – in the plain form
+/// and in the compact one, which has no count of its own for a loop's entries. In the plain
+/// form the budget is the loop head's phi from the entry block, and 0 ends the program; the
+/// compact form stores it to the budget's local variable, which its loop heads count down. A
+/// kernel keeps the constant budget.
+#[test]
+fn direct_compute_lane_budget_follows_the_dispatch_share() {
+    use crate::gpu::recomp::CsInterface;
+    if super::lower::loop_guard() == 0 || !super::lower::loop_share_wanted() {
+        return crate::gpu::recomp::runner::skip_test("XCL_DXIL_LOOP_GUARD=0 or XCL_DXIL_LOOP_SHARE=0");
+    }
+    let cs = CsInterface { threads: [8, 4, 2], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    for (wave64, split) in [(false, false), (true, true)] {
+        for compact in [false, true] {
+            let what = format!("wave64 {wave64}, compact {compact}");
+            let o = KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
+            let k = super::kernel::translate_compute_as(&endless_loop(), o, &cs, compact).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let Ok(dis) = super::validate::disassemble(&k.dxil) else {
+                return crate::gpu::recomp::runner::skip_test("no DXC");
+            };
+            // the share, loaded once; the head spends the budget (and, plain, its own count)
+            let (loads, subs, counts) = loop_counts(&dis);
+            let (cap, at_entry, _) = counts.unwrap_or_else(|| panic!("{what}: no share\n{dis}"));
+            assert_eq!((loads, at_entry.len()), (1, usize::from(!compact)), "{what}:\n{dis}");
+            assert!(if compact { subs >= 1 } else { subs == 2 }, "{what}: {subs} count-downs\n{dis}");
+            let budget = share_budget(&dis, &cap).unwrap_or_else(|| panic!("{what}: no share budget made of {cap}\n{dis}"));
+            if compact {
+                assert!(dis.lines().any(|l| l.trim().starts_with(&format!("store i32 {budget}, i32* "))), "{what}: {budget} is not stored\n{dis}");
+            } else {
+                let phis = count_phis(&dis, &budget, "%0");
+                assert_eq!(phis.len(), 1, "{what}: the head's budget phi from the entry\n{dis}");
+                assert!(leaves_to_ret(&dis, &phis[0]), "{what}: a budget of 0 in {} ends the program:\n{dis}", phis[0]);
+            }
+        }
+        // a kernel: no share, the constant budget
+        let o = KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
+        let kernel = super::validate::disassemble(&translate(&endless_loop(), o).unwrap()).unwrap();
+        assert_eq!(loop_counts(&kernel), (0, 1, None), "wave64 {wave64}:\n{kernel}");
+    }
+}
+
+/// The lane's whole loop budget on the GPU (`LOOP_SHARE_ENTRIES` entries of the dispatch's
+/// share): ten entries of 1000 passes under a share of 1024 a thread stop when the lane has
+/// spent 4 × 1024 passes at the loop heads (5 of the outer loop's, 4091 of the inner one's),
+/// where the count of each entry alone let all 10 000 run; with no share, or a share of 5000
+/// a thread, they all run. The compact form, which counts no entry, ends an endless loop
+/// after 4 × the share too (no share: the lane's 65 536).
+#[test]
+fn gpu_direct_compute_lane_budget_follows_the_dispatch() {
+    use crate::gpu::recomp::{runner, CsInterface, IO_LOOP_BUDGET, KERNEL_SGPRS};
+    if super::lower::loop_guard() != super::lower::LOOP_BUDGET || !super::lower::loop_share_wanted() {
+        return runner::skip_test("XCL_DXIL_LOOP_GUARD or XCL_DXIL_LOOP_SHARE set");
+    }
+    match runner::wave32_supported() {
+        Ok(true) => {}
+        Ok(false) => return runner::skip_test("no wave32"),
+        Err(e) => return runner::skip_test(&e),
+    }
+    let threads = 64u32;
+    let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    for wave64 in [false, true] {
+        let o = KernelOptions { wave64, split: wave64, mem_windows: 1, sampler_base: 0 };
+        let run = |code: &[u8], slot: u32, compact: bool| -> u32 {
+            let k = super::kernel::translate_compute_as(code, o, &cs, compact).unwrap_or_else(|e| panic!("{e}"));
+            let mut io = vec![0u32; KERNEL_SGPRS];
+            io[IO_LOOP_BUDGET] = slot;
+            let mem = runner::dispatch(&k.dxil, [1, 1, 1], &io, &vec![0xFFFF_FFFFu32; threads as usize]).expect("GPU run");
+            for (t, &got) in mem.iter().take(threads as usize).enumerate() {
+                assert_eq!(got, mem[0], "wave64 {wave64}, slot {slot}, compact {compact}: thread {t}");
+            }
+            mem[0]
+        };
+        assert_eq!(run(&counted_loops(1000, 10), 1, false), 4091, "wave64 {wave64}: the lane's budget");
+        assert_eq!(run(&counted_loops(1000, 10), 0, false), 10_000, "wave64 {wave64}: no share");
+        assert_eq!(run(&counted_loops(1000, 10), threads * 5000, false), 10_000, "wave64 {wave64}: 5000 a thread");
+        assert_eq!(run(&endless_storing_loop(), 1, true), 4096, "wave64 {wave64}: compact, share of 1024");
+        assert_eq!(run(&endless_storing_loop(), threads * 5000, true), 20_000, "wave64 {wave64}: compact, 5000 a thread");
+        assert_eq!(run(&endless_storing_loop(), 0, true), 65_536, "wave64 {wave64}: compact, no share");
+    }
+}
+
 #[test]
 fn compute_movrel_uses_program_max_vgpr_and_masks_m0() {
     use crate::gpu::recomp::CsInterface;

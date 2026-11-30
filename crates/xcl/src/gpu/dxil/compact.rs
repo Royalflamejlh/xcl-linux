@@ -899,7 +899,9 @@ pub fn emit_with_nest(lw: &mut Lw, cfg: &Cfg, p: &Plan, head: Block, exit: Block
     });
 
     let (at, to) = (lw.tmp_var(), lw.tmp_var());
-    let (at, to, budget) = (slot(lw, at), slot(lw, to), slot(lw, VAR_BUDGET));
+    let (at, to) = (slot(lw, at), slot(lw, to));
+    // `XCL_DXIL_LOOP_GUARD=0`: no loop budget
+    let budget = (super::lower::loop_guard() != 0).then(|| slot(lw, VAR_BUDGET));
     lw.s.m.set_block(head);
     let b = lw.s.m.load(at, 4);
     let w = lw.c(width);
@@ -998,8 +1000,9 @@ pub fn emit_with_nest(lw: &mut Lw, cfg: &Cfg, p: &Plan, head: Block, exit: Block
         lw.init.mem = Some(c);
         lw.ssa.begin_log();
         let blk = &p.mblocks[r];
-        if blk.is_header {
-            // a loop head spends the loop budget
+        if let (true, Some(budget)) = (blk.is_header, budget) {
+            // a loop head spends the loop budget (the same in every lane of the console wave,
+            // which all leave together: `kernel::translate_on_this_thread`)
             let left = lw.s.m.load(budget, 4);
             let none = lw.cmpc(Pred::Eq, left, 0);
             let (out, body) = (lw.block(Some(1)), lw.block(Some(1)));
