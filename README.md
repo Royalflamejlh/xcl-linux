@@ -558,14 +558,16 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   quarter more, and one that is not on record what the recorded compiles of its form took for
   each byte of DXIL, once 16 of them are on record (`XCL_COMPILE_BYTES_PER_DXIL_BYTE`, when set,
   counts for those instead). Each worker process builds the largest translated program whose
-  compile fits what is left of the budget, and the smallest when none does. The workers' budget is
+  compile fits what is left of the budget, and the smallest when none does, and the workers take
+  the pack's records from one count, so none is left with a longer part. The workers' budget is
   the physical memory available when the preparation starts less 8 GB (4096 MB at least; a set
   `XCL_COMPILE_BUDGET_MB` as before), and a compile also has to fit what is available when it
   starts, less the 8 GB. When the workers end, `xcl.log` has a line `Driver compiles of the
   preparation: …`: the time, the worker-seconds in the driver, waiting for memory and the rest,
   the most memory taken against the budget, and how many compiles were expected from the record.
   `XCL_COMPILE_SCHED=0` turns all of this off but that line: nothing is recorded or read, each
-  program is built on the thread that translated it, and the budget is the fixed one above.
+  program is built on the thread that translated it, each worker has every n-th record, and the
+  budget is the fixed one above.
 - A loop in a translated compute program run by a Dispatch (not ExecuteIndirect) is ended
   after its dispatch's share of passes for each entry (between 1024 and 65 536 a thread, fewer the
   more threads the dispatch has; the direct DXIL translator ends the thread's program there), so
