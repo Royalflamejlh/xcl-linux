@@ -39,7 +39,7 @@ fn on_gpu(o: Options) -> Options {
 /// the lanes of a wave in different ones.
 #[test]
 fn gpu_linked_memory_accessors() {
-    if !gpu_ready() {
+    if !gpu_ready() || super::tests::no_int64_atomics() {
         return;
     }
     type Ins = (&'static str, &'static str, Vec<(&'static str, u64)>, Option<u32>);
