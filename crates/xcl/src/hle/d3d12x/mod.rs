@@ -60,6 +60,7 @@ mod targets;
 mod watch;
 pub mod title_list;
 mod submit_cost;
+mod texture_release;
 mod texture_upload;
 pub mod title_textures;
 pub mod view_want;

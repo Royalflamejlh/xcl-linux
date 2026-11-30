@@ -3134,6 +3134,92 @@ unsafe fn unmap_placed(res: &ID3D12Resource, immediate_cool: bool) {
     drop(done);
 }
 
+fn sole_owner(pages: &Pages, target: &Target) -> bool {
+    target.used.iter().all(|a| pages.pages.get(a).is_some_and(|p| p.users == 1))
+        && target.used_extra.iter().all(|k| pages.extra_pages.get(k).is_some_and(|p| p.users == 1))
+}
+
+/// The pages each of `resources` holds alone, all of them mapped at once (0: it is unmapped, has
+/// its pages by level, or shares one with another texture).
+pub(super) fn sole_pages(resources: &[usize]) -> Vec<usize> {
+    let g = PAGES.lock().unwrap();
+    resources
+        .iter()
+        .map(|res| {
+            g.values().flatten().find_map(|p| {
+                let t = p.targets.get(res)?;
+                Some(if t.mapped && t.levels.is_none() && sole_owner(p, t) { t.used.len() + t.used_extra.len() } else { 0 })
+            })
+            .unwrap_or(0)
+        })
+        .collect()
+}
+
+/// Pool tiles no page has, with those of the unmaps still held: what the next textures get
+/// before another pool heap is made.
+pub(super) fn spare_pages() -> usize {
+    let g = PAGES.lock().unwrap();
+    g.values()
+        .flatten()
+        .map(|p| {
+            let held: usize = p.held_unmaps.iter().map(|h| h.used.len() + h.used_extra.len()).sum();
+            (p.pools.len() * POOL_PAGES as usize + held).saturating_sub(p.pages.len() + p.extra_pages.len())
+        })
+        .sum()
+}
+
+/// `unmap_superseded` for the cold textures of one sweep (`texture_release`), behind one mark:
+/// the pages each gave (0: it keeps them).
+pub(super) unsafe fn unmap_cold(cold: &[ID3D12Resource]) -> Vec<usize> {
+    let mut gave = vec![0; cold.len()];
+    let mut dev: Option<ID3D12Device> = None;
+    if cold.first().is_none_or(|res| res.GetDevice(&mut dev).is_err()) {
+        return gave;
+    }
+    let Some(dev) = dev else { return gave };
+    let dev_key = dev.as_raw() as usize;
+    let observed = held_unmap_completions(dev_key);
+    let mut completion = super::present::queue_completion_snapshot();
+    completion.active.extend(super::title_textures::upload_queues());
+    let (done, signals) = {
+        let mut g = PAGES.lock().unwrap();
+        let Some(Some(pages)) = g.get_mut(&dev_key) else { return gave };
+        let Some((marks, signals)) = pages.mark_unmap(&dev, &completion.active, &completion.retiring, completion.blocked) else {
+            return gave;
+        };
+        for (res, gave) in cold.iter().zip(&mut gave) {
+            let key = res.as_raw() as usize;
+            if !pages.targets.get(&key).is_some_and(|t| t.mapped && t.levels.is_none() && sole_owner(pages, t)) {
+                continue;
+            }
+            let Some(target) = pages.targets.get_mut(&key) else { continue };
+            *gave = target.used.len() + target.used_extra.len();
+            let held = HeldUnmap {
+                res: res.clone(),
+                total: target.total,
+                used: std::mem::take(&mut target.used),
+                used_extra: std::mem::take(&mut target.used_extra),
+                level_tiles: Vec::new(),
+                marks: marks.clone(),
+                immediate_cool: true,
+            };
+            target.mapped = false;
+            pages.held_unmaps.push(held);
+        }
+        let done = pages.release_held_unmaps(std::time::Instant::now(), |fence| {
+            observed_completion(&observed, fence, |known, current| known.as_raw() == current.as_raw())
+        });
+        (done, signals)
+    };
+    for (queue, fence, value) in signals {
+        if super::real::native_queue_signal(&queue, &fence, value).is_err() {
+            crate::xlog_warn!("D3D12.X: could not signal a cold texture unmap marker; keeping its mapping");
+        }
+    }
+    drop(done);
+    gave
+}
+
 /// Re-map a previously unmapped placed texture when the newer placement shadowing it is released.
 pub(super) unsafe fn remap_if_unmapped(res: &ID3D12Resource) -> bool {
     let mut dev: Option<ID3D12Device> = None;
@@ -3650,10 +3736,14 @@ pub fn page_owners() -> String {
         }
     }
     let mb = |n: usize| n * PAGE >> 20;
-    format!(
+    let line = format!(
         "target pages by owner: {} textures with all their pages hold {} MB, {} sampled textures with pages by level hold {} MB (a shared page counts for each); {} MB of pages in all, {} MB of them idle",
         kinds[0].0, mb(kinds[0].1), kinds[1].0, mb(kinds[1].1), mb(pages), mb(idle)
-    )
+    );
+    match super::texture_release::owners_note() {
+        Some(note) => format!("{line}; {note}"),
+        None => line,
+    }
 }
 
 pub fn page_bytes() -> (usize, usize) {
