@@ -346,6 +346,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
 .\scripts\precompile-shaders.ps1 -Package 'D:\data\shaders.rpf' -Pipelines
 ```
 
+If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current working directory.
+
 <details>
 <summary><b>Switches, caches, logs and the files XCL writes</b></summary>
 
