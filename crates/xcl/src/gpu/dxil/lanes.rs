@@ -14,7 +14,7 @@
 
 use super::lower::{Lw, Partner, VAR_BAR_ALIVE, VAR_XLW};
 use super::module::{BinOp, Pred, RmwOp, Value};
-use super::ops::barrier;
+use super::ops::{barrier, AtomicOp};
 
 /// `XCL_PS_BALLOT_QUADOP=1`: a pixel shader's ballots outside compares collect their quad
 /// through `quadOp` again (`Lw::ballot_ps` says why they do not). With `XCL_TRANSLATED_CACHE=0`:
@@ -586,10 +586,19 @@ impl Lw {
                 lw.s.m.add_incoming(n, n1, retry_from);
 
                 lw.s.m.set_block(success);
+                if let Some(counts) = lw.xcount {
+                    lw.s.raw_atomic(counts, AtomicOp::Add, z, one);
+                    let at = lw.c(4);
+                    lw.s.raw_atomic(counts, AtomicOp::Add, at, n);
+                }
                 lw.wr(ok, one);
                 lw.br(ex);
 
                 lw.s.m.set_block(failure);
+                if let Some(counts) = lw.xcount {
+                    let at = lw.c(8);
+                    lw.s.raw_atomic(counts, AtomicOp::Add, at, one);
+                }
                 let zero = lw.c(0);
                 lw.wr(ok, zero);
                 lw.br(ex);

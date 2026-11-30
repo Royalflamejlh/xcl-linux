@@ -622,6 +622,11 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   `XCL_GPU_TIMES=<frames>[,<s>]` times every draw and dispatch of the next `frames` busy frames (from
   `s` seconds after the first present) with GPU timestamps and logs the 60 programs that took the
   most GPU time per frame (`D3D12.X: GPU times:` lines); the times are coarse, fine for ranking.
+  With `XCL_EXCHANGE_COUNTS=1` as well, a wave64 compute program that runs as two 32-lane halves
+  (the direct DXIL translator's) counts each time its halves meet and each poll one half spends
+  waiting for the other, and its line ends with `exchanges N/call, spins M/call, K failed`. The
+  counting is two more atomics an exchange and another translation in the cache; unset, the
+  programs are as before.
   A coarse sample can miss detail; a non-dark sample does not establish correct rendering or gameplay.
   With `XCL_STALL_TRACE=1`, `report.json` also contains versioned aggregate counts, total/max time and
   log2-nanosecond histograms for coarse runtime stalls, plus a bounded list of the newest spans of at

@@ -18,6 +18,10 @@
 //! sums can pass the wall time. Bundles and copy lists get no stamps; a list submitted twice
 //! counts once; a list recorded before the measuring began is not measured. Unset, no query heap
 //! is made and each hook checks one cached value.
+//!
+//! With `XCL_EXCHANGE_COUNTS=1` a measured dispatch of a split wave64 compute program gets three
+//! words of unified memory as its u1 (`dxil::kernel::exchange_counts`), and its row tells how
+//! often its halves met and how long they polled for each other.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -135,6 +139,8 @@ struct Op {
     /// (max count, 0, 0)
     size: [u32; 3],
     indirect: bool,
+    /// its exchange counts' slot + 1 (0: none)
+    counts: u32,
 }
 
 /// A measured call: the queries before and after it.
@@ -243,8 +249,10 @@ fn next_query(runs: &mut Vec<(u32, u32)>, take: impl FnOnce() -> Option<u32>) ->
 type EndQueryFn = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32);
 type ResolveFn = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32, u32, usize, u64);
 type GetTypeFn = unsafe extern "system" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE;
+type SetViewFn = unsafe extern "system" fn(*mut c_void, u32, u64);
 const END_QUERY: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, EndQuery) / size_of::<usize>();
 const RESOLVE: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, ResolveQueryData) / size_of::<usize>();
+const SET_COMPUTE_UAV: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRootUnorderedAccessView) / size_of::<usize>();
 const GET_TYPE: usize = offset_of!(ID3D12CommandList_Vtbl, GetType) / size_of::<usize>();
 
 unsafe fn list_type(list: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
@@ -296,6 +304,55 @@ unsafe fn resolve(heap: &Heap, r: &mut Rec, list: *mut c_void) -> usize {
     r.closed.replace(spans).map_or(0, |old| old.len())
 }
 
+const COUNT_BYTES: usize = 16;
+const COUNT_SLOTS: u32 = (crate::gpu::uma::GRAIN / COUNT_BYTES) as u32;
+
+/// The exchange counts' slots: a grain of unified memory the GPU shares with the CPU.
+struct Counts {
+    at: usize,
+    va: u64,
+    next: AtomicU32,
+}
+
+static COUNTS: OnceLock<Option<Counts>> = OnceLock::new();
+
+fn counts() -> Option<&'static Counts> {
+    COUNTS
+        .get_or_init(|| {
+            let u = crate::gpu::uma::get()?;
+            let at = u.alloc(crate::gpu::uma::GRAIN, crate::gpu::uma::GRAIN)? as usize;
+            if u.is_gpu_copy(at) {
+                crate::xlog_warn!("D3D12.X: GPU times: XCL_EXCHANGE_COUNTS: the GPU works on a copy of unified memory: no exchange counts");
+                return None;
+            }
+            Some(Counts { at, va: super::real::uma_va_of(at)?, next: AtomicU32::new(0) })
+        })
+        .as_ref()
+}
+
+/// A slot (+ 1) as the u1 of the dispatch of split compute program `cs` about to be recorded on
+/// `list`; 0: not counted.
+unsafe fn count_slot(list: *mut c_void, cs: u64) -> u32 {
+    if !crate::gpu::dxil::kernel::exchange_counts() || !super::gpu_profile::split(cs) {
+        return 0;
+    }
+    let Some(c) = counts() else { return 0 };
+    let k = c.next.fetch_add(1, Ordering::Relaxed);
+    if k >= COUNT_SLOTS {
+        return 0;
+    }
+    let f: SetViewFn = transmute(pc_fn(list, SET_COMPUTE_UAV));
+    f(list, 1, c.va + (k as usize * COUNT_BYTES) as u64);
+    k + 1
+}
+
+/// The three words of slot `slot` - 1: halves that met, polls that found the partner not there
+/// yet, halves whose exchange failed.
+fn counted(slot: u32) -> [u32; 3] {
+    let Some(c) = COUNTS.get().and_then(Option::as_ref) else { return [0; 3] };
+    unsafe { std::ptr::read_volatile((c.at + (slot as usize - 1) * COUNT_BYTES) as *const [u32; 3]) }
+}
+
 /// calls not measured since the last present (the heap was used up), and calls of recordings
 /// closed again before their submit
 static UNMEASURED: AtomicU64 = AtomicU64::new(0);
@@ -318,7 +375,9 @@ pub(super) unsafe fn before(list: *mut c_void, pso: usize, kind: Kind, size: [u3
     if ty != D3D12_COMMAND_LIST_TYPE_DIRECT && ty != D3D12_COMMAND_LIST_TYPE_COMPUTE {
         return;
     }
-    let op = Op { program: program_of(pso, kind), size, indirect };
+    let program = program_of(pso, kind);
+    let counts = if kind == Kind::Compute && program.a != 0 { count_slot(list, program.a) } else { 0 };
+    let op = Op { program, size, indirect, counts };
     if !RECS.with(list as usize, |r| open(heap, r, list, op)) {
         UNMEASURED.fetch_add(1, Ordering::Relaxed);
     }
@@ -506,7 +565,7 @@ fn report(frames: Vec<Taken>, c: Config, full: bool) {
                 .collect(),
         })
         .collect();
-    for line in lines(&reads, &c, full, heap.count, &super::gpu_profile::wave_of) {
+    for line in lines(&reads, &c, full, heap.count, &super::gpu_profile::wave_of, &counted) {
         crate::xlog_info!("D3D12.X: GPU times: {line}");
     }
 }
@@ -657,9 +716,26 @@ fn queue_name(ty: i32) -> &'static str {
     }
 }
 
+/// What the counted calls of each program add up to: (calls, `counted`'s words).
+fn exchange_sums(frames: &[FrameRead], counted: &dyn Fn(u32) -> [u32; 3]) -> HashMap<Program, (u64, [u64; 3])> {
+    let mut sums: HashMap<Program, (u64, [u64; 3])> = HashMap::new();
+    for (op, ..) in frames.iter().flat_map(|f| &f.submits).flat_map(|s| &s.calls).filter(|c| c.0.counts != 0) {
+        let s = sums.entry(op.program).or_default();
+        s.0 += 1;
+        for (sum, n) in s.1.iter_mut().zip(counted(op.counts)) {
+            *sum += n as u64;
+        }
+    }
+    sums
+}
+
 /// The report's lines (each logged after `D3D12.X: GPU times: `).
-fn lines(frames: &[FrameRead], c: &Config, full: bool, heap_count: u32, wave: &dyn Fn(u64) -> Option<&'static str>) -> Vec<String> {
+fn lines(
+    frames: &[FrameRead], c: &Config, full: bool, heap_count: u32, wave: &dyn Fn(u64) -> Option<&'static str>,
+    counted: &dyn Fn(u32) -> [u32; 3],
+) -> Vec<String> {
     let (totals, sums) = summarize(frames);
+    let exchanges = exchange_sums(frames, counted);
     let n = frames.len().max(1) as f64;
     let ms = |ns: u64| ns as f64 / 1e6;
     let mut out = vec![
@@ -695,8 +771,12 @@ fn lines(frames: &[FrameRead], c: &Config, full: bool, heap_count: u32, wave: &d
     let top = ranked(&totals, TOP);
     out.push(format!("the {} of {} programs with the most GPU time, ms per frame averaged over {} frame(s):", top.len(), totals.len(), frames.len()));
     for (i, (p, t)) in top.iter().enumerate() {
+        let counts = exchanges.get(p).map_or(String::new(), |&(calls, [met, polls, failed])| {
+            let per = |v: u64| v as f64 / calls as f64;
+            format!("; exchanges {:.1}/call, spins {:.1}/call, {failed} failed ({calls} calls counted)", per(met) / 2.0, per(polls))
+        });
         out.push(format!(
-            "{:>2}. {:>8.3} ms/frame  {}: {} calls ({:.1}/frame), longest {:.3} ms ({})",
+            "{:>2}. {:>8.3} ms/frame  {}: {} calls ({:.1}/frame), longest {:.3} ms ({}){counts}",
             i + 1,
             ms(t.ns) / n,
             program_text(p, wave),
@@ -740,7 +820,7 @@ mod tests {
     }
 
     fn op(kind: Kind, a: u64, size: [u32; 3]) -> Op {
-        Op { program: Program { kind, a, b: 0, pso: 0 }, size, indirect: false }
+        Op { program: Program { kind, a, b: 0, pso: 0 }, size, indirect: false, counts: 0 }
     }
 
     /// Stamps become ns by their queue's clock; programs add up over the frames and keep their
@@ -813,11 +893,15 @@ mod tests {
             dropped: 0,
             submits: vec![SubmitRead { ty: D3D12_COMMAND_LIST_TYPE_DIRECT, hz: 1_000_000_000, lists: 1, bare: 0, calls: vec![(op(Kind::Compute, 1, [2, 1, 1]), 10, 2_000_010)] }],
         }];
-        let l = lines(&frames, &c, false, 1 << 17, &wave);
+        let l = lines(&frames, &c, false, 1 << 17, &wave, &|_| [0; 3]);
         assert!(l.iter().any(|s| s.contains("ran out: 3 call(s)")), "{l:#?}");
         assert!(l.iter().any(|s| s.contains("#0 direct 1 lists 1 calls 2.000 ms")), "{l:#?}");
         let row = l.last().unwrap();
         assert!(row.starts_with(" 1.    2.000 ms/frame  compute cs ") && row.ends_with(": 1 calls (1.0/frame), longest 2.000 ms (2x1x1 groups)"), "{row}");
+        let mut counted = frames;
+        counted[0].submits[0].calls[0].0.counts = 5;
+        let l = lines(&counted, &c, false, 1 << 17, &wave, &|slot| [8 * slot, 30, 1]);
+        assert!(l.last().unwrap().ends_with("(2x1x1 groups); exchanges 20.0/call, spins 30.0/call, 1 failed (1 calls counted)"), "{l:#?}");
     }
 
     /// On a D3D12 device (WARP if no other): two dispatches on a list stamped as the switch

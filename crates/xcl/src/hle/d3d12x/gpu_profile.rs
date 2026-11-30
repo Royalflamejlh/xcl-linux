@@ -167,6 +167,11 @@ pub(super) fn wave_of(hash: u64) -> Option<&'static str> {
     Some(if s.split { "wave64 split in halves" } else if s.wave64 { "wave64" } else { "wave32" })
 }
 
+/// Console compute program `hash` runs as two 32-lane halves.
+pub(super) fn split(hash: u64) -> bool {
+    SHAPES.lock().unwrap().as_ref().and_then(|m| m.get(&hash)).is_some_and(|s| s.split)
+}
+
 /// ticks a second of the title queues' timestamps (0: no queue seen yet)
 static FREQUENCY: AtomicU64 = AtomicU64::new(0);
 

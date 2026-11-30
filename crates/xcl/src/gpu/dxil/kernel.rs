@@ -111,13 +111,30 @@ pub fn compact_min() -> Option<usize> {
 #[cfg(test)]
 pub(crate) use super::compact::COMPACT_MIN_FOR_TEST;
 
+/// `XCL_EXCHANGE_COUNTS=1`: a split wave64 compute program counts its spin exchanges in u1
+/// (`lanes::spin_exchange`; `d3d12x::gpu_times` reads them).
+pub fn exchange_counts() -> bool {
+    #[cfg(test)]
+    if let Some(v) = EXCHANGE_COUNTS_IN_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_EXCHANGE_COUNTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXCHANGE_COUNTS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Non-default `XCL_DIRECT_COMPACT_NEST` cache tag for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
-    // (with a table limit other than the default too, `compact::table_words_tag`, and `XCL_SPILL_FORWARD=0`)
+    // (with a table limit other than the default too, `compact::table_words_tag`, `XCL_SPILL_FORWARD=0` and `XCL_EXCHANGE_COUNTS=1`)
     let tags = [
         super::compact::nest_mode().cache_tag(),
         super::compact::table_words_tag(),
         (!super::lane_spill::enabled()).then(|| "xcl-spill-forward-0".to_string()),
+        exchange_counts().then(|| "xcl-exchange-counts".to_string()),
     ];
     let tags: Vec<String> = tags.into_iter().flatten().collect();
     (!tags.is_empty()).then(|| tags.join("-"))
@@ -271,6 +288,8 @@ fn translate_entry_with(
     let no_select_fold = super::module::NO_SELECT_FOLD.with(|c| c.get());
     #[cfg(test)]
     let quad_op = super::lanes::QUAD_OP_IN_TEST.with(|c| c.get());
+    #[cfg(test)]
+    let exchange_counts = EXCHANGE_COUNTS_IN_TEST.with(|c| c.get());
     std::thread::Builder::new()
         .name("xcl-dxil-translate".into())
         .stack_size(256 << 20)
@@ -281,6 +300,8 @@ fn translate_entry_with(
             super::module::NO_SELECT_FOLD.with(|c| c.set(no_select_fold));
             #[cfg(test)]
             super::lanes::QUAD_OP_IN_TEST.with(|c| c.set(quad_op));
+            #[cfg(test)]
+            EXCHANGE_COUNTS_IN_TEST.with(|c| c.set(exchange_counts));
             translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask)
         })
         .map_err(|e| format!("translator thread: {e}"))?
@@ -720,6 +741,7 @@ impl Lw {
         let mut s = Shader::new(stage, (6, 6));
         let io = s.raw_uav(0, 0);
         let res = if kernel || ms.is_some() || matches!(entry, Entry::Geometry(_)) { Some(s.raw_uav(1, 0)) } else { None };
+        let xcount = (split && cs.is_some() && exchange_counts()).then(|| s.raw_uav(1, 0));
         if stage == Stage::Pixel && uses_pops(insts) {
             s.enable_rov();
         }
@@ -777,6 +799,7 @@ impl Lw {
             xs: None,
             xw: None,
             xc: None,
+            xcount,
             barrier_waves: None,
             safe_bar: None,
             waves: 1,

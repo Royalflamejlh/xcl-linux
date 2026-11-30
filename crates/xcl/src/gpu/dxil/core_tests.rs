@@ -14,6 +14,25 @@ fn prog(list: &[(&str, &str, &[(&str, u64)], Option<u32>)]) -> Vec<u8> {
     v
 }
 
+#[test]
+fn a_counted_split_exchange_adds_to_u1() {
+    use crate::gpu::recomp::CsInterface;
+    let code = prog(&[("V_READLANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256), ("SRC1", 160)], None)]);
+    let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let adds = |counts| {
+        super::kernel::EXCHANGE_COUNTS_IN_TEST.with(|c| c.set(Some(counts)));
+        let dxil = super::kernel::translate_compute(&code, o, &cs).unwrap().dxil;
+        super::kernel::EXCHANGE_COUNTS_IN_TEST.with(|c| c.set(None));
+        super::validate::validate(&dxil).expect("valid DXIL");
+        super::validate::disassemble(&dxil).map(|d| d.matches("call i32 @dx.op.atomicBinOp.i32(").count())
+    };
+    let (Ok(plain), Ok(counted)) = (adds(false), adds(true)) else {
+        return crate::gpu::recomp::runner::skip_test("no DXC");
+    };
+    assert_eq!((plain, counted), (0, 3), "met, polls and failed for the one exchange");
+}
+
 /// One console wave in two hardware halves (33 to 64 threads a group): the halves of a compute
 /// or mesh group exchange through the bounded counters, as those of larger groups do, and meet
 /// at no group barrier after the one at the program's start. A barrier at every exchange hung NVIDIA
