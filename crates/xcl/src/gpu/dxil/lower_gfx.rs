@@ -35,6 +35,10 @@ pub struct GfxCtx {
     pub ps_in: Vec<(Sig, u32)>,
     pub targets: BTreeMap<u32, (GfxOut, u32)>,
     pub depth: Option<GfxOut>,
+    /// PS: SV_Coverage output (declared on finish only when an `exp mrtz` writes the sample mask)
+    pub has_coverage: bool,
+    pub ps_writes_mask: bool,
+    pub mask_var: u32,
     /// PS: DONE=1 / VM=1 export tracking (`live_vm_var` wins whenever any VM=1 export exists)
     pub ps_done: bool,
     pub ps_vm: bool,
@@ -149,7 +153,7 @@ impl Lw {
         self.gfx_common_init(vgpr);
         let pos = GfxOut { sig: pos_sig, comps: 4, float: true, vars: self.out_vars(4) };
         let params = outs.into_iter().map(|(sig, n, float)| GfxOut { sig, comps: n, float, vars: self.out_vars(n) }).collect();
-        self.gfx = Some(GfxCtx { io, vs: Some(vs.clone()), ps: None, pos: Some(pos), params, ps_in: Vec::new(), targets: BTreeMap::new(), depth: None, ps_done: false, ps_vm: false, live_var: 0, live_vm_var: 0 });
+        self.gfx = Some(GfxCtx { io, vs: Some(vs.clone()), ps: None, pos: Some(pos), params, ps_in: Vec::new(), targets: BTreeMap::new(), depth: None, has_coverage: false, ps_writes_mask: false, mask_var: 0, ps_done: false, ps_vm: false, live_var: 0, live_vm_var: 0 });
     }
 
     /// PS entry: signatures, initial registers (`modes`: the interpolation of each
@@ -187,13 +191,12 @@ impl Lw {
         let ff = (ps.input_ena >> 12 & 1 == 1).then(|| io.input(GSig::new("SV_IsFrontFace", 0, SemKind::IsFrontFace, GCt::U32, 1).interp(Interp::Constant)));
         let mut targets = BTreeMap::new();
         let mut depth = None;
-        let mut any = false;
+        let mut has_coverage = false;
         for e in &ps.outputs {
             match e.system_value {
                 64 => {
                     let s = io.output(GSig::new("SV_Target", e.index, SemKind::Target, gct(e.component_type), 4));
                     targets.insert(e.index, (GfxOut { sig: s, comps: 4, float: e.component_type == 3, vars: Vec::new() }, e.component_type));
-                    any = true;
                 }
                 65 | 67 | 68 => {
                     let kind = match e.system_value {
@@ -207,14 +210,10 @@ impl Lw {
                         _ => "SV_DepthLessEqual",
                     }, 0, kind, GCt::F32, 1));
                     depth = Some(GfxOut { sig: s, comps: 1, float: true, vars: Vec::new() });
-                    any = true;
                 }
+                66 => has_coverage = true,
                 _ => {}
             }
-        }
-        if !any {
-            let s = io.output(GSig::new("SV_Target", 7, SemKind::Target, GCt::F32, 4));
-            targets.insert(7, (GfxOut { sig: s, comps: 4, float: true, vars: Vec::new() }, 3));
         }
         // initial VGPRs: the system values SPI_PS_INPUT_ENA enables
         let mut vgpr = HashMap::new();
@@ -243,12 +242,15 @@ impl Lw {
         if let Some(d) = depth.as_mut() {
             d.vars = self.out_vars(1);
         }
+        let mask_var = self.tmp_var();
+        let all_samples = self.c(0xFFFF_FFFF);
+        self.wr(mask_var, all_samples);
         let live_var = self.tmp_var();
         let live_vm_var = self.tmp_var();
         let f = self.c(0);
         self.wr(live_var, f);
         self.wr(live_vm_var, f);
-        self.gfx = Some(GfxCtx { io, vs: None, ps: Some(ps.clone()), pos: None, params: Vec::new(), ps_in, targets, depth, ps_done: false, ps_vm: false, live_var, live_vm_var });
+        self.gfx = Some(GfxCtx { io, vs: None, ps: Some(ps.clone()), pos: None, params: Vec::new(), ps_in, targets, depth, has_coverage, ps_writes_mask: false, mask_var, ps_done: false, ps_vm: false, live_var, live_vm_var });
     }
 
     /// SGPRs from `io`, SCC 0, EXEC = `ballot(true)`.
@@ -271,6 +273,14 @@ impl Lw {
             let dead = self.cmpc(Pred::Eq, live, 0);
             g.io.discard(&mut self.s, dead);
         }
+        if g.ps.is_some() && !g.ps_writes_mask && g.targets.is_empty() && g.depth.is_none() {
+            let s = g.io.output(GSig::new("SV_Target", 7, SemKind::Target, GCt::F32, 4));
+            let z = self.c(0);
+            let zf = self.f(z);
+            for c in 0..4u8 {
+                g.io.store_output(&mut self.s, s, 0, c, zf);
+            }
+        }
         let mut all: Vec<&GfxOut> = Vec::new();
         all.extend(g.pos.iter());
         all.extend(g.params.iter());
@@ -281,6 +291,11 @@ impl Lw {
             let v = self.rd(var);
             let v = if float { self.f(v) } else { v };
             g.io.store_output(&mut self.s, sig, 0, c, v);
+        }
+        if g.ps_writes_mask {
+            let sig = g.io.output(GSig::new("SV_Coverage", 0, SemKind::Coverage, GCt::U32, 1));
+            let v = self.rd(g.mask_var);
+            g.io.store_output(&mut self.s, sig, 0, 0, v);
         }
         self.gfx = Some(g);
     }
@@ -369,6 +384,14 @@ impl Lw {
                 let dv = self.gfx().depth.as_ref().map(|o| o.vars[0]);
                 if let (true, Some(var)) = (en & 1 == 1, dv) {
                     self.set_out(var, srcs[0]);
+                }
+                // the sample mask: z of the 32-bit formats, VSRC1 [15:0] of the compressed one
+                // (Mesa, ac_nir_lower_ps_late.c, emit_ps_mrtz_export)
+                if enabled(2) && self.gfx().has_coverage {
+                    let mv = self.gfx().mask_var;
+                    self.gfx().ps_writes_mask = true;
+                    let v = comp(self, 2);
+                    self.set_out(mv, v);
                 }
             }
             9 => {}
