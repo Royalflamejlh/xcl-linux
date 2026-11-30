@@ -2239,33 +2239,66 @@ fn view_tsharp_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) ->
     crate::gpu::desc::gfx10_format(f).unwrap_or(0)
 }
 
-/// Build the XCL shader-ABI T# for an SRV, populating GFX10 `BASE_LEVEL` (`t[3][15:12]`),
-/// `LAST_LEVEL` (`t[3][19:16]`, or `log2(SampleDesc.Count)` for MSAA), and `MAX_MIP` (`t[5][7:4]`).
+/// Encode D3D12 `ResourceMinLODClamp` as GFX10 T# `MIN_LOD` (`t[1][19:8]`, u4.8 fixed-point).
+fn encode_tsharp_min_lod(clamp: f32) -> u32 {
+    if clamp.is_nan() || clamp <= 0.0 {
+        0
+    } else if !clamp.is_finite() {
+        0xFFF
+    } else {
+        (clamp * 256.0).round().clamp(0.0, 4095.0) as u32
+    }
+}
+
+/// Build the XCL shader-ABI T# for an SRV, populating GFX10 `MIN_LOD` (`t[1][19:8]`),
+/// `BASE_LEVEL` (`t[3][15:12]`), `LAST_LEVEL` (`t[3][19:16]`, or `log2(SampleDesc.Count)` for
+/// MSAA), and `MAX_MIP` (`t[5][7:4]`).
 fn srv_tsharp_from_desc(slot_index: u32, r: &D3D12_RESOURCE_DESC, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> Option<[u32; 8]> {
-    let (format, dim, array, base_mip, mips) = match desc {
+    let total_slices = r.DepthOrArraySize as u32;
+    let (format, dim, array, base_mip, mips, min_lod) = match desc {
         Some(v) => {
             // SAFETY: each branch reads the union member selected by `v.ViewDimension`.
-            let (array, base_mip, mips) = unsafe {
+            let (array, base_mip, mips, min_lod) = unsafe {
                 let a = &v.Anonymous;
                 match v.ViewDimension.0 {
-                    2 => (1, a.Texture1D.MostDetailedMip, a.Texture1D.MipLevels),
-                    3 => (a.Texture1DArray.ArraySize, a.Texture1DArray.MostDetailedMip, a.Texture1DArray.MipLevels),
-                    4 => (1, a.Texture2D.MostDetailedMip, a.Texture2D.MipLevels),
-                    5 => (a.Texture2DArray.ArraySize, a.Texture2DArray.MostDetailedMip, a.Texture2DArray.MipLevels),
-                    6 => (1, 0, 1),
-                    7 => (a.Texture2DMSArray.ArraySize, 0, 1),
-                    8 => (1, a.Texture3D.MostDetailedMip, a.Texture3D.MipLevels),
-                    9 => (6, a.TextureCube.MostDetailedMip, a.TextureCube.MipLevels),
-                    10 => (a.TextureCubeArray.NumCubes.max(1) * 6, a.TextureCubeArray.MostDetailedMip, a.TextureCubeArray.MipLevels),
-                    _ => (1, 0, 1),
+                    2 => (1, a.Texture1D.MostDetailedMip, a.Texture1D.MipLevels, a.Texture1D.ResourceMinLODClamp),
+                    3 => (
+                        resolve_uav_array_size(a.Texture1DArray.ArraySize, total_slices, a.Texture1DArray.FirstArraySlice),
+                        a.Texture1DArray.MostDetailedMip,
+                        a.Texture1DArray.MipLevels,
+                        a.Texture1DArray.ResourceMinLODClamp,
+                    ),
+                    4 => (1, a.Texture2D.MostDetailedMip, a.Texture2D.MipLevels, a.Texture2D.ResourceMinLODClamp),
+                    5 => (
+                        resolve_uav_array_size(a.Texture2DArray.ArraySize, total_slices, a.Texture2DArray.FirstArraySlice),
+                        a.Texture2DArray.MostDetailedMip,
+                        a.Texture2DArray.MipLevels,
+                        a.Texture2DArray.ResourceMinLODClamp,
+                    ),
+                    6 => (1, 0, 1, 0.0),
+                    7 => (resolve_uav_array_size(a.Texture2DMSArray.ArraySize, total_slices, a.Texture2DMSArray.FirstArraySlice), 0, 1, 0.0),
+                    8 => (1, a.Texture3D.MostDetailedMip, a.Texture3D.MipLevels, a.Texture3D.ResourceMinLODClamp),
+                    9 => (6, a.TextureCube.MostDetailedMip, a.TextureCube.MipLevels, a.TextureCube.ResourceMinLODClamp),
+                    10 => {
+                        let rem_cubes = total_slices.saturating_sub(a.TextureCubeArray.First2DArrayFace) / 6;
+                        let cubes = resolve_uav_array_size(a.TextureCubeArray.NumCubes, rem_cubes, 0);
+                        (
+                            cubes.saturating_mul(6),
+                            a.TextureCubeArray.MostDetailedMip,
+                            a.TextureCubeArray.MipLevels,
+                            a.TextureCubeArray.ResourceMinLODClamp,
+                        )
+                    }
+                    _ => (1, 0, 1, 0.0),
                 }
             };
-            (v.Format, v.ViewDimension.0, array, base_mip, mips)
+            (v.Format, v.ViewDimension.0, array, base_mip, mips, min_lod)
         }
-        None => (r.Format, resource_dim_to_view(r), r.DepthOrArraySize as u32, 0, r.MipLevels as u32),
+        None => (r.Format, resource_dim_to_view(r), total_slices, 0, r.MipLevels as u32, 0.0),
     };
     let (fmt, ty, w, h, d, base_level, last_level, max_mip) = view_shape_desc(r, format, dim, array, base_mip, mips)?;
     let mut t = crate::gpu::desc::xcl_image_for_view(slot_index, fmt, ty, w, h, d, 1);
+    t[1] = (t[1] & !0x000F_FF00) | ((encode_tsharp_min_lod(min_lod) & 0xFFF) << 8);
     t[3] = (t[3] & !0x000F_F000) | ((base_level & 0xF) << 12) | ((last_level & 0xF) << 16);
     t[5] = (t[5] & !0x0000_00F0) | ((max_mip & 0xF) << 4);
     Some(t)
@@ -3904,7 +3937,7 @@ unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdesc: *const u
     }
     let r = resource_at(this, rdesc, va);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
-    dev_create_uav_x(this, r, std::ptr::null_mut(), &v, cpu);
+    dev_create_uav_checked_inner(this, r, std::ptr::null_mut(), &v, cpu);
 }
 
 /// V# of `n` elements from element `first` of the buffer at `va`, and the bytes it covers
@@ -4252,7 +4285,11 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
                 3 => (resolve_uav_array_size(a.Texture1DArray.ArraySize, rd.DepthOrArraySize as u32, a.Texture1DArray.FirstArraySlice), a.Texture1DArray.MipSlice),
                 4 => (1, a.Texture2D.MipSlice),
                 5 => (resolve_uav_array_size(a.Texture2DArray.ArraySize, rd.DepthOrArraySize as u32, a.Texture2DArray.FirstArraySlice), a.Texture2DArray.MipSlice),
-                8 => (a.Texture3D.WSize, a.Texture3D.MipSlice),
+                8 => {
+                    let mip = a.Texture3D.MipSlice;
+                    let mip_depth = ((rd.DepthOrArraySize as u32) >> mip).max(1);
+                    (resolve_uav_array_size(a.Texture3D.WSize, mip_depth, a.Texture3D.FirstWSlice), mip)
+                }
                 _ => (1, 0),
             };
             (v.Format, v.ViewDimension.0, array, mip)
@@ -4277,7 +4314,7 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
         super::console_heap::publish(&slot, false, srv_res as usize);
     }
     let (w, h) = ((w >> mip).max(1), (h >> mip).max(1));
-    let d = if dim == 8 { (d >> mip).max(1) } else { d };
+    let d = if dim == 8 { array } else { d };
     super::console_heap::write(&slot, &crate::gpu::desc::xcl_image_for_view(slot.index, fmt, ty, w, h, d, 1));
 }
 
@@ -11582,6 +11619,427 @@ mod pso_blend_and_tsharp_tests {
         };
         let img_arr = crate::gpu::desc::image(&srv_tsharp_from_desc(11, &msaa_arr, Some(&msaa_arr_srv)).unwrap()).unwrap();
         assert_eq!((img_arr.ty, img_arr.depth, img_arr.base_level, img_arr.last_level), (crate::gpu::desc::ImageType::D2MsaaArray, 4, 0, 2));
+    }
+
+    #[test]
+    fn srv_tsharp_encodes_min_lod_and_resolves_wildcard_array_and_cube_counts() {
+        let mk_tex = |dim, depth: u16, mips: u16, samples: u32| D3D12_RESOURCE_DESC {
+            Dimension: dim,
+            Width: 64,
+            Height: if dim == D3D12_RESOURCE_DIMENSION_TEXTURE1D { 1 } else { 64 },
+            DepthOrArraySize: depth,
+            MipLevels: mips,
+            Format: DXGI_FORMAT_R32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            ..Default::default()
+        };
+
+        // ResourceMinLODClamp -> T# MIN_LOD (t[1][19:8], u4.8 fixed-point) across all 7 SRV dimensions.
+        let cases: Vec<(&str, D3D12_RESOURCE_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC, f32, u32)> = vec![
+            (
+                "1D",
+                mk_tex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1, 5, 1),
+                D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture1D: D3D12_TEX1D_SRV { MostDetailedMip: 0, MipLevels: 5, ResourceMinLODClamp: 1.75 },
+                    },
+                },
+                1.75,
+                0x1C0,
+            ),
+            (
+                "1DArray",
+                mk_tex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 8, 5, 1),
+                D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture1DArray: D3D12_TEX1D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 5, FirstArraySlice: 3, ArraySize: u32::MAX, ResourceMinLODClamp: 2.5 },
+                    },
+                },
+                2.5,
+                0x280,
+            ),
+            (
+                "2D",
+                mk_tex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 5, 1),
+                D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 5, PlaneSlice: 0, ResourceMinLODClamp: 1.25 },
+                    },
+                },
+                1.25,
+                0x140,
+            ),
+            (
+                "2DArray",
+                mk_tex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 12, 5, 1),
+                D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 5, FirstArraySlice: 5, ArraySize: u32::MAX, PlaneSlice: 0, ResourceMinLODClamp: 0.5 },
+                    },
+                },
+                0.5,
+                0x080,
+            ),
+            (
+                "3D",
+                mk_tex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 16, 5, 1),
+                D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture3D: D3D12_TEX3D_SRV { MostDetailedMip: 0, MipLevels: 5, ResourceMinLODClamp: 3.0 },
+                    },
+                },
+                3.0,
+                0x300,
+            ),
+            (
+                "Cube",
+                mk_tex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6, 5, 1),
+                D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        TextureCube: D3D12_TEXCUBE_SRV { MostDetailedMip: 0, MipLevels: 5, ResourceMinLODClamp: 2.0 },
+                    },
+                },
+                2.0,
+                0x200,
+            ),
+            (
+                "CubeArray",
+                mk_tex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 18, 5, 1),
+                D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 5, First2DArrayFace: 6, NumCubes: u32::MAX, ResourceMinLODClamp: 1.5 },
+                    },
+                },
+                1.5,
+                0x180,
+            ),
+        ];
+        for (label, rd, srv, want_f, want_u48) in cases {
+            let t = srv_tsharp_from_desc(10, &rd, Some(&srv)).unwrap();
+            let img = crate::gpu::desc::image(&t).unwrap();
+            assert_eq!((t[1] >> 8) & 0xFFF, want_u48, "{label}: T# MIN_LOD bits");
+            assert!((img.min_lod - want_f).abs() < 1e-6, "{label}: decoded min_lod {}", img.min_lod);
+            match label {
+                "1DArray" => assert_eq!(img.depth, 5, "1DArray u32::MAX from slice 3 of 8 -> 5"),
+                "2DArray" => assert_eq!(img.depth, 7, "2DArray u32::MAX from slice 5 of 12 -> 7"),
+                "CubeArray" => assert_eq!(img.depth, 12, "CubeArray u32::MAX from face 6 of 18 -> 2 cubes = 12 faces"),
+                _ => {}
+            }
+        }
+
+        // Edge cases for ResourceMinLODClamp: <=0 / NaN -> 0, +inf / >max -> 0xFFF.
+        let rd2d = mk_tex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 5, 1);
+        for (clamp, want) in [(-1.0f32, 0u32), (0.0, 0), (f32::NAN, 0), (f32::INFINITY, 0xFFF), (20.0, 0xFFF)] {
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 5, PlaneSlice: 0, ResourceMinLODClamp: clamp },
+                },
+            };
+            let t = srv_tsharp_from_desc(0, &rd2d, Some(&srv)).unwrap();
+            assert_eq!((t[1] >> 8) & 0xFFF, want, "clamp={clamp}");
+        }
+
+        // Texture2DMSArray with ArraySize == u32::MAX resolves remaining slices.
+        let rd_ms = mk_tex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6, 1, 4);
+        let srv_ms = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV { FirstArraySlice: 2, ArraySize: u32::MAX },
+            },
+        };
+        let img_ms = crate::gpu::desc::image(&srv_tsharp_from_desc(3, &rd_ms, Some(&srv_ms)).unwrap()).unwrap();
+        assert_eq!(img_ms.depth, 4, "2DMSArray u32::MAX from slice 2 of 6 -> 4");
+    }
+
+    #[test]
+    fn uav_3d_tsharp_wsize_and_uav_at_checked_format() {
+        const CHILD: &str = "XCL_TEST_UAV_3D_AT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hle::d3d12x::real::pso_blend_and_tsharp_tests::uav_3d_tsharp_wsize_and_uav_at_checked_format", "--nocapture"])
+                .env(CHILD, "1")
+                .env("XCL_UMA_MB", "64")
+                .env("XCL_COHERENT_MB", "64")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        unsafe {
+            let mut dev_opt: Option<ID3D12Device> = None;
+            let Ok(warp) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                crate::gpu::recomp::runner::skip_test("no WARP adapter");
+                return;
+            };
+            if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev_opt).is_err() {
+                crate::gpu::recomp::runner::skip_test("no WARP D3D12 device");
+                return;
+            }
+            let dev = dev_opt.unwrap();
+            let Some(va) = crate::gpu::uma::get().and_then(|u| u.alloc(1 << 20, 0x1_0000)) else {
+                crate::gpu::recomp::runner::skip_test("no UMA");
+                return;
+            };
+            adopt(dev.as_raw(), Kind::Device);
+
+            let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 16,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("heap");
+            let hk = heap.as_raw() as usize;
+            assert!(super::super::console_heap::register(
+                hk,
+                8,
+                heap.GetCPUDescriptorHandleForHeapStart().ptr as u64,
+                heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                inc,
+                false,
+                false,
+                true,
+            ));
+            let base = super::super::console_heap::start(hk).unwrap();
+            let slot_cpu = |k: u64| base + k * super::super::console_heap::SLOT as u64;
+            let read_t = |k: u64| -> [u32; 8] {
+                let mut w = [0u32; 8];
+                std::ptr::copy_nonoverlapping(slot_cpu(k) as *const u32, w.as_mut_ptr(), 8);
+                w
+            };
+
+            // 1. 3D UAV T# must reflect WSize (both explicit sub-range and u32::MAX from FirstWSlice).
+            let mut tex3d: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                    Width: 16,
+                    Height: 16,
+                    DepthOrArraySize: 16,
+                    MipLevels: 3,
+                    Format: DXGI_FORMAT_R32_UINT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut tex3d,
+            )
+            .expect("3D UAV resource");
+            let tex3d = tex3d.unwrap();
+
+            let uav_sub = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_UAV { MipSlice: 1, FirstWSlice: 2, WSize: 3 },
+                },
+            };
+            dev_create_uav_x(dev.as_raw(), tex3d.as_raw(), std::ptr::null_mut(), &uav_sub, slot_cpu(0));
+            let img_sub = crate::gpu::desc::image(&read_t(0)).unwrap();
+            assert_eq!((img_sub.width, img_sub.height, img_sub.depth), (8, 8, 3), "3D UAV sub-range WSize=3 at mip 1");
+
+            let uav_all = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_UAV { MipSlice: 1, FirstWSlice: 2, WSize: u32::MAX },
+                },
+            };
+            dev_create_uav_x(dev.as_raw(), tex3d.as_raw(), std::ptr::null_mut(), &uav_all, slot_cpu(1));
+            let img_all = crate::gpu::desc::image(&read_t(1)).unwrap();
+            assert_eq!((img_all.width, img_all.height, img_all.depth), (8, 8, 6), "3D UAV WSize=u32::MAX from FirstWSlice=2 of mip depth 8 -> 6");
+
+            // 2. dev_create_uav_at_x must run dev_create_uav_checked_inner so sRGB UAV format maps to linear.
+            let rdesc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 16,
+                Height: 16,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let uav_srgb = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                },
+            };
+            let mut view = [0u64; 8];
+            std::ptr::write_unaligned(view.as_mut_ptr() as *mut D3D12_UNORDERED_ACCESS_VIEW_DESC, uav_srgb);
+            view[5] = va as u64;
+            dev_create_uav_at_x(dev.as_raw(), &rdesc as *const _ as *const u8, view.as_ptr() as *const u8, slot_cpu(2));
+            assert!(dev.GetDeviceRemovedReason().is_ok(), "WARP device must not be removed by sRGB UAV-at");
+            let img_at = crate::gpu::desc::image(&read_t(2)).unwrap();
+            assert_eq!(
+                img_at.format,
+                crate::gpu::desc::gfx10_format(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap(),
+                "dev_create_uav_at_x must linearize sRGB UAV format via dev_create_uav_checked_inner"
+            );
+        }
+    }
+
+    /// GPU: verify `srv_tsharp_from_desc`'s encoded `ResourceMinLODClamp` (`T#` `MIN_LOD`,
+    /// `t[1][19:8]`) controls explicit-LOD `IMAGE_GATHER4_L` mip selection on a real 2-mip texture.
+    #[test]
+    fn gpu_srv_tsharp_min_lod_clamp_controls_image_gather4_l_mip() {
+        use crate::gpu::dxil;
+        use crate::gpu::rdna2::encode;
+        use crate::gpu::recomp::runner::{self, ViewTexture};
+
+        if runner::adapter().is_err() || runner::wave32_supported() != Ok(true) {
+            return runner::skip_test("no wave32 GPU");
+        }
+
+        // 2-mip 4x4 R32_FLOAT texture: mip 0 = 0.25, mip 1 = 0.75.
+        let mut data = Vec::with_capacity((16 + 4) * 4);
+        for _ in 0..16 {
+            data.extend_from_slice(&0.25f32.to_le_bytes());
+        }
+        for _ in 0..4 {
+            data.extend_from_slice(&0.75f32.to_le_bytes());
+        }
+        let rd = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 2,
+            Format: DXGI_FORMAT_R32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let srv_at = |clamp: f32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 2, PlaneSlice: 0, ResourceMinLODClamp: clamp },
+            },
+        };
+        let srv_clamped = srv_at(1.0);
+        let srv_unclamped = srv_at(0.0);
+        // `runner::draw_views` places texture 0's SRV at heap index 0 and texture 1's SRV at index 2.
+        let t_clamped = srv_tsharp_from_desc(0, &rd, Some(&srv_clamped)).unwrap();
+        let t_unclamped = srv_tsharp_from_desc(2, &rd, Some(&srv_unclamped)).unwrap();
+
+        // Point sampler with MIP_FILTER=point (w[2][27:26]=1), MAX_LOD=15.0 (w[1][23:12]=0xF00).
+        let smp_words = [0u32, 0x00F0_0000, 1 << 26, 0];
+        let smp_desc = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MinLOD: 0.0,
+            MaxLOD: 15.0,
+            ..Default::default()
+        };
+
+        // PS: gather4_l(t_clamped, lod=0.0) -> v10, gather4_l(t_unclamped, lod=0.0) -> v11, export (v10, v11, 0, 1).
+        let mut ps = Vec::new();
+        let mut emit_s = |reg: u64, val: u32| {
+            ps.extend(encode("S_MOV_B32", "ENC_SOP1", &[("SDST", reg), ("SSRC0", 255)], Some(val)).unwrap());
+        };
+        for (i, &w) in t_clamped.iter().enumerate() {
+            emit_s(16 + i as u64, w);
+        }
+        for (i, &w) in t_unclamped.iter().enumerate() {
+            emit_s(24 + i as u64, w);
+        }
+        for (i, &w) in smp_words.iter().enumerate() {
+            emit_s(32 + i as u64, w);
+        }
+        ps.extend(encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 255)], Some(0.5f32.to_bits())).unwrap());
+        ps.extend(encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 255)], Some(0.5f32.to_bits())).unwrap());
+        ps.extend(encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 255)], Some(0.0f32.to_bits())).unwrap());
+        ps.extend(encode("IMAGE_GATHER4_L", "ENC_MIMG", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 8), ("DMASK", 0x1), ("DIM", 1)], None).unwrap());
+        ps.extend(encode("IMAGE_GATHER4_L", "ENC_MIMG", &[("VDATA", 14), ("VADDR", 0), ("SRSRC", 6), ("SSAMP", 8), ("DMASK", 0x1), ("DIM", 1)], None).unwrap());
+        ps.extend(encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 18), ("SRC0", 255)], Some(0.0f32.to_bits())).unwrap());
+        ps.extend(encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 19), ("SRC0", 255)], Some(1.0f32.to_bits())).unwrap());
+        ps.extend(encode("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("DONE", 1), ("VSRC0", 10), ("VSRC1", 14), ("VSRC2", 18), ("VSRC3", 19)], None).unwrap());
+        ps.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+        let el = |name: &str, sv: u32| crate::gpu::dxbc::SigElement {
+            name: name.into(),
+            index: 0,
+            system_value: sv,
+            component_type: 3,
+            register: 0,
+            mask: 0xF,
+            rw_mask: 0xF,
+            stream: 0,
+        };
+        let psi = crate::gpu::recomp::PsInterface {
+            inputs: vec![el("SV_Position", 1)],
+            outputs: vec![el("SV_Target", 64)],
+            input_ena: 0,
+            attrs: None,
+        };
+        let vs_hlsl = "float4 main(float4 p : POSITION) : SV_Position { return p; }";
+        let vs = crate::gpu::recomp::dxc::compile(vs_hlsl, "main", "vs_6_6", &[]).expect("compile fullscreen VS");
+        let k_ps = dxil::kernel::translate_pixel(
+            &ps,
+            dxil::kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 },
+            &psi,
+        )
+        .expect("translate PS");
+        let layout = [runner::VertexElement {
+            semantic: "POSITION",
+            index: 0,
+            format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            offset: 0,
+        }];
+        let verts = [-1.0f32, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0];
+        let textures = [
+            ViewTexture { res: rd, srv: srv_clamped, data: data.clone(), row_bytes: 16 },
+            ViewTexture { res: rd, srv: srv_unclamped, data, row_bytes: 16 },
+        ];
+        let px = runner::draw_views(&vs, &k_ps.dxil, &layout, &verts, 16, &[], &[], &textures, &[smp_desc], 4, [0.0; 4]).expect("draw_views");
+        let got = px[0];
+        assert!((got[0] - 0.75).abs() < 1e-4, "ResourceMinLODClamp=1.0 must gather mip 1 (0.75), got {got:?}");
+        assert!((got[1] - 0.25).abs() < 1e-4, "ResourceMinLODClamp=0.0 must gather mip 0 (0.25), got {got:?}");
     }
 
     /// A stencil view is a UINT view: its T# has a uint format, so translated shaders load it as
