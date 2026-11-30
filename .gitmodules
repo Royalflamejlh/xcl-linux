@@ -1,0 +1,3 @@
+[submodule "third_party/vkd3d-proton"]
+	path = third_party/vkd3d-proton
+	url = https://github.com/HansKristian-Work/vkd3d-proton

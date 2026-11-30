@@ -1,0 +1,48 @@
+What: VKD3D_COMMAND_POOL_RELEASE=1 makes every command pool reset pass VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT; unset, nothing changes.
+Why: a pool keeps the memory of the largest recording made in it; on the title that was 10+ GB of driver memory by 121 s (2.1 GB with the release, kits rebuilt-poolrelease / m694-poolrelease, 2026-11-26). Off by default: in one 850 s run on that kit (hang-200009-a.md) a thread sat in this vkResetCommandPool call for at least 230 s beside one in vkBeginCommandBuffer and a pipeline compile that never returned; cause not shown, and the release costs an allocation per recording.
+Verified: RTX 4060 Ti, Wine 11.21, kit next-p2. Unset: 11 unit test modules x 3 passes fail the same 11 tests as with 0001 alone. Set to 1: 2 passes, 11 and 12 failed; the extra one is a lock-timing assert in XCL's alloc_pool tests (completion_queries_run_outside_allocator_state), 1 of 10 runs of that module, 0 of 8 with the switch unset.
+---
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 42a1903..fdd7beb 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -2503,6 +2503,17 @@ static void d3d12_command_allocator_free_vk_command_buffer(
+         pool->pending.command_buffers[pool->pending.command_buffer_count++] = vk_command_buffer;
+ }
+ 
++/* VKD3D_COMMAND_POOL_RELEASE=1: a reset pool gives its memory back to the driver. */
++static VkCommandPoolResetFlags vkd3d_command_pool_reset_flags(void)
++{
++    static int release = -1;
++    char env[8];
++
++    if (release < 0)
++        release = vkd3d_get_env_var("VKD3D_COMMAND_POOL_RELEASE", env, sizeof(env)) && env[0] == '1';
++    return release ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0;
++}
++
+ static HRESULT d3d12_command_allocator_reset_command_pool(
+         struct d3d12_device *device,
+         struct d3d12_command_allocator_command_pool *pool)
+@@ -2535,8 +2546,9 @@ static HRESULT d3d12_command_allocator_reset_command_pool(
+         pool->recycled.command_buffer_count = recycled_command_list_limit;
+     }
+ 
+-    /* The intent here is to recycle memory, so do not use RELEASE_RESOURCES_BIT here. */
+-    if ((vr = VK_CALL(vkResetCommandPool(device->vk_device, pool->vk_command_pool, 0))))
++    /* The intent here is to recycle memory, so do not use RELEASE_RESOURCES_BIT here by default. */
++    if ((vr = VK_CALL(vkResetCommandPool(device->vk_device, pool->vk_command_pool,
++            vkd3d_command_pool_reset_flags()))))
+     {
+         WARN("Resetting command pool failed, vr %d.\n", vr);
+         return hresult_from_vk_result(vr);
+@@ -2808,7 +2820,8 @@ static ULONG d3d12_command_allocator_dec_ref(struct d3d12_command_allocator *all
+                             allocator->primary_pool.recycled.command_buffer_count,
+                             allocator->primary_pool.recycled.command_buffers));
+ 
+-                    VK_CALL(vkResetCommandPool(device->vk_device, allocator->primary_pool.vk_command_pool, 0));
++                    VK_CALL(vkResetCommandPool(device->vk_device, allocator->primary_pool.vk_command_pool,
++                            vkd3d_command_pool_reset_flags()));
+ 
+                     device->cached_command_allocators[device->cached_command_allocator_count].vk_command_pool =
+                             allocator->primary_pool.vk_command_pool;

@@ -65,6 +65,8 @@ mod texture_compression;
 pub mod title_textures;
 pub mod view_want;
 mod uma_driver;
+#[cfg(test)]
+mod own_vkd3d_tests;
 mod used_journal;
 pub mod vram;
 mod worker_pool;

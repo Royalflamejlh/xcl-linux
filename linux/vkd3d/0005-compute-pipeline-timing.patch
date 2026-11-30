@@ -1,0 +1,103 @@
+What: VKD3D_PIPELINE_TIMING=<file> appends one line per compute pipeline: shader hash, bytecode bytes, SPIR-V bytes, microseconds converting to SPIR-V, microseconds in vkCreateComputePipelines, VkResult. Unset, nothing is written.
+Why: to split a pipeline's cost between dxil-spirv and the driver's compile before deciding on a direct SPIR-V path.
+Verified: kit next: unset, 11 unit test modules x 3 passes fail the same 11 tests; set, an offline pass over the title's compute programs wrote one line per pipeline (linux/README.md, "What a direct SPIR-V path could save").
+---
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 8a552e2..53d7de8 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -3483,10 +3483,35 @@ static void vkd3d_report_pipeline_creation_feedback_results(const VkPipelineCrea
+     }
+ }
+ 
++/* VKD3D_PIPELINE_TIMING=<file>: one line per compute pipeline,
++ * "cs <shader hash> <bytecode bytes> <spirv bytes> <us converting to SPIR-V> <us in vkCreateComputePipelines> <vr>". */
++static FILE *vkd3d_pipeline_timing_file;
++static pthread_once_t vkd3d_pipeline_timing_once = PTHREAD_ONCE_INIT;
++
++static void vkd3d_pipeline_timing_init(void)
++{
++    char path[VKD3D_PATH_MAX];
++    if (vkd3d_get_env_var("VKD3D_PIPELINE_TIMING", path, sizeof(path)))
++        vkd3d_pipeline_timing_file = fopen(path, "a");
++}
++
++static void vkd3d_pipeline_timing_report(const D3D12_SHADER_BYTECODE *code, const struct vkd3d_shader_code *spirv,
++        uint64_t convert_ns, uint64_t create_ns, VkResult vr)
++{
++    char line[160];
++    int len;
++
++    len = snprintf(line, sizeof(line), "cs %016"PRIx64" %zu %zu %"PRIu64" %"PRIu64" %d\n",
++            spirv->meta.hash, (size_t)code->BytecodeLength, spirv->size, convert_ns / 1000, create_ns / 1000, (int)vr);
++    fwrite(line, 1, len, vkd3d_pipeline_timing_file);
++    fflush(vkd3d_pipeline_timing_file);
++}
++
+ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+         struct d3d12_device *device,
+         const D3D12_SHADER_BYTECODE *code)
+ {
++    uint64_t convert_ns = 0, create_ns = 0, timing_start;
+     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_subgroup_size_info;
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     VkPipelineCreationFeedbackCreateInfo feedback_info;
+@@ -3516,11 +3541,15 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+     memset(&pipeline_info, 0, sizeof(pipeline_info));
+     pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+ 
++    pthread_once(&vkd3d_pipeline_timing_once, vkd3d_pipeline_timing_init);
++
+     if (state->compute.identifier_create_info.identifierSize == 0)
+     {
++        timing_start = vkd3d_get_current_time_ns();
+         if (FAILED(hr = vkd3d_compile_shader_stage(state, device,
+                 VK_SHADER_STAGE_COMPUTE_BIT, code, spirv_code, spirv_code_debug)))
+             return hr;
++        convert_ns += vkd3d_get_current_time_ns() - timing_start;
+     }
+ 
+     if (FAILED(hr = vkd3d_setup_shader_stage(state, device,
+@@ -3578,8 +3607,10 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+     if (flags2.flags)
+         vk_prepend_struct(&pipeline_info, &flags2);
+ 
++    timing_start = vkd3d_get_current_time_ns();
+     vr = VK_CALL(vkCreateComputePipelines(device->vk_device,
+             vk_cache, 1, &pipeline_info, NULL, &state->compute.vk_pipeline));
++    create_ns += vkd3d_get_current_time_ns() - timing_start;
+ 
+     if (vkd3d_queue_timeline_trace_cookie_is_valid(cookie))
+     {
+@@ -3619,9 +3650,11 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+     {
+         flags2.flags &= ~VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+ 
++        timing_start = vkd3d_get_current_time_ns();
+         if (FAILED(hr = vkd3d_compile_shader_stage(state, device,
+                 VK_SHADER_STAGE_COMPUTE_BIT, code, spirv_code, spirv_code_debug)))
+             return hr;
++        convert_ns += vkd3d_get_current_time_ns() - timing_start;
+ 
+         if (FAILED(hr = vkd3d_setup_shader_stage(state, device,
+                 &pipeline_info.stage, VK_SHADER_STAGE_COMPUTE_BIT,
+@@ -3636,8 +3669,10 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+ 
+         cookie = vkd3d_queue_timeline_trace_register_pso_compile(&device->queue_timeline_trace);
+ 
++        timing_start = vkd3d_get_current_time_ns();
+         vr = VK_CALL(vkCreateComputePipelines(device->vk_device,
+                 vk_cache, 1, &pipeline_info, NULL, &state->compute.vk_pipeline));
++        create_ns += vkd3d_get_current_time_ns() - timing_start;
+ 
+         if (vkd3d_queue_timeline_trace_cookie_is_valid(cookie))
+         {
+@@ -3648,6 +3683,8 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+     }
+ 
+     TRACE("Called vkCreateComputePipelines.\n");
++    if (vkd3d_pipeline_timing_file)
++        vkd3d_pipeline_timing_report(code, spirv_code, convert_ns, create_ns, vr);
+     VK_CALL(vkDestroyShaderModule(device->vk_device, pipeline_info.stage.module, NULL));
+     if (vr < 0)
+     {

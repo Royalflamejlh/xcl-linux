@@ -1,8 +1,9 @@
 # XCL on Linux: the stack
 
 The branch that gets XCL furthest on Linux (Wine + vkd3d-proton): `main` plus the open pull requests Linux needs.
-The aim is to run on stock vkd3d-proton: `master` `71cae091` (2026-11-25) with its own dxil-spirv `b540c8a2`, no
-patch, and the next release once it ships. Every fix goes in XCL, nothing in the layers. It moves as pull requests merge or new ones help. Measured on NVIDIA (RTX 4060 Ti 16 GB, driver
+The stack's aim was to run on stock vkd3d-proton: `master` `71cae091` (2026-11-25) with its own dxil-spirv `b540c8a2`, no
+patch, with every fix in XCL. This play branch now builds its own vkd3d-proton from that commit with patches (see
+"The branch's own vkd3d-proton"). It moves as pull requests merge or new ones help. Measured on NVIDIA (RTX 4060 Ti 16 GB, driver
 615.71.09); AMD / RADV not tested.
 
 Updated 2026-11-29.
@@ -60,6 +61,87 @@ that may read the code's constant data (`code_loads`) keeps the window path and 
 | #1520 | `6159773d` | test only: four list_x barrier tests stop leaking imported heap resource references (a RADV suite poison) |
 
 Merge conflicts were resolved by keeping both sides, except where `main` already does what the pull request did; see each merge commit.
+
+## The branch's own vkd3d-proton
+
+This branch builds its own vkd3d-proton (and with it dxil-spirv) instead of running a stock one. The source is the
+submodule `third_party/vkd3d-proton` (`71cae091`, its own submodules as it pins them); our changes are the patch files in
+`linux/vkd3d/`, applied in the order `linux/vkd3d/series` lists them. Each patch says in its first three lines what it
+does, why, and how it was verified.
+
+```
+git submodule update --init --recursive
+linux/build-vkd3d.sh [kit dir]      # default ../../xcl-deps/kits/next
+```
+
+The script exports the submodule to a clean tree (`xcl-deps/src/next-vkd3d`), applies the series (it stops at the first
+patch that does not apply), builds with mingw-w64 and meson as vkd3d-proton's own release script does, and installs
+`x64/d3d12.dll` and `x64/d3d12core.dll` with a `KIT.md` naming the base commit and each applied patch. Needs
+`x86_64-w64-mingw32-gcc`, `meson`, `ninja`, `glslang` and `rsync`. To use the build, put the two DLLs in the prefix's
+`system32` (with `d3d12,d3d12core=n` in `WINEDLLOVERRIDES`), or beside `xcl.exe`; here, `gta6h start … --env
+GTA6_VKD3D=<kit dir>`. The build stamp follows the base and the patches, so vkd3d-proton's disk cache from another
+build is refused once and then rebuilt.
+
+| Patch | What it does | Turned on by |
+|---|---|---|
+| `0001-accept-replaced-vtables` | objects whose vtable XCL replaced are accepted (no assert, no refused list or allocator) | always |
+| `0002-command-pool-release-switch` | a command pool gives its memory back to the driver at every reset | `VKD3D_COMMAND_POOL_RELEASE=1` |
+| `0003-placed-heap-mapping` | a heap's CPU mapping at an address XCL names (`VK_EXT_map_memory_placed`) | XCL's `XCL_UMA_PLACED=1` |
+| `0004-spirv-blob-for-compute` | a compute shader blob with the `XSPV` header is used as SPIR-V, without dxil-spirv | a blob with that header |
+| `0005-compute-pipeline-timing` | one line per compute pipeline: time in dxil-spirv and in the driver's compile | `VKD3D_PIPELINE_TIMING=<file>` |
+
+`XCL_UMA_PLACED=1` makes each coherent unified-memory window a driver heap mapped over the window itself
+(`uma_driver.rs`, `remake_placed`), where `XCL_UMA_DRIVER=custom` has to release the window and hope the driver maps
+into the hole, which it never did under Wine. Two limits. Wine 11.21 hides `VK_EXT_map_memory_placed` from
+Windows code and passes the placed flag and address to the driver unchanged in a 64-bit process
+(`dlls/win32u/vulkan.c`, `win32u_vkMapMemory2KHR`), so the feature is used without being enabled; it worked on NVIDIA
+615.71.09. And a placed window is not write-watched: Wine's write watch (userfaultfd) does not follow a driver mapping,
+in a probe `GetWriteWatch` on a placed mapping named 16 pages after 2 were written (a system-memory type) and none (a device-local type).
+
+The `XSPV` blob: 32 bytes (`"XSPV"`, version 1, header size, SPIR-V size as `u32`; the workgroup size as three
+`u16`, one `u16` zero; minimum, maximum and preferred wave size as `u8`, zero to 32 bytes), then the SPIR-V, which must
+use the bindings vkd3d-proton gives the pipeline's root signature on that device. XCL has no SPIR-V writer; the test
+`gpu_a_spirv_blob_runs_as_the_dxil_it_was_converted_from` feeds it one shader converted by hand.
+
+Title runs on the kit with all five patches (`kits/next`), RTX 4070 12 GB, this tree, `XCL_PREPARE=0
+XCL_DIRECT_DXIL=1 XCL_PSO_DISK_CACHE=1 XCL_PREPARE_WORKERS=8 VKD3D_CONFIG=ignore_shared_fence`, the first-run screens
+completed once, 1 run each:
+
+| Kit and switch | Result |
+|---|---|
+| `stock-master` (control) | first `#101` at 93.6 s, the device removed at 103.2 s (`0x887a0005`), 2 NVIDIA kernel messages |
+| `next` | 1,763 frames, first `#101` at 80.1 s, the device removed at 163.2 s, no NVIDIA kernel message |
+| `next`, `VKD3D_COMMAND_POOL_RELEASE=1` | 1,824 frames, first `#101` at 91.5 s, ran its 240 s, no device removal, exit 0, 1 NVIDIA kernel message |
+| `next`, `XCL_UMA_PLACED=1` | the 4,095 MB window placed at `0xb00000000` in 441 ms; 1,389 frames, then the process ended with status 3 at 84.4 s, before `#101`, at about 48 GB resident |
+
+With the launch pass on (no `XCL_PREPARE=0`) a first run on a new kit spent all its time in that pass: 23,992 of 26,503
+records after 499 s, no frame.
+
+### What a direct SPIR-V path could save
+
+Measured with `0005` on `kits/next`, RTX 4070, 2026-11-30: XCL's offline pass (`xcl shaders <package> --precompile
+--only cs --pipelines`, `XCL_DIRECT_DXIL=1`, 8 DXC threads, `XCL_PSO_DISK_CACHE=0`) over every eighth record of the
+package (`XCL_PRECOMPILE_SLICE=0/8`): 336 compute programs, 1,210 pipelines, 136.8 MB of DXIL, 657.9 MB of SPIR-V. The
+DXIL was made beforehand. Each number is time inside the call, summed over the threads, with about 16 calls in
+flight, so it is an upper bound for each side; 1 pass per row.
+
+| vkd3d-proton's cache | Driver's disk cache (`__GL_SHADER_DISK_CACHE_PATH`) | Pass | dxil-spirv | `vkCreateComputePipelines` | dxil-spirv's share |
+|---|---|---|---|---|---|
+| empty | empty | 221 s | 46.9 s | 3,559 s | 1.3 % |
+| from the row above | empty | 250 s | 53.7 s | 4,042 s | 1.3 % |
+| empty | a copy of the first row's | 212 s | 42.5 s | 3,083 s | 1.4 % |
+| both the first row's own folders, again | | 198 s | 70.6 s | 3,482 s | 2.0 % |
+
+- dxil-spirv: median 15 ms a pipeline, 90 % under 87 ms, the slowest 2.3 s. The driver: median 785 ms, 90 % under 8.7 s,
+  the slowest 148 s. The 101 pipelines of 256 KB of DXIL and more took 61 % of the driver's time.
+- vkd3d-proton's cache held 231 KB for the 1,210 pipelines: on this driver it keeps shader module identifiers, not
+  SPIR-V. With the driver's cache empty every pipeline was converted and compiled again. In the last row 678 pipelines
+  came back from their identifier (no conversion, 44 s in the driver summed) and 532 were converted and compiled again;
+  why those missed was not found.
+- So the most a direct RDNA2-to-SPIR-V path could take off is the dxil-spirv column: 43-71 s summed for an eighth of
+  the package, by that about 6-9 minutes of thread time for all of it, under 2 % of the time the pipelines cost, and
+  nothing for a pipeline the driver still has. It could save more only if its SPIR-V compiled faster in the driver than
+  dxil-spirv's, which nothing here measures.
 
 ## vkd3d-proton
 
