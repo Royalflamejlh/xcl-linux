@@ -3512,6 +3512,8 @@ fn make_pipelines(pipelines: &Pipelines, mut jobs: Vec<PipelineJob>) {
 struct JobPool<T> {
     state: Mutex<(Vec<(u64, T)>, usize)>,
     changed: Condvar,
+    /// programs the translators may be ahead of the builders
+    most: usize,
 }
 
 struct Translator<'a, T>(&'a JobPool<T>);
@@ -3524,12 +3526,10 @@ impl<T> Drop for Translator<'_, T> {
 }
 
 impl<T> JobPool<T> {
-    /// programs a translator may be ahead of the builders
-    const MOST: usize = 64;
     const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
 
-    fn new() -> Self {
-        JobPool { state: Mutex::new((Vec::new(), 0)), changed: Condvar::new() }
+    fn new(most: usize) -> Self {
+        JobPool { state: Mutex::new((Vec::new(), 0)), changed: Condvar::new(), most }
     }
 
     fn translator(&self) -> Translator<'_, T> {
@@ -3539,7 +3539,7 @@ impl<T> JobPool<T> {
 
     fn put(&self, cost: u64, job: T) {
         let mut s = self.state.lock().unwrap();
-        while s.0.len() >= Self::MOST {
+        while s.0.len() >= self.most {
             s = self.changed.wait(s).unwrap();
         }
         s.0.push((cost, job));
@@ -3599,11 +3599,20 @@ mod pipeline_selection_tests {
 
     #[test]
     fn a_builder_takes_the_largest_program_that_fits_and_one_over_the_budget_when_nothing_runs() {
-        let pool = JobPool::new();
+        let pool = JobPool::new(4);
         let translator = pool.translator();
         for cost in [30, 500, 0, 70] {
             pool.put(cost, cost);
         }
+        std::thread::scope(|s| {
+            let fifth = s.spawn(|| pool.put(1, 1));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            assert!(!fifth.is_finished(), "a translator is 4 programs ahead at most");
+            assert_eq!(pool.take(|| (0, false)), Some(0));
+            fifth.join().unwrap();
+            assert_eq!(pool.take(|| (1, false)), Some(1));
+            pool.put(0, 0);
+        });
         assert_eq!(pool.take(|| (100, true)), Some(70));
         assert_eq!(pool.take(|| (30, false)), Some(30));
         assert_eq!(pool.take(|| (0, false)), Some(0), "a blob on disk needs no room");
@@ -4792,7 +4801,10 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
         if let Some(p) = startup { p.done.fetch_add(1, Ordering::Relaxed); }
         if d % every == 0 { eprintln!("  {d}/{n} ({:.0} s)", t0.elapsed().as_secs_f64()); }
     };
-    let pool = pipelines.filter(|_| mandatory && crate::compile_budget::scheduled()).map(|p| (p, JobPool::new()));
+    let taken = slice.and_then(|_| crate::compile_budget::pass_next());
+    // (what a worker holds ahead no other can build: little, when they share the records)
+    let pool = pipelines.filter(|_| mandatory && crate::compile_budget::scheduled())
+        .map(|p| (p, JobPool::new(if taken.is_some() { 4 } else { 64 })));
     std::thread::scope(|s| {
         let translators: Vec<_> = (0..threads).map(|_| pool.as_ref().map(|(_, pool)| pool.translator())).collect();
         if let Some((p, pool)) = &pool {
@@ -4819,11 +4831,14 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                 #[cfg(test)]
                 worker_stack_tests::note_precompile_thread();
                 if startup.is_some_and(|p| p.cancel.load(Ordering::Relaxed)) { break; }
-                let i = next.fetch_add(1, Ordering::Relaxed);
+                let i = match taken {
+                    Some(taken) => taken.fetch_add(1, Ordering::Relaxed) as usize,
+                    None => next.fetch_add(1, Ordering::Relaxed),
+                };
                 if i >= n {
                     break;
                 }
-                if slice.is_some_and(|(part, count)| i % count != part) {
+                if taken.is_none() && slice.is_some_and(|(part, count)| i % count != part) {
                     continue;
                 }
                 if pack_proof.as_ref().is_some_and(|p| p.covered(i)) {

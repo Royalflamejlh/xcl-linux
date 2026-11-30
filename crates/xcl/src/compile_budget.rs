@@ -24,7 +24,9 @@
 //! `XCL_COMPILE_BYTES_PER_DXIL_BYTE` is set, which then counts for those not on record.
 //! The preparation's builders take the largest waiting program whose compile fits what is left
 //! of the budget (`compile_costs::pick`). `XCL_COMPILE_SCHED=0`: nothing is recorded or read,
-//! and the programs are built in the order they are translated.
+//! and the programs are built in the order they are translated. The workers take the pack's
+//! records one after another from a count in the mapping, so none is left with a longer part
+//! than the others; with `XCL_COMPILE_SCHED=0` each has every n-th record as before.
 //!
 //! When a pass of worker processes ends, its parent logs one line (`pass_line`): the pass's time,
 //! where its workers' seconds went, the most memory it took against the budget, and how many
@@ -148,6 +150,8 @@ const COMPILE_MS: usize = 1;
 const WAIT_MS: usize = 2;
 const COMPILES: usize = 3;
 const RECORDED: usize = 4;
+/// the next record of the pack that no worker has taken
+const NEXT: usize = 5;
 
 /// The compiles of a shared budget in its mapping's bytes, 16 for each: process id, `RUNS` or
 /// `WAITS` (0: free), expected bytes.
@@ -394,6 +398,14 @@ fn count(i: usize) -> &'static AtomicU64 {
     match &budget().0 {
         Process::Own(_) => &OWN[i],
         Process::Shared(shared) => shared.count(i),
+    }
+}
+
+/// The count a preparation's workers take the pack's records from; None: each has its part.
+pub(crate) fn pass_next() -> Option<&'static AtomicU64> {
+    match &budget().0 {
+        Process::Shared(shared) if scheduled() => Some(shared.count(NEXT)),
+        _ => None,
     }
 }
 
