@@ -1,0 +1,47 @@
+What: on a device loss the breadcrumb report (VKD3D_CONFIG=breadcrumbs, a build with -Denable_trace=true) and the fault report are written first and the device is marked removed after them, not before.
+Why: XCL stops the title as soon as GetDeviceRemovedReason says removed, and the process ended before vkd3d-proton had written which commands the GPU had begun (kit m694-trace, run 20261125-205003-a: device removed at 102.7 s, no breadcrumb report). A device loss seen as VK_TIMEOUT waits in vkDeviceWaitIdle (up to 5 s) before the mark.
+Verified: see linux/README.md, "Finding a GPU hang".
+---
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -11148,10 +11148,11 @@
+     uint64_t start_wait_idle;
+     uint32_t i;
+ 
+-    d3d12_device_mark_as_removed(device, DXGI_ERROR_DEVICE_REMOVED, "VK_ERROR_DEVICE_LOST");
+-
+     if (!device->device_info.fault_features.deviceFault)
++    {
++        d3d12_device_mark_as_removed(device, DXGI_ERROR_DEVICE_REMOVED, "VK_ERROR_DEVICE_LOST");
+         return;
++    }
+ 
+     /* Only need to dump information once. */
+     pthread_mutex_lock(&report_lock);
+@@ -11283,6 +11284,7 @@
+      * in a lost state. */
+     pthread_mutex_unlock(&report_lock);
+     vkd3d_free(vendor_binary);
++    d3d12_device_mark_as_removed(device, DXGI_ERROR_DEVICE_REMOVED, "VK_ERROR_DEVICE_LOST");
+ }
+ 
+ void d3d12_device_mark_as_removed(struct d3d12_device *device, HRESULT reason,
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -4403,12 +4403,12 @@
+ 
+ /* Remember to kick debug ring as well. */
+ #define VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(device, cond, vr) do { \
+-    if (cond) \
+-        d3d12_device_report_fault(device, vr); \
+     if (VKD3D_CONFIG_FLAG_IS_SET(BREADCRUMBS) && (cond)) { \
+         vkd3d_breadcrumb_tracer_report_device_lost(&(device)->breadcrumb_tracer, device); \
+         vkd3d_shader_debug_ring_kick(&(device)->debug_ring, device, true); \
+     } \
++    if (cond) \
++        d3d12_device_report_fault(device, vr); \
+ } while(0)
+ 
+ static inline void vkd3d_breadcrumb_image(
