@@ -322,6 +322,9 @@ pub fn write_final(crash: Option<String>) {
     if crash.is_none() {
         crate::hle::d3d12x::shader_mem::end();
     }
+    if crash.is_none() {
+        crate::hle::d3d12x::mem_map::end();
+    }
     // a crash is kept even while another thread writes the report, and is written once that
     // thread is done – the process ends right after (#106); other calls give way at once
     let wait = if crash.is_some() { Duration::from_secs(2) } else { Duration::ZERO };

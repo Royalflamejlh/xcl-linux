@@ -3387,6 +3387,54 @@ pub fn pool_bytes() -> (usize, usize) {
 
 /// Active pool bytes, occupied tile bytes, retired pool bytes, and committed CPU page bytes for
 /// `device`, from one state lock so a pool moving to the retired list cannot be counted twice.
+/// The windows, their mapped tiles by 2 MiB block, the pools, the buffers over tiles and XCL's
+/// own buffers, as rows.
+pub(super) fn mem_map_rows(rows: &mut Vec<super::mem_map::Row>) {
+    use super::mem_map::{name, Row, BLOCK};
+    let pool_bytes = (POOL_TILES as usize * TILE) as u64;
+    if let Some(sys) = SYS_POOLS.lock().unwrap().as_ref() {
+        for heap in &sys.heaps {
+            rows.push(Row { kind: "sparse tile pool (system memory)", ptr: heap.as_raw() as usize, bytes: pool_bytes, host: pool_bytes, ..Default::default() });
+        }
+    }
+    let g = lock_state();
+    let _held = holding(Holder::Other);
+    let Some(s) = g.as_ref() else { return };
+    for (start, res) in &s.windows {
+        rows.push(Row { kind: "sparse window", ptr: res.as_raw() as usize, va: *start, bytes: crate::gpu::uma::WINDOW as u64, ..Default::default() });
+    }
+    for heap in s.pools.iter().flatten() {
+        rows.push(Row { kind: "sparse tile pool", ptr: heap.as_raw() as usize, bytes: pool_bytes, card: pool_bytes, ..Default::default() });
+    }
+    for (heap, ..) in &s.retired {
+        rows.push(Row { kind: "sparse tile pool", ptr: heap.as_raw() as usize, bytes: pool_bytes, card: pool_bytes, note: "retired".into(), ..Default::default() });
+    }
+    let mut blocks: BTreeMap<usize, (u64, u64, u64)> = BTreeMap::new();
+    for (&t, e) in &s.mapped {
+        let b = blocks.entry(t & !(BLOCK - 1)).or_default();
+        match e.pool {
+            LAZY => {}
+            p if p.0 & SYS != 0 => b.1 += TILE as u64,
+            _ => b.0 += TILE as u64,
+        }
+        b.2 += ((PAGES_PER_TILE - e.holes.count_ones() as usize) * PAGE) as u64;
+    }
+    for (va, (card, host, cpu_copy)) in blocks {
+        let ptr = s.window_index(va).map_or(0, |i| s.windows[i].1.as_raw() as usize);
+        rows.push(Row { kind: "sparse region", ptr, part: true, alias: true, va, bytes: BLOCK as u64, card, host, cpu_copy, key: va, ..Default::default() });
+    }
+    for (&res, tiles) in &s.buffers {
+        let va = tiles.iter().map(|t| t.0).min().unwrap_or(0);
+        rows.push(Row { kind: "buffer over sparse tiles", ptr: res, alias: true, va, bytes: (tiles.len() * TILE) as u64, ..Default::default() });
+    }
+    let own = [(s.staging.as_ref().map(|b| &b.0), "xcl sparse upload ring", STAGING), (s.zero_buf.as_ref(), "xcl sparse zero buffer", ZERO_BUF), (s.readback.as_ref().map(|b| &b.0), "xcl sparse readback buffer", READBACK_STAGING)];
+    for (buf, what, bytes) in own {
+        let Some(buf) = buf else { continue };
+        name(buf, what);
+        rows.push(Row { kind: "internal upload", ptr: buf.as_raw() as usize, bytes: bytes as u64, host: bytes as u64, note: what.into(), ..Default::default() });
+    }
+}
+
 pub(super) fn memory_bytes_for(device: usize) -> (usize, usize, usize, usize) {
     let g = lock_state();
     let _held = holding(Holder::Other);
@@ -4505,6 +4553,7 @@ impl State {
     /// `gpu_written`: the bytes are what the GPU's commands wrote (`land_page`): they land in a
     /// chunk the CPU changed too.
     unsafe fn copy_back(&mut self, p: *mut u8, dst: usize, off: usize, len: usize, gen: u32, gpu_written: bool) {
+        super::mem_map::sparse_read_back(dst, len);
         let mut at = dst;
         let mut src_off = off;
         let end = dst + len;
@@ -4816,6 +4865,7 @@ impl State {
         if runs.is_empty() {
             return UploadStep::Done(PreparationOutcome::Ready);
         }
+        super::mem_map::sparse_uploaded(runs);
         if !self.uploads_ordered {
             return UploadStep::Done(PreparationOutcome::ExecutedUntracked);
         }

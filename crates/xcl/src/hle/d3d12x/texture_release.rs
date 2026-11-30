@@ -122,7 +122,9 @@ static TOTALS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 static KEPT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 fn stamps() -> Option<&'static [AtomicU32]> {
-    settings()?;
+    if settings().is_none() && !super::mem_map::enabled() {
+        return None;
+    }
     Some(USED.get_or_init(|| (0..super::console_heap::GLOBAL_MAX).map(|_| AtomicU32::new(0)).collect()))
 }
 
@@ -130,6 +132,11 @@ fn stamps() -> Option<&'static [AtomicU32]> {
 fn now_ms() -> u32 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u32 + 1
+}
+
+/// Now, and when shaders that index a view heap themselves were last bound (0: never).
+pub(super) fn clock() -> (u32, u32) {
+    (now_ms(), BY_INDEX.load(Ordering::Relaxed))
 }
 
 fn frame() -> u64 {
@@ -200,6 +207,7 @@ pub(super) fn named(index: u32) {
 /// without its pages gets them back.
 fn shown(used: &[AtomicU32], index: u32, now: u32) {
     let Some(s) = used.get(index as usize) else { return };
+    super::mem_map::shown(index, now);
     if s.load(Ordering::Relaxed) == now || s.swap(now, Ordering::Relaxed) != GONE {
         return;
     }

@@ -3654,7 +3654,6 @@ fn held_pages(target: &Target) -> usize {
 
 /// Tile identities of one mapped resource: title pages, then extra pages.
 /// A device-wide byte count also falls when unrelated idle pages are swept.
-#[cfg(test)]
 fn target_page_keys(target: &Target) -> (Vec<usize>, Vec<(usize, usize)>) {
     let mut used = target.used.clone();
     let mut extra = target.used_extra.clone();
@@ -3690,6 +3689,50 @@ pub(super) fn mapped_tiles_for(device: usize, resource: usize) -> Option<(Vec<(u
         return None;
     }
     target_tiles(p, target)
+}
+
+#[derive(Default)]
+pub(super) struct MemMapPages {
+    pub card: u64,
+    pub host: u64,
+    pub shared: u64,
+    pub tiles: u32,
+    pub total: u32,
+}
+
+/// The pool heaps and arenas as rows, and each paged texture's pages.
+pub(super) fn mem_map_rows(rows: &mut Vec<super::mem_map::Row>) -> std::collections::HashMap<usize, MemMapPages> {
+    use super::mem_map::Row;
+    let mut out = std::collections::HashMap::new();
+    let pool_bytes = POOL_PAGES as u64 * PAGE as u64;
+    for p in PAGES.lock().unwrap().values().flatten() {
+        for (pools, pool, kind, sys) in [(&p.pools, &p.pool, "texture page pool", false), (&p.sys_pools, &p.sys_pool, "texture page pool (system memory)", true)] {
+            for (k, heap) in pools.slots.iter().enumerate().filter_map(|(k, h)| Some((k, h.as_ref()?))) {
+                let free = pool.free_by_heap.get(k).map_or(0, Vec::len);
+                super::mem_map::name(heap, kind);
+                let (card, host) = if sys { (0, pool_bytes) } else { (pool_bytes, 0) };
+                rows.push(Row { kind, ptr: heap.as_raw() as usize, bytes: pool_bytes, card, host, note: format!("{free} of {POOL_PAGES} tiles free"), ..Default::default() });
+            }
+        }
+        for (&res, t) in &p.targets {
+            let (used, extra) = target_page_keys(t);
+            let mut m = MemMapPages { total: t.total, ..Default::default() };
+            let pages = used.iter().filter_map(|a| p.pages.get(a)).chain(extra.iter().filter_map(|k| p.extra_pages.get(k)));
+            for page in pages.filter(|_| t.mapped) {
+                m.tiles += 1;
+                if tile_is_sys(page.tile) { m.host += PAGE as u64 } else { m.card += PAGE as u64 }
+                if page.users > 1 {
+                    m.shared += PAGE as u64;
+                }
+            }
+            out.insert(res, m);
+        }
+    }
+    for a in &ARENAS.lock().unwrap().list {
+        super::mem_map::name(&a.heap, "arena");
+        rows.push(Row { kind: "arena", ptr: a.heap.as_raw() as usize, va: a.base, bytes: a.size as u64, card: a.size as u64, note: format!("{} users", a.users), ..Default::default() });
+    }
+    out
 }
 
 pub(super) fn page_bytes_for(device: usize) -> (usize, usize) {

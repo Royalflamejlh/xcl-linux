@@ -548,6 +548,26 @@ pub fn counts() -> (usize, u64) {
 /// Sampled textures tracked for CPU coherency on `device` that use committed resources: count and
 /// their PC allocation bytes. This deliberately excludes untracked render/depth/UAV fallbacks.
 /// Shadowed resources remain live and are included once until the title releases them.
+pub(super) struct MemMapTexture {
+    pub res: usize,
+    pub va: usize,
+    pub bytes: u64,
+    pub committed_bytes: u64,
+    pub desc: super::placements::Desc,
+    pub cpu_backed: bool,
+    pub gpu_written: bool,
+    pub placed: bool,
+}
+
+pub(super) fn mem_map_textures() -> Vec<MemMapTexture> {
+    let t = TEXTURES.lock().unwrap();
+    t.by_res.iter().chain(t.shadowed.iter()).map(|(&res, e)| {
+        let p = res as *mut c_void;
+        let desc = unsafe { ID3D12Resource::from_raw_borrowed(&p) }.map(|r| super::placements::Desc::of(&unsafe { r.GetDesc() })).unwrap_or_default();
+        MemMapTexture { res, va: e.va, bytes: e.extent() as u64, committed_bytes: e.committed_bytes, desc, cpu_backed: e.cpu_backed, gpu_written: e.gpu_written, placed: e.placed }
+    }).collect()
+}
+
 pub(super) fn committed_bytes_for(device: usize) -> (usize, u64) {
     TEXTURES.lock().unwrap().committed_bytes_for(device)
 }
@@ -3089,6 +3109,13 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
         let bytes = parts.map_or(size, |p| p.iter().map(|r| (r.1.div_ceil(BLOCK) - r.0 / BLOCK) * BLOCK).sum::<usize>().min(size));
         UPLOADS_FOR[why as usize][0].fetch_add(1, Ordering::Relaxed);
         UPLOADS_FOR[why as usize][1].fetch_add(bytes as u64, Ordering::Relaxed);
+        if super::mem_map::enabled() {
+            use super::mem_map::{count, Count};
+            let res = d.res.as_raw() as usize;
+            count(res, Count::Uploads, 1);
+            count(res, Count::UploadBytes, bytes as u64);
+            count(res, Count::CpuWrites, d.written as u64);
+        }
         Some((d, changed, bytes))
     }).peekable();
     while todo.peek().is_some() {
@@ -4280,6 +4307,8 @@ pub(super) unsafe fn tie_downloads(fence: *mut c_void, value: u64, downloads: Ve
 fn publish_download(download: &ReadyDownload) -> Result<bool, String> {
     let Some(readback) = (unsafe { download.ticket.readback_bytes()? }) else { return Ok(false) };
     let size = usize::try_from(download.ticket.layout().size()).map_err(|_| "texture download destination is too large")?;
+    super::mem_map::count(download.res, super::mem_map::Count::Readbacks, 1);
+    super::mem_map::count(download.res, super::mem_map::Count::ReadbackBytes, size as u64);
     let current = unsafe { with_title_bytes(download.target, size, <[u8]>::to_vec) };
     let mut console = Vec::new();
     console.try_reserve_exact(size).map_err(|_| "cannot allocate texture download destination")?;

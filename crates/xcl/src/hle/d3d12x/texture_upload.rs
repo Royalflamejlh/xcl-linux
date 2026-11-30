@@ -922,6 +922,14 @@ unsafe impl Send for Job {}
 
 /// jobs the GPU is done with
 static FREE: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+
+/// The upload buffers not in use.
+pub(super) fn mem_map_rows(rows: &mut Vec<super::mem_map::Row>) {
+    for j in FREE.lock().unwrap().iter() {
+        super::mem_map::name(&j.buf, "xcl texture upload buffer");
+        rows.push(super::mem_map::Row { kind: "internal upload", ptr: j.buf.as_raw() as usize, bytes: j.bytes, host: j.bytes, ..Default::default() });
+    }
+}
 /// the smallest upload buffer made, and the most bytes of them kept
 const BUFFER_MIN: u64 = 1 << 20;
 
