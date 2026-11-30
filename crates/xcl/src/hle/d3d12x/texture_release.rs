@@ -19,11 +19,15 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 const PAGE: usize = 0x1_0000;
 /// textures one sweep looks at, and takes the pages of, at most
-const LOOK: usize = 4096;
-const TAKE: usize = 1024;
+const LOOK: usize = 16384;
+const TAKE: usize = 4096;
+/// between sweeps, and while the last one left pages wanted
+const EVERY_MS: u32 = 1000;
+const EVERY_SHORT_MS: u32 = 250;
 
 struct Settings {
-    idle_frames: u64,
+    idle_ms: u32,
+    idle_frames: Option<u64>,
     below: u64,
 }
 
@@ -34,10 +38,14 @@ fn settings() -> Option<&'static Settings> {
             return None;
         }
         let number = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
-        let idle_frames = number("XCL_TEXTURE_RELEASE_IDLE_FRAMES", 600);
-        let below_mb = number("XCL_TEXTURE_RELEASE_BELOW_MB", 1024);
-        crate::xlog_info!("D3D12.X: XCL_TEXTURE_RELEASE=1 - by-address textures not viewed for {idle_frames} frames give their pages back while less than {below_mb} MB of the video memory budget is free");
-        Some(Settings { idle_frames, below: below_mb << 20 })
+        let idle_ms = number("XCL_TEXTURE_RELEASE_IDLE_MS", 4000).min(u32::MAX as u64 / 2) as u32;
+        let idle_frames = std::env::var("XCL_TEXTURE_RELEASE_IDLE_FRAMES").ok().and_then(|v| v.trim().parse().ok());
+        let below_mb = number("XCL_TEXTURE_RELEASE_BELOW_MB", 2048);
+        crate::xlog_info!(
+            "D3D12.X: XCL_TEXTURE_RELEASE=1 - by-address textures not used for {idle_ms} ms{} give their pages back while less than {below_mb} MB of the video memory budget is free",
+            idle_frames.map_or(String::new(), |n: u64| format!(" and {n} frames"))
+        );
+        Some(Settings { idle_ms, idle_frames, below: below_mb << 20 })
     })
     .as_ref()
 }
@@ -47,10 +55,11 @@ pub(super) fn enabled() -> bool {
 }
 
 struct Seen {
-    /// the frame a view of it was last made in
-    last: u64,
-    /// the frame a sweep last looked at it and left it
-    looked: u64,
+    /// when a view of it was last made (`now_ms`), and in which frame
+    last: u32,
+    last_frame: u64,
+    /// when a sweep last looked at it and left it
+    looked: u32,
     /// it was given an unordered access view: the GPU may write it
     pinned: bool,
 }
@@ -63,6 +72,12 @@ static RELEASED_NOW: AtomicUsize = AtomicUsize::new(0);
 static TOTALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// of the last sweep: textures left because a descriptor still names them
 static KEPT_VIEWED: AtomicUsize = AtomicUsize::new(0);
+
+/// Milliseconds of this run, from 1.
+fn now_ms() -> u32 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u32 + 1
+}
 
 fn frame() -> u64 {
     let (presents, boundaries) = super::present::counters();
@@ -86,11 +101,11 @@ pub(super) fn viewed(res: usize, uav: bool) {
     if res == 0 || !enabled() {
         return;
     }
-    let frame = frame();
+    let (now, frame) = (now_ms(), frame());
     {
         let mut seen = SEEN.lock().unwrap();
-        let s = seen.get_or_insert_with(HashMap::new).entry(res).or_insert(Seen { last: frame, looked: 0, pinned: false });
-        s.last = frame;
+        let s = seen.get_or_insert_with(HashMap::new).entry(res).or_insert(Seen { last: now, last_frame: frame, looked: 0, pinned: false });
+        (s.last, s.last_frame) = (now, frame);
         s.pinned |= uav;
     }
     if released(res) {
@@ -116,7 +131,7 @@ pub(super) fn bring_back(res: usize) {
     let p = res as *mut c_void;
     let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&p) }) else { return };
     if let Some(s) = SEEN.lock().unwrap().as_mut().and_then(|seen| seen.get_mut(&res)) {
-        s.last = frame();
+        (s.last, s.last_frame) = (now_ms(), frame());
     }
     let remap = super::title_textures::upload_again(res);
     // (no pages for it now: it stays released and is asked for again at its next use)
@@ -136,7 +151,8 @@ pub(super) fn mapped_again(res: usize) {
 #[derive(Clone, Copy)]
 struct Cold {
     res: usize,
-    last_use: u64,
+    /// `now_ms` of its last use
+    last_use: u32,
     /// pages it alone holds
     pages: usize,
     /// the title's memory behind its first page is gone
@@ -146,12 +162,12 @@ struct Cold {
 }
 
 /// The textures of `cold` to take the pages of for `need` pages (at most `take` of them): none
-/// used within `idle` frames of `frame`, none a descriptor names while its memory is there; the
+/// used within `idle` ms of `now`, none a descriptor names while its memory is there; the
 /// streamed-out ones first, then the longest unused.
-fn pick(cold: &[Cold], frame: u64, idle: u64, need: usize, take: usize) -> Vec<Cold> {
+fn pick(cold: &[Cold], now: u32, idle: u32, need: usize, take: usize) -> Vec<Cold> {
     let mut may: Vec<Cold> = cold
         .iter()
-        .filter(|c| c.pages != 0 && c.last_use < frame && frame - c.last_use >= idle && (c.streamed_out || !c.viewed))
+        .filter(|c| c.pages != 0 && c.last_use < now && now - c.last_use >= idle && (c.streamed_out || !c.viewed))
         .copied()
         .collect();
     may.sort_by_key(|c| (!c.streamed_out, c.last_use));
@@ -175,18 +191,23 @@ fn pages_wanted(usage: u64, budget: u64, below: u64, spare: usize) -> usize {
     usize::try_from(over.div_ceil(PAGE as u64)).unwrap_or(usize::MAX).saturating_sub(spare)
 }
 
+/// Whether a sweep is due at `now`: one went at `last`, and left pages wanted (`short`) or not.
+fn due(now: u32, last: u32, short: bool) -> bool {
+    last == 0 || now.saturating_sub(last) >= if short { EVERY_SHORT_MS } else { EVERY_MS }
+}
+
 /// Once a second, before the title's GPU work: while the card is nearly full, cold textures
-/// give their pages back.
+/// give their pages back (four times a second while a sweep did not find enough of them).
 pub(super) unsafe fn sweep() {
     let Some(set) = settings() else { return };
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static LAST: Mutex<(u32, bool)> = Mutex::new((0, false));
+    let now = now_ms();
     {
         let mut last = LAST.lock().unwrap();
-        let now = Instant::now();
-        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+        if !due(now, last.0, last.1) {
             return;
         }
-        *last = Some(now);
+        *last = (now, false);
     }
     note();
     let Some(video) = super::memory_report::local_segment() else { return };
@@ -195,12 +216,16 @@ pub(super) unsafe fn sweep() {
         return;
     }
     let frame = frame();
-    let mut old: Vec<(usize, u64, u64)> = SEEN
+    let mut old: Vec<(usize, u32, u32)> = SEEN
         .lock()
         .unwrap()
         .iter()
         .flatten()
-        .filter(|(_, s)| !s.pinned && frame.saturating_sub(s.last.max(s.looked)) >= set.idle_frames)
+        .filter(|(_, s)| {
+            !s.pinned
+                && now.saturating_sub(s.last.max(s.looked)) >= set.idle_ms
+                && set.idle_frames.is_none_or(|n| frame.saturating_sub(s.last_frame) >= n)
+        })
         .map(|(&res, s)| (res, s.last, s.last.max(s.looked)))
         .collect();
     old.sort_unstable_by_key(|o| o.2);
@@ -217,13 +242,14 @@ pub(super) unsafe fn sweep() {
         })
         .collect();
     KEPT_VIEWED.store(cold.iter().filter(|c| c.pages != 0 && c.viewed && !c.streamed_out).count(), Ordering::Relaxed);
-    let picked = pick(&cold, frame, set.idle_frames, need, TAKE);
+    let picked = pick(&cold, now, set.idle_ms, need, TAKE);
+    LAST.lock().unwrap().1 = picked.iter().map(|c| c.pages).sum::<usize>() < need;
     let picked: Vec<(Cold, ID3D12Resource)> = {
         let mut seen = SEEN.lock().unwrap();
         let Some(seen) = seen.as_mut() else { return };
         for res in &names {
             if let Some(s) = seen.get_mut(res) {
-                s.looked = frame;
+                s.looked = now;
             }
         }
         let picked: Vec<(Cold, ID3D12Resource)> = picked
@@ -301,12 +327,12 @@ pub(super) fn owners_note() -> Option<String> {
 mod tests {
     use super::*;
 
-    fn cold(res: usize, last_use: u64, pages: usize, streamed_out: bool, viewed: bool) -> Cold {
+    fn cold(res: usize, last_use: u32, pages: usize, streamed_out: bool, viewed: bool) -> Cold {
         Cold { res, last_use, pages, streamed_out, viewed }
     }
 
-    fn picked(cold: &[Cold], frame: u64, idle: u64, need: usize) -> Vec<usize> {
-        pick(cold, frame, idle, need, usize::MAX).iter().map(|c| c.res).collect()
+    fn picked(cold: &[Cold], now: u32, idle: u32, need: usize) -> Vec<usize> {
+        pick(cold, now, idle, need, usize::MAX).iter().map(|c| c.res).collect()
     }
 
     #[test]
@@ -332,10 +358,10 @@ mod tests {
     }
 
     #[test]
-    fn a_texture_used_within_the_idle_frames_or_this_frame_stays() {
+    fn a_texture_used_within_the_idle_time_or_just_now_stays() {
         let all = [cold(1, 401, 8, true, false), cold(2, 400, 8, false, false), cold(3, 1000, 8, true, false)];
         assert_eq!(picked(&all, 1000, 600, 100), [2]);
-        assert!(picked(&all, 1000, 0, 100).iter().all(|&res| res != 3), "used this frame");
+        assert!(picked(&all, 1000, 0, 100).iter().all(|&res| res != 3), "used just now");
         assert_eq!(picked(&all, 1000, 0, 100), [1, 2]);
     }
 
@@ -346,13 +372,20 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_that_left_pages_wanted_is_followed_sooner() {
+        assert!(due(5, 0, false), "the first");
+        assert!(!due(1999, 1000, false) && due(2000, 1000, false));
+        assert!(!due(1249, 1000, true) && due(1250, 1000, true));
+    }
+
+    #[test]
     fn a_texture_without_pages_of_its_own_stays() {
         assert!(picked(&[cold(1, 0, 0, true, false)], 1000, 600, 100).is_empty());
     }
 
     #[test]
     fn a_sweep_takes_no_more_textures_than_its_share() {
-        let all: Vec<Cold> = (0..10).map(|k| cold(k, k as u64, 1, false, false)).collect();
+        let all: Vec<Cold> = (0..10).map(|k| cold(k, k as u32, 1, false, false)).collect();
         assert_eq!(pick(&all, 1000, 600, 100, 3).iter().map(|c| c.res).collect::<Vec<_>>(), [0, 1, 2]);
     }
 }
