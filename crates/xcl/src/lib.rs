@@ -18,6 +18,7 @@ pub mod hle;
 pub mod hooks;
 pub mod host;
 pub mod insn;
+pub mod image_patches;
 pub mod inspect;
 pub mod launcher;
 pub mod loader;

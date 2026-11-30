@@ -401,6 +401,10 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
     interval (`SetFrameIntervalX`) is kept. `0`, `off` or `uncapped` removes the cap, so
     `WaitFrameEventX` returns at once with a fresh token. A number of microseconds is an upper
     bound on the interval, never below 1000: `8333` for 120 Hz, `4167` for 240 Hz.
+  - `XCL_IMAGE_PATCHES=<file>`: byte patches of the main executable that you supply, applied after it is
+    mapped and before it runs. One site a line, in hex: `<offset> <bytes there> -> <bytes to write>`, or
+    `<offset> <bytes there> =` to only check a site; `#` starts a comment. Nothing is written unless
+    every line's bytes are there. XCL ships no patch file.
   - `XCL_WAIT_TIMEOUT_MS` and `XCL_GPU_WAIT_TIMEOUT_MS`, for diagnostics: the longest XCL waits
     for a `Wait32BitValueX` / `Wait64BitValueX` that nothing satisfies (2000 ms) and the
     watchdog for a GPU queue wait (5000 ms). A value that is not a number above 0 keeps the
