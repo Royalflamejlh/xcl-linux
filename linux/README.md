@@ -243,6 +243,27 @@ from a library. A program translated by an earlier run has only its cache line h
 translates every program again, with its line. Not covered: the HLSL-path compiles of a geometry shader's compute
 pass, and `MS PSO` compiles carry no record.
 
+### Where the memory is
+
+Two switches and a report say, per object, what is on the card and what is in system memory:
+
+- `VKD3D_MEMORY_LOG=<file>` (patch `0006`): own vkd3d-proton writes `<file>.<process id>`: `mem+`/`mem-` for each
+  `vkAllocateMemory`/`vkFreeMemory` (memory type and heap index: on NVIDIA heap 0 is the card, heap 1 system memory),
+  `heap+`/`res+` for each D3D12 heap and resource with its pointer, description, heap properties and the memory it
+  got (`chunk=1`: a piece of vkd3d-proton's allocator), `bind`/`unbind` for each sparse range, `name` for each
+  `SetName`, `own` for vkd3d-proton's own allocations, and `budget` once a second (`VK_EXT_memory_budget`: usage,
+  budget and size of each heap). `VK_EXT_device_memory_report` is not used: Wine 11.21 does not support it.
+- `XCL_MEM_MAP=<seconds>`: XCL writes `logs/mem_map_<n>.tsv` every that many seconds, when its report is written at
+  the start and when the run ends: a row per resource it knows (`crates/xcl/src/hle/d3d12x/mem_map.rs`) with the same
+  D3D12 pointer, what it is to the title, the bytes XCL counts for it and how it was used since the table before.
+- `harness/prof <run> --vram` (the bench folder's tool, not in this repository) joins the two by pointer.
+
+```
+gta6h --bench b start --tree <this tree> --seconds 240 --env GTA6_VKD3D=<kit dir> --env XCL_MEM_MAP=10 \
+    --env VKD3D_MEMORY_LOG=Z:<the bench's logs folder>/vkd3d-memory.log …
+harness/prof <run folder> --vram [--cold 30] [--tsv joined.tsv]
+```
+
 ### What a direct SPIR-V path could save
 
 Measured with `0005` on `kits/next`, RTX 4070, 2026-11-30: XCL's offline pass (`xcl shaders <package> --precompile

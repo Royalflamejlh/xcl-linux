@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -239,11 +239,16 @@ fn rows() -> Vec<Row> {
     rows
 }
 
-static WRITING: Mutex<u32> = Mutex::new(0);
+/// the next table's number, and when the last one was written
+static WRITING: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
 
 fn write() {
     let Some(dir) = crate::state::boot().map(|b| b.logs_dir()) else { return };
-    let mut n = WRITING.lock().unwrap();
+    let mut g = WRITING.lock().unwrap();
+    if g.1.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    let n = &mut g.0;
     let (now, by_index) = super::texture_release::clock();
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut out = format!("# n={} t_ms={now} unix={unix} interval_s={} by_index_ms={by_index}\n", *n, seconds().unwrap_or(0));
@@ -266,9 +271,8 @@ fn write() {
         crate::xlog_warn!("XCL_MEM_MAP: {}: {e}", path.display());
     }
     *n += 1;
+    g.1 = Some(Instant::now());
 }
-
-static ENDED: AtomicBool = AtomicBool::new(false);
 
 /// Starts the tables (`XCL_MEM_MAP`).
 pub fn start() {
@@ -283,19 +287,17 @@ pub fn start() {
     }
     let _ = std::thread::Builder::new().name("xcl-mem-map".into()).spawn(move || {
         let mut next = Instant::now() + Duration::from_secs(every);
-        while !ENDED.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(200));
-            if Instant::now() >= next {
-                next += Duration::from_secs(every);
-                write();
-            }
+        loop {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            next += Duration::from_secs(every);
+            write();
         }
     });
 }
 
-/// The run ends: the last table.
+/// The report is written (at the start of a run and when it ends): a table with it.
 pub fn end() {
-    if enabled() && !ENDED.swap(true, Ordering::Relaxed) {
+    if enabled() {
         write();
     }
 }
