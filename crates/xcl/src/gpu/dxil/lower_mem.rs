@@ -1000,6 +1000,23 @@ impl Lw {
         let s0 = self.cmpc(Pred::Eq, sel, 0);
         self.selc(s0, 0, v)
     }
+    /// Inverse of `dst_sel` for MUBUF `buffer_store_format_*`: routes each memory channel `m`
+    /// (`0..4`, selector `4 + m`) from the VGPR component `k` whose `DST_SEL[k] == 4 + m`.
+    fn dst_sel_store(&mut self, vals: [Value; 4], d3: Value) -> [Value; 4] {
+        let sels = [0u32, 3, 6, 9].map(|sh| {
+            let s = if sh == 0 { d3 } else { self.lshrc(d3, sh) };
+            self.andc(s, 7)
+        });
+        let z = self.c(0);
+        [4u32, 5, 6, 7].map(|target| {
+            let mut v = z;
+            for k in (0..4).rev() {
+                let m = self.cmpc(Pred::Eq, sels[k], target);
+                v = self.sel(m, vals[k], v);
+            }
+            v
+        })
+    }
     fn fmt_encode(&mut self, x: Value, info: Value, c: u32) -> Value {
         let ty = self.lshrc(info, 3);
         let ty = self.andc(ty, 7);
@@ -1625,8 +1642,10 @@ impl Lw {
                     out
                 };
                 let c = self.land(act, ok);
+                let is_mubuf = mtbuf_fmt.is_none();
                 self.guarded(c, &mut |lw| {
-                    let packed = lw.fmt_pack(vals, info);
+                    let store_vals = if is_mubuf { lw.dst_sel_store(vals, d3) } else { vals };
+                    let packed = lw.fmt_pack(store_vals, info);
                     lw.st_bytes(a, packed, nb)
                 })
             }

@@ -2454,9 +2454,11 @@ impl Em {
                 self.line(&format!("if ({act}) {{ {} }}", assigns.join(" ")));
             }
             BufKind::FormatStore => {
-                let fmt = if d.enc.name == "ENC_MTBUF" { format!("{}u", f("FORMAT")) } else { format!("(({d3} >> 12) & 0x7Fu)") };
+                let is_mtbuf = d.enc.name == "ENC_MTBUF";
+                let fmt = if is_mtbuf { format!("{}u", f("FORMAT")) } else { format!("(({d3} >> 12) & 0x7Fu)") };
                 self.line(&format!("uint {t}_info = FMT_INFO[min({fmt}, 77u)];"));
                 self.line(&format!("bool {t}_ok = and(({t}_info & 7u) != 0u, {});", in_range(format!("fmt_bytes({t}_info)"))));
+                let wrap = |v: String| if is_mtbuf { v } else { format!("dst_sel_store({v}, {d3})") };
                 if let Some((_, components, high)) = d16_format {
                     self.line(&format!("uint {t}_ty = ({t}_info >> 3) & 7u;"));
                     let mut source = |component: u64| {
@@ -2466,11 +2468,13 @@ impl Em {
                         format!("select({t}_ty == 4u, {h}, select({t}_ty == 5u, (uint)(((int)({h} << 16)) >> 16), asuint(f16tof32({h}))))")
                     };
                     let vals: Vec<String> = (0..4).map(|i| if i < components { source(i) } else { "0u".into() }).collect();
-                    self.line(&format!("if (and({act}, {t}_ok)) st_bytes({t}_a, fmt_pack(uint4({}), {t}_info), fmt_bytes({t}_info));", vals.join(", ")));
+                    let packed = wrap(format!("uint4({})", vals.join(", ")));
+                    self.line(&format!("if (and({act}, {t}_ok)) st_bytes({t}_a, fmt_pack({packed}, {t}_info), fmt_bytes({t}_info));"));
                     return Ok(());
                 }
                 let vals: Vec<String> = (0..4).map(|i| if i < count { self.vreg(vdata + i) } else { "0u".into() }).collect();
-                self.line(&format!("if (and({act}, {t}_ok)) st_bytes({t}_a, fmt_pack(uint4({}), {t}_info), fmt_bytes({t}_info));", vals.join(", ")));
+                let packed = wrap(format!("uint4({})", vals.join(", ")));
+                self.line(&format!("if (and({act}, {t}_ok)) st_bytes({t}_a, fmt_pack({packed}, {t}_info), fmt_bytes({t}_info));"));
             }
         }
         Ok(())
@@ -7614,6 +7618,14 @@ uint d16_fmt(uint x, uint sel, uint info) {
     return h | select(f < 0.0f, 0x8000u, 0u);
 }
 uint dst_sel(uint4 c, uint sel, bool isint) { return select(sel == 0u, 0u, select(sel == 1u, select(isint, 1u, 0x3F800000u), pick4(c, (sel - 4u) & 3u))); }
+uint4 dst_sel_store(uint4 v, uint d3) {
+    uint s0 = d3 & 7u, s1 = (d3 >> 3u) & 7u, s2 = (d3 >> 6u) & 7u, s3 = (d3 >> 9u) & 7u;
+    uint x = select(s0 == 4u, v.x, select(s1 == 4u, v.y, select(s2 == 4u, v.z, select(s3 == 4u, v.w, 0u))));
+    uint y = select(s0 == 5u, v.x, select(s1 == 5u, v.y, select(s2 == 5u, v.z, select(s3 == 5u, v.w, 0u))));
+    uint z = select(s0 == 6u, v.x, select(s1 == 6u, v.y, select(s2 == 6u, v.z, select(s3 == 6u, v.w, 0u))));
+    uint w = select(s0 == 7u, v.x, select(s1 == 7u, v.y, select(s2 == 7u, v.z, select(s3 == 7u, v.w, 0u))));
+    return uint4(x, y, z, w);
+}
 "#;
 
 /// Split wave64: whether the halves of a hardware group of `threads` meet through bounded
