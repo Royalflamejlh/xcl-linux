@@ -1285,7 +1285,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                 if hr >= 0 && !(*ppv).is_null() {
                     if super::title_textures::register_gpu_owned(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)).is_err() {
                         if let Some(bytes) = console_bytes {
-                            super::title_textures::retire_overlapping(va as usize, bytes as usize);
+                            super::title_textures::retire_overlapping(va as usize, super::vram::owned_extent(*ppv as usize, bytes) as usize);
                         }
                     }
                     real::note_title_address(*ppv as usize, va as usize);
