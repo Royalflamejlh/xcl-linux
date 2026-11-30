@@ -3658,7 +3658,10 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut 
     let summaries: Vec<Mutex<String>> = (0..workers).map(|_| Mutex::new(String::new())).collect();
     let mut children = Vec::new();
     for i in 0..workers {
-        match command(i).env(crate::compile_budget::WORKERS, workers.to_string()).spawn() {
+        let mut worker = command(i);
+        worker.env(crate::compile_budget::WORKERS, workers.to_string());
+        if let Some(name) = crate::compile_budget::shared_name() { worker.env(crate::compile_budget::SHARED, name); }
+        match worker.spawn() {
             Ok(child) => children.push((i, child)),
             Err(e) => crate::xlog_warn!("Shader preparation: worker {i} did not start: {e}"),
         }
@@ -4100,6 +4103,7 @@ fn graphics_worker(job: &Path, windows: u32, requested: Option<usize>) -> i32 {
     });
     if let Some(book) = book { book.save(); }
     eprintln!("previously verified native graphics recipes: {}", verified.into_inner());
+    crate::compile_budget::log_summary();
     let (hits, _, stored) = real::driver_cache_stats();
     let mut failed = failed.into_inner();
     if failed == 0 {

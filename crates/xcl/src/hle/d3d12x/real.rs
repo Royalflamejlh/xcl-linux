@@ -9227,7 +9227,8 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
         copy.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     }
     let final_gs = shader_bytes(&copy.GS);
-    let bytes = vs_dxil.len() + ps_dxil.as_ref().map_or(0, Vec::len) + final_gs.map_or(0, <[u8]>::len);
+    let bytes = vs_dxil.len() + ps_dxil.as_ref().map_or(0, Vec::len) + final_gs.map_or(0, <[u8]>::len)
+        + copy.HS.BytecodeLength + copy.DS.BytecodeLength;
     let disk_key = depth_bounds_key(graphics_blob_key(&copy, &vs_dxil, ps_dxil.as_deref(), final_gs, &samplers), depth_bounds);
     let gkey = (disk_key.0, disk_key.1, rs as usize);
     let cacheable = graphics_blob_cacheable(cacheable, &copy, final_gs.is_some());
