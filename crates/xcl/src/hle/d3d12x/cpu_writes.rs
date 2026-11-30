@@ -69,6 +69,8 @@ fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
     W.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         let spawned = std::thread::Builder::new().name("xcl-cpu-writes".into()).spawn(move || unsafe {
+            // Title threads spin on the values written here (`xcl-fences` has why it is high).
+            th::SetThreadPriority(th::GetCurrentThread(), th::THREAD_PRIORITY_HIGHEST);
             let event = th::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
             for job in rx {
                 if super::real::fence_completed(&job.fence) < job.value && job.fence.SetEventOnCompletion(job.value, HANDLE(event as *mut c_void)).is_ok() {

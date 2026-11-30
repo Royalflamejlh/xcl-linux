@@ -158,10 +158,16 @@ fn event() -> usize {
     static E: OnceLock<usize> = OnceLock::new();
     *E.get_or_init(|| unsafe {
         let e = th::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) as usize;
-        let spawned = std::thread::Builder::new().name("xcl-fences".into()).spawn(move || loop {
-            th::WaitForSingleObject(e as _, th::INFINITE);
-            super::title_textures::poll_fence_downloads();
-            table().refresh();
+        let spawned = std::thread::Builder::new().name("xcl-fences".into()).spawn(move || {
+            // Title threads spin on the cells this thread writes: at normal priority it can queue
+            // behind those very threads. It sleeps nearly all the time, so a high priority costs
+            // them little (not time-critical: a wake can settle readbacks for up to 20 ms).
+            th::SetThreadPriority(th::GetCurrentThread(), th::THREAD_PRIORITY_HIGHEST);
+            loop {
+                th::WaitForSingleObject(e as _, th::INFINITE);
+                super::title_textures::poll_fence_downloads();
+                table().refresh();
+            }
         });
         if let Err(err) = spawned {
             crate::xlog_error!("D3D12.X: no thread for the fences' completed values: {err}");
