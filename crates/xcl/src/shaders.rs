@@ -18,6 +18,7 @@ pub(crate) mod pso_corpus;
 pub(crate) mod pipeline_library;
 pub(crate) mod pipeline_stats;
 mod milestone;
+mod title_pso_cache;
 mod warm_blobs;
 mod warm_pack;
 mod warm_library;
@@ -957,6 +958,8 @@ struct ShadersOptions {
     through_present: Option<u64>,
     /// `--graphics-records`: the path is a job file of `graphics_in_workers` (`graphics_worker`)
     graphics_records: bool,
+    /// `--title-pso-cache`: counts of the title's own pipeline cache in the pack (`title_pso_cache`)
+    title_pso_cache: bool,
     direct: bool,
     sample: usize,
     seed: u64,
@@ -997,6 +1000,7 @@ fn parse_args(args: &[String]) -> Result<ShadersOptions, String> {
         pso_manifest: None,
         through_present: None,
         graphics_records: false,
+        title_pso_cache: false,
         direct: false,
         sample: 200,
         seed: 1,
@@ -1046,6 +1050,7 @@ fn parse_args(args: &[String]) -> Result<ShadersOptions, String> {
                 opts.through_present = Some(n);
             }
             "--graphics-records" => opts.graphics_records = true,
+            "--title-pso-cache" => opts.title_pso_cache = true,
             "--direct" => opts.direct = true,
             "--sample" => opts.sample = p.parse_usize("--sample")?,
             "--seed" => opts.seed = p.parse_u64("--seed")?,
@@ -1194,6 +1199,9 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
             return print(path, "single file", a, top, json, t0, compile);
         }
     };
+    if opts.title_pso_cache {
+        return title_pso_cache_report(&input);
+    }
     if let Some((manifest, cutoff)) = milestone {
         // it translates and builds on its thread: the workers' stack
         let windows = runtime_windows();
@@ -3819,6 +3827,9 @@ fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress:
             .filter_map(|payload| Some((GraphicsHistoryRecord::from_entry(gfx_records::decode(&payload)?)?, payload))).collect();
         records.extend(candidates.into_iter().map(|(record, payload)| (payload, record)));
     }
+    let recorded = records.len();
+    if std::env::var("XCL_PREPARE_TITLE_PSO_CACHE").is_ok_and(|v| v.trim() == "1") { add_title_cache_records(inputs, &mut records); }
+    let title_cache = records.len() != recorded;
     if records.is_empty() {
         crate::xlog_info!("Shader preparation: no graphics pipelines of an earlier run to build");
         return Ok(());
@@ -3877,14 +3888,117 @@ fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress:
     if cancelled { return Err("Shader preparation cancelled".into()); }
     let sum = summaries.iter().filter_map(|s| graphics_summary(s)).fold([0usize; 4], |a, b| std::array::from_fn(|k| a[k] + b[k]));
     if failed != 0 || sum[1] != 0 || sum[0] != buildable.len() {
-        return Err(format!("Graphics preparation incomplete: {} of {} confirmed, {} refused, {failed} workers failed",
-            sum[0], buildable.len(), sum[1]));
+        let incomplete = format!("Graphics preparation incomplete: {} of {} confirmed, {} refused, {failed} workers failed",
+            sum[0], buildable.len(), sum[1]);
+        if !title_cache { return Err(incomplete); }
+        crate::xlog_warn!("Shader preparation: {incomplete}");
     }
     crate::xlog_info!(
         "Shader preparation: graphics pipelines done in {:.0} s: {} made, {} failed; driver blobs: {} from disk, {} kept ({failed} of {workers} workers failed)",
         t0.elapsed().as_secs_f64(), sum[0], sum[1], sum[2], sum[3]
     );
     Ok(())
+}
+
+/// The `fnv64` of the shaders of `input` by the first bytes of their programs' code, which the
+/// title's own pipeline cache knows its shaders by (`title_pso_cache`).
+fn shaders_by_code_prefix(input: &Input) -> HashMap<[u8; title_pso_cache::CODE_PREFIX], Vec<u64>> {
+    let found = Mutex::new(HashMap::<_, Vec<u64>>::new());
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= input.len() { break; }
+                let Some(blob) = input.get(i).1 else { continue };
+                let Some(sh) = xbox::parse(&blob) else { continue };
+                let hash = shader::fnv64(&blob);
+                for f in sh.fssm.iter().filter(|f| f.code_from_header) {
+                    let Some(prefix) = f.code_bytes().first_chunk() else { continue };
+                    let mut found = found.lock().unwrap();
+                    let hashes = found.entry(*prefix).or_default();
+                    if !hashes.contains(&hash) { hashes.push(hash); }
+                }
+            });
+        }
+    });
+    let mut found = found.into_inner().unwrap();
+    for hashes in found.values_mut() { hashes.sort_unstable(); }
+    found
+}
+
+/// `XCL_PREPARE_TITLE_PSO_CACHE=1`: the graphics pipelines of the title's own cache
+/// (`title_pso_cache`, in its shader pack) join `records`, but those recorded there already.
+fn add_title_cache_records(inputs: &[Input], records: &mut Vec<(Vec<u8>, GraphicsHistoryRecord)>) {
+    for input in inputs {
+        let Input::Pack { data, .. } = input else { continue };
+        let blob = match title_pso_cache::extract(data) {
+            Ok(Some(blob)) => blob,
+            Ok(None) => continue,
+            Err(e) => { crate::xlog_warn!("Shader preparation: the title's pipeline cache: {e}"); continue }
+        };
+        let cache = match title_pso_cache::parse(&blob) {
+            Ok(cache) => cache,
+            Err(e) => { crate::xlog_warn!("Shader preparation: the title's pipeline cache: {e}"); continue }
+        };
+        let (entries, converted, skipped) = title_pso_cache::history(&cache, &shaders_by_code_prefix(input));
+        let mut known: HashSet<u64> = records.iter().map(|(payload, _)| gfx_records::payload_key(payload)).collect();
+        let (before, made) = (records.len(), entries.len());
+        for payload in entries {
+            if !known.insert(gfx_records::payload_key(&payload)) { continue; }
+            if let Some(record) = gfx_records::decode(&payload).and_then(GraphicsHistoryRecord::from_entry) { records.push((payload, record)); }
+        }
+        crate::xlog_info!(
+            "Shader preparation: {} graphics pipelines from {converted} of the {} in the title's own cache ({} more are recorded or repeated); skipped: {skipped:?}",
+            records.len() - before, cache.graphics.len(), made - (records.len() - before)
+        );
+    }
+}
+
+/// `xcl shaders <pack> --title-pso-cache`: counts of the title's own pipeline cache in the pack
+/// and of what shader preparation can make of it (`XCL_PREPARE_TITLE_PSO_CACHE=1`).
+fn title_pso_cache_report(input: &Input) -> i32 {
+    let Input::Pack { data, .. } = input else {
+        eprintln!("xcl shaders --title-pso-cache: not a shader pack");
+        return 2;
+    };
+    let blob = match title_pso_cache::extract(data) {
+        Ok(Some(blob)) => blob,
+        Ok(None) => { eprintln!("xcl shaders --title-pso-cache: no pipeline cache in the pack"); return 1; }
+        Err(e) => { eprintln!("xcl shaders --title-pso-cache: {e}"); return 2; }
+    };
+    let cache = match title_pso_cache::parse(&blob) {
+        Ok(cache) => cache,
+        Err(e) => { eprintln!("xcl shaders --title-pso-cache: {e}"); return 2; }
+    };
+    let shaders = shaders_by_code_prefix(input);
+    let in_pack = |shader: u32| cache.code_prefix(shader).ok().flatten().is_some_and(|prefix| shaders.contains_key(prefix));
+    let list = |counts: &BTreeMap<u8, usize>| counts.iter().map(|(k, n)| format!("{k}: {n}")).collect::<Vec<_>>().join(", ");
+    let (mut stages, mut target_counts, mut formats, mut depth_formats) = ([0usize; 3], BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut unreadable, mut resolved) = (0usize, 0usize);
+    for g in &cache.graphics {
+        stages[match (g.shaders[1], g.shaders[2]) { (Some(_), None) => 0, (None, Some(_)) => 1, _ => 2 }] += 1;
+        if g.shaders.iter().take(3).flatten().all(|&shader| in_pack(shader)) { resolved += 1; }
+        let Ok(t) = cache.targets(g) else { unreadable += 1; continue };
+        *target_counts.entry(t.count).or_default() += 1;
+        *depth_formats.entry(t.depth_format).or_default() += 1;
+        for &format in &t.formats[..t.count as usize] { *formats.entry(format).or_default() += 1; }
+    }
+    let (entries, converted, skipped) = title_pso_cache::history(&cache, &shaders);
+    let distinct = entries.iter().map(|payload| gfx_records::payload_key(payload)).collect::<HashSet<_>>().len();
+    println!("title pipeline cache: {} bytes, {} graphics pipelines, {} compute pipelines, {} shaders",
+        blob.len(), cache.graphics.len(), cache.compute.len(), cache.shader_count);
+    println!("shaders matched to a shader of the pack: {} of {}", (0..cache.shader_count as u32).filter(|&s| in_pack(s)).count(), cache.shader_count);
+    println!("graphics pipelines by stages: {} vertex, {} mesh, {} other", stages[0], stages[1], stages[2]);
+    println!("graphics pipelines with every shader in the pack: {resolved} of {}", cache.graphics.len());
+    println!("compute pipelines with their shader in the pack: {} of {}", cache.compute.iter().filter(|c| in_pack(c.shader)).count(), cache.compute.len());
+    println!("render targets a pipeline (count: pipelines): {}", list(&target_counts));
+    println!("render-target formats (DXGI_FORMAT: targets): {}", list(&formats));
+    println!("depth formats (DXGI_FORMAT: pipelines): {}", list(&depth_formats));
+    if unreadable != 0 { println!("graphics pipelines whose targets entry is damaged: {unreadable}"); }
+    println!("graphics history entries: {} ({distinct} distinct) from {converted} pipelines; pipelines skipped: {skipped:?}", entries.len());
+    0
 }
 
 /// Only identical serialized descriptors can be left for the subsequent mandatory staged job.

@@ -9437,9 +9437,14 @@ pub(crate) fn shaders_key<T: AsRef<[u8]>>(blobs: &[T]) -> u64 {
 }
 
 pub(crate) fn shader_set_key<'a>(blobs: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    shader_set_key_of_hashes(blobs.into_iter().map(crate::gpu::shader::fnv64))
+}
+
+/// `shader_set_key` of the shaders whose dump hashes (`fnv64`) are `hashes`.
+pub(crate) fn shader_set_key_of_hashes(hashes: impl IntoIterator<Item = u64>) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in blobs {
-        h = (h ^ crate::gpu::shader::fnv64(b.as_ref())).wrapping_mul(0x0000_0100_0000_01b3);
+    for hash in hashes {
+        h = (h ^ hash).wrapping_mul(0x0000_0100_0000_01b3);
     }
     h | 1
 }

@@ -324,6 +324,10 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   logs the first build: a run that built pipelines in the driver is not a measurement. One thread
   builds a given pipeline while others asking for it wait (`XCL_ONE_BUILD_WAIT_S`, 60) and then
   reuse its cached driver blob.
+  `XCL_PREPARE_TITLE_PSO_CACHE=1` (off by default) also builds the graphics pipelines the title's
+  own pipeline cache in `shaders.rpf` describes, before any run has recorded them; a pipeline that
+  fails is then logged and does not stop launch. `xcl shaders <shaders.rpf> --title-pso-cache`
+  prints what that cache holds, in counts.
   `xcl cache status <game>` reports the libraries' state without preparing pipelines.
   `xcl cache forms` lists each compute entry in this build's translated cache (`XCL_DXIL_CACHE`; run it
   with the run's `XCL_DIRECT_DXIL`) by its file name (program, sampler base, windows, split) with its form

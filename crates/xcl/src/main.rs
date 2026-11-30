@@ -38,6 +38,7 @@ Usage:
       --prepare-corpus: builds every staged native pipeline recipe for a title folder.
           --pipelines also builds compute pipelines and caches them for the next run.
           --used-only skips compute shaders whose pipelines were not used in earlier runs.
+      --title-pso-cache: counts of the game's own pipeline cache in its shaders.rpf.
       --export-hlsl DIR [--count N] [--min-kb N] [--record-hash HEX]: writes deterministic
           compute HLSL for investigation; an exact hash bypasses the size threshold.
       --measure-pso HEX [--repeat N]: times cache-disabled driver compilation of one exact
