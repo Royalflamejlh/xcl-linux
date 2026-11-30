@@ -35,7 +35,7 @@ late-release seal keeps its raw fence.
 that may read the code's constant data (`code_loads`) keeps the window path and #2229's replacement, the others take
 `main`'s flat read. `main`'s new test `gpu_smem_flat_descriptor_windows_and_limits` ends in a GPU fence timeout here, on
 `main` alone too (2 of 2), and the tests that run after it in the same process then time out as well.
-`main` `f95f5f66` (2026-11-30, with #1355, #1540 and #2955) is merged on top of that, without conflicts.
+`main` `9dfbe3ea` (2026-11-30, with #1355, #1540, #2955 and #1221) is merged on top of that, without conflicts.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
