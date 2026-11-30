@@ -7591,6 +7591,16 @@ fn canonical_node_mask(node_mask: u32) -> u32 {
     if node_mask == 1 { 0 } else { node_mask }
 }
 
+/// vkd3d-proton's name for a shader in its logs and breadcrumbs: FNV-1 of the bytecode
+fn vkd3d_shader_hash(code: &[u8]) -> u64 {
+    code.iter().fold(0xcbf2_9ce4_8422_2325, |h: u64, b| h.wrapping_mul(0x100_0000_01b3) ^ *b as u64)
+}
+
+fn vkd3d_breadcrumbs() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VKD3D_CONFIG").is_ok_and(|v| v.contains("breadcrumbs")));
+    *ON
+}
+
 unsafe fn compute_container(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPELINE_STATE_DESC, rs: *mut c_void,
     dxil: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], record: u64, riid: *const GUID,
     ppv: *mut *mut c_void, mode: ComputeBuild) -> (HRESULT, std::time::Duration, bool) {
@@ -7598,6 +7608,9 @@ unsafe fn compute_container(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPEL
     copy.NodeMask = canonical_node_mask(copy.NodeMask);
     copy.pRootSignature = std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(rs);
     copy.CS = bytecode(dxil);
+    if vkd3d_breadcrumbs() {
+        crate::xlog_info!("D3D12.X: compute record {record:016x} is shader hash {:016x} in vkd3d-proton's breadcrumbs", vkd3d_shader_hash(dxil));
+    }
     copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
     // One adapter: node mask 0. vkd3d-proton hashes NodeMask and Flags into a cached blob's
     // compatibility check, and `xcl shaders --pipelines` makes its blobs with 0: a title that
