@@ -2842,7 +2842,7 @@ mod stage_guard_tests {
 
     #[test]
     fn geometry_export_rejected() {
-        let safe_barrier = crate::gpu::recomp::emit::safe_barrier_wanted();
+        let refused = !crate::gpu::recomp::emit::safe_barrier_set_off();
         for en in [0xFu64, 0] {
             let code = prog(&[("EXP", "ENC_EXP", &[("TGT", 0), ("EN", en), ("VSRC0", 0), ("VSRC1", 1), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1)])]);
             for gs_start in [Some(0), None] {
@@ -2851,7 +2851,7 @@ mod stage_guard_tests {
                     let err = kernel::translate_geometry(&code, opts(true, split), &gs)
                         .err()
                         .unwrap_or_else(|| panic!("geometry EXP en={en:#x} gs_start={gs_start:?} split={split} unexpectedly succeeded"));
-                    let want = if split && gs_start != Some(0) && safe_barrier {
+                    let want = if split && gs_start != Some(0) && refused {
                         "split wave64 geometry: the ES phase exchanges at group barriers"
                     } else {
                         "export target"

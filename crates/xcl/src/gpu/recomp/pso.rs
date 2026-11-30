@@ -58,7 +58,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         structured: std::env::var_os("XCL_RECOMP_NO_STRUCTURED").is_none(),
         precise_x64_masks: std::env::var_os("XCL_X64_ALL_MASKS").is_none(),
         wave64_spin: std::env::var("XCL_WAVE64_SPIN").map_or(true, |v| v.trim() != "0"),
-        safe_barrier: std::env::var("XCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0"),
+        safe_barrier: super::emit::safe_barrier_wanted(),
         // The HLSL path can route enormous compute programs through the direct translator too.
         direct_compact: crate::gpu::dxil::kernel::compact_mode(),
         direct_compact_nest: crate::gpu::dxil::kernel::compact_nest_tag(),

@@ -6702,10 +6702,25 @@ uint2 xcl_x_ballot_local(bool b) {
 uint xcl_x_rla_half(uint v, uint l) { return WaveReadLaneAt(v, l & 31u); }
 "#;
 
-/// Whether a multi-warp Compute / Mesh `s_barrier` gets the early-exit-safe barrier
-/// (`XCL_SAFE_BARRIER=0`: the plain group barrier, in both translators).
+/// Whether a multi-warp Compute / Mesh `s_barrier` gets the early-exit-safe barrier, in both
+/// translators: `XCL_SAFE_BARRIER=0` / `1` decides; by default yes, except on a Mac
+/// (`util::mac_host`: D3DMetal). There the waves spinning in it starve the waves they wait for
+/// (a 1024-thread group: a waiting wave's loop ran about 0.1 ms per iteration) until the spin
+/// gives up and the barrier lets them read LDS too early (#258), while Metal's group barrier does
+/// not wait for simdgroups that have exited (`gpu_safe_s_barrier_multi_warp_and_early_endpgm`
+/// passes with it).
 pub(crate) fn safe_barrier_wanted() -> bool {
-    std::env::var("XCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0")
+    match std::env::var("XCL_SAFE_BARRIER") {
+        Ok(v) => v.trim() != "0",
+        Err(_) => !crate::util::mac_host(),
+    }
+}
+
+/// Whether `XCL_SAFE_BARRIER=0` is set. Only then does `dxil::kernel::translate_geometry` take the
+/// split form's ES phase directly, on a Mac too: the Mac default of `safe_barrier_wanted` changes
+/// the barrier, not that refusal.
+pub(crate) fn safe_barrier_set_off() -> bool {
+    std::env::var("XCL_SAFE_BARRIER").is_ok_and(|v| v.trim() == "0")
 }
 
 /// Early-exit-safe, bounded workgroup barrier for multi-warp Compute / Mesh `s_barrier`.
