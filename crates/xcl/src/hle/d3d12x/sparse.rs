@@ -3837,6 +3837,19 @@ impl State {
         self.to_zero.extend(reused);
     }
 
+    /// The title's lists about to be submitted write `ranges` on the GPU before anything reads
+    /// them where no commit was seen (`will_write_unbacked`): their window tiles with no entry and
+    /// no CPU view under them get video memory of their own, cleared at this submit; the pages
+    /// not committed on the CPU side are holes (nothing goes up or comes back there).
+    unsafe fn give_own_tiles(&mut self, ranges: &[(usize, usize)]) {
+        for &(a, n) in ranges {
+            self.ensure_mapped(a, n, |t| {
+                let holes = query_tile_holes(t);
+                (holes, !holes)
+            });
+        }
+    }
+
     /// tiles of `[a, a + n)` get video memory (mapped in their window); `initial_state` supplies
     /// the initial `(holes, untrusted protection)` masks for each newly mapped 64 KiB tile. Tiles
     /// over a CPU view (`mirror_src`) are left to `new_mirror`.
@@ -7551,6 +7564,23 @@ pub(super) fn will_write(va: usize, len: usize) {
     WRITE_ASKING.store(true, Ordering::Release);
 }
 
+/// `will_write_unbacked`'s ranges, taken by the next submit
+static OWN_ASKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static OWN_ASKING: AtomicBool = AtomicBool::new(false);
+
+/// A list being recorded writes `[va, va + len)` on the GPU before anything reads it, where the
+/// title may have mapped physical pages whose bytes XCL keeps at another address (a ray-tracing
+/// build's scratch): that address stays reserved, so no commit gives its tiles an entry and no
+/// CPU view links them. With `lazy_commits`, such tiles get video memory of their own at the next
+/// submit, before the list's (`State::give_own_tiles`). Never waits for the state.
+pub(super) fn will_write_unbacked(va: usize, len: usize) {
+    if len == 0 || !lazy_commits() {
+        return;
+    }
+    OWN_ASKS.lock().unwrap_or_else(|e| e.into_inner()).push((va, len));
+    OWN_ASKING.store(true, Ordering::Release);
+}
+
 /// microseconds in `before_execute`, the wait for the state's lock with it
 static SUBMIT_US: AtomicU64 = AtomicU64::new(0);
 
@@ -8126,6 +8156,10 @@ unsafe fn before_execute_locked(
     if WRITE_ASKING.swap(false, Ordering::AcqRel) {
         let asks = std::mem::take(&mut *WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()));
         s.give_memory(&asks);
+    }
+    if OWN_ASKING.swap(false, Ordering::AcqRel) {
+        let asks = std::mem::take(&mut *OWN_ASKS.lock().unwrap_or_else(|e| e.into_inner()));
+        s.give_own_tiles(&asks);
     }
     let waited = t_lock.elapsed().as_micros() as u64;
     PHASES[0].fetch_add(waited, Ordering::Relaxed);
@@ -11381,6 +11415,33 @@ mod tests {
             let tiles = s.buffer_tiles(base, 2 * TILE);
             assert!(tiles.iter().all(|&(_, tile)| tile != LAZY), "no tile of a buffer is the sentinel: {tiles:?}");
             assert!(tiles.iter().any(|&(t, _)| t == base), "the tile with memory is the buffer's");
+        }
+        drop(lazy);
+    }
+
+    /// A GPU write where no commit gave the tiles an entry (a build's scratch over pages whose
+    /// bytes are kept elsewhere: reserved on the CPU side) gets tiles of its own, all pages holes,
+    /// reading zeros; a tile listed with no video memory is left to `give_memory`.
+    #[test]
+    fn an_unbacked_gpu_write_gets_tiles_of_its_own() {
+        use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+
+        let lazy = Lazy::on(true);
+        unsafe {
+            let Some((base, mut s, _queue)) = lazy_state(3) else { return crate::gpu::recomp::runner::skip_test("no GPU with tiled resources tier 2") };
+            // tiles 0 and 1: reserved only (no commit seen); tile 2: committed, listed with none
+            assert_ne!(VirtualFree(base as *mut c_void, 2 * TILE, MEM_DECOMMIT), 0);
+            s.commit_range(base + 2 * TILE, TILE);
+            assert!(!s.mapped.contains_key(&base) && !s.mapped.contains_key(&(base + TILE)));
+            assert_eq!(s.mapped[&(base + 2 * TILE)].pool, LAZY);
+            s.give_own_tiles(&[(base + 0x100, 3 * TILE - 0x200)]);
+            for t in [base, base + TILE] {
+                let e = &s.mapped[&t];
+                assert_ne!(e.pool, LAZY, "tile {:#x} got video memory", t - base);
+                assert_eq!(e.holes, 0xFFFF, "its CPU pages are all holes");
+            }
+            assert_eq!(s.mapped[&(base + 2 * TILE)].pool, LAZY, "a listed tile is not given one here");
+            assert!(window_bytes(&mut s, base, 2 * TILE).iter().all(|&b| b == 0), "the new tiles read zeros");
         }
         drop(lazy);
     }
