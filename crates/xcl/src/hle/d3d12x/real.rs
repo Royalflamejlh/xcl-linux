@@ -1727,13 +1727,14 @@ unsafe fn make_class(obj: *mut c_void, orig: usize, kind: Kind, in_place: bool) 
     // methods the newer console layout keeps at other slots: picked at each call
     if kind == Kind::CommandList {
         let older_handlers = console_slots(kind);
+        let older_remaps = console_remap(kind);
         for (newer, older) in NEWER_LIST_SLOTS {
-            let Some(&(_, f)) = older_handlers.iter().find(|e| e.0 == older) else { continue };
+            let Some(f) = newer_list_target(older, &older_handlers, &older_remaps, &pc) else { continue };
             if newer >= total {
                 continue;
             }
-            let pc = if newer < scanned { *ot.add(newer) } else { v[1 + newer] };
-            v[1 + newer] = super::guard::make_layout_split(super::guard::LayoutTargets { older: v[1 + newer], newer: f, pc, newer_layout: &QUEUE_SHIFTED });
+            let pc_fn = if newer < scanned { *ot.add(newer) } else { v[1 + newer] };
+            v[1 + newer] = super::guard::make_layout_split(super::guard::LayoutTargets { older: v[1 + newer], newer: f, pc: pc_fn, newer_layout: &QUEUE_SHIFTED });
         }
     }
     // XCL_D3D12_TRACE: every public method called from console code is logged
@@ -12223,7 +12224,15 @@ static QUEUE_OLDER: AtomicBool = AtomicBool::new(false);
 /// (`DispatchMesh` sits at newer #129 after #126 RSSetShadingRate, #127 RSSetShadingRateImage,
 /// and #128 Scarlett-only shading-rate/color struct: the older layout's #124 … #127, two slots
 /// on as the other methods are).
-const NEWER_LIST_SLOTS: [(usize, usize); 23] = [(61, 59), (62, 60), (63, 61), (64, 62), (65, 63), (69, 67), (70, 68), (71, 69), (72, 70), (73, 71), (74, 72), (80, 78), (83, 81), (85, 83), (86, 84), (87, 85), (90, 88), (91, 89), (92, 90), (95, 93), (96, 94), (129, 127), (139, 10)];
+const NEWER_LIST_SLOTS: [(usize, usize); 25] = [(61, 59), (62, 60), (63, 61), (64, 62), (65, 63), (69, 67), (70, 68), (71, 69), (72, 70), (73, 71), (74, 72), (80, 78), (83, 81), (85, 83), (86, 84), (87, 85), (90, 88), (91, 89), (92, 90), (95, 93), (96, 94), (126, 124), (127, 125), (129, 127), (139, 10)];
+
+fn newer_list_target(older: usize, older_handlers: &[(usize, usize)], older_remaps: &[(usize, usize)], pc: &[usize]) -> Option<usize> {
+    older_handlers
+        .iter()
+        .find(|e| e.0 == older)
+        .map(|e| e.1)
+        .or_else(|| older_remaps.iter().find(|e| e.0 == older).and_then(|&(_, p)| pc.get(1 + p).copied()))
+}
 
 pub(super) unsafe fn list_device(list: *mut c_void) -> Option<ID3D12Device> {
     type F = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
@@ -14095,12 +14104,24 @@ mod queue_tests {
     }
 
     /// The newer layout's DispatchMesh (#129) is the older layout's #127, where the two-pass
-    /// DispatchMesh is hooked; #128 is another method.
+    /// DispatchMesh is hooked; #126/#127 are RSSetShadingRate/RSSetShadingRateImage (older
+    /// #124/#125 -> PC #77/#78) so newer #127 does not misroute into DispatchMesh; #128 is another
+    /// method.
     #[test]
     fn newer_layout_maps_dispatch_mesh_to_slot_129_not_128() {
+        assert!(NEWER_LIST_SLOTS.contains(&(126, 124)), "RSSetShadingRate must map to newer slot #126");
+        assert!(NEWER_LIST_SLOTS.contains(&(127, 125)), "RSSetShadingRateImage must map to newer slot #127");
         assert!(NEWER_LIST_SLOTS.contains(&(129, 127)), "DispatchMesh must map to newer slot #129");
         assert!(!NEWER_LIST_SLOTS.iter().any(|&(newer, _)| newer == 128), "newer slot #128 must not map to DispatchMesh");
-        let handler = console_slots(Kind::CommandList).into_iter().find(|e| e.0 == 127).map(|e| e.1);
+        let handlers = console_slots(Kind::CommandList);
+        let remaps = console_remap(Kind::CommandList);
+        let mut fake_pc = vec![0usize; 80];
+        fake_pc[1 + 77] = 0x7700;
+        fake_pc[1 + 78] = 0x7800;
+        assert_eq!(newer_list_target(124, &handlers, &remaps, &fake_pc), Some(0x7700), "newer #126 resolves to PC RSSetShadingRate (#77)");
+        assert_eq!(newer_list_target(125, &handlers, &remaps, &fake_pc), Some(0x7800), "newer #127 resolves to PC RSSetShadingRateImage (#78), not DispatchMesh");
+        assert_eq!(newer_list_target(127, &handlers, &remaps, &fake_pc), Some(super::super::bind::dispatch_mesh as usize), "newer #129 resolves to DispatchMesh");
+        let handler = handlers.into_iter().find(|e| e.0 == 127).map(|e| e.1);
         assert_eq!(handler, Some(super::super::bind::dispatch_mesh as usize), "the older slot runs DispatchMesh");
     }
 
