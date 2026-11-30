@@ -1,7 +1,12 @@
 """Unit tests for scripts/triage_pr.py."""
+import contextlib
+import io
+import json
 import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 import triage_pr as tp
@@ -129,6 +134,104 @@ class TestMergeCheckParsing(unittest.TestCase):
         self.assertIn("needs-pr-check", labels)
         self.assertNotIn("needs-1st-check", labels)
         self.assertNotIn("needs:nvidia-test", labels)
+
+
+class TestBuildFeedSearch(unittest.TestCase):
+    def test_query_does_not_use_status_success(self):
+        q = tp.build_feed_search_query("xcl-dev/xcl")
+        self.assertNotIn("status:success", q)
+        self.assertIn("repo:xcl-dev/xcl", q)
+        self.assertIn("-is:draft", q)
+        self.assertIn("base:main", q)
+
+    def test_superseded_pr_description_failure_does_not_block_gates(self):
+        runs = [
+            {"name": tp.PR_CHECK_NAME, "conclusion": "FAILURE", "completed_at": "2026-11-28T21:37:00Z"},
+            {"name": tp.PR_CHECK_NAME, "conclusion": "SUCCESS", "completed_at": "2026-11-28T22:10:00Z"},
+            {"name": tp.CI_CHECK_NAME, "conclusion": "SUCCESS", "completed_at": "2026-11-28T22:11:00Z"},
+        ]
+        ci, pr = tp.extract_gate_statuses(runs)
+        self.assertEqual((ci, pr), ("SUCCESS", "SUCCESS"))
+
+
+class FakeGitHub(tp.GitHubClient):
+    """Serves canned GraphQL answers and records the search string cmd_build_feed sends."""
+
+    def __init__(self, prs: list[dict], details: dict[int, dict]):
+        super().__init__("test-token")
+        self.prs = prs
+        self.details = details
+        self.search_queries: list[str] = []
+
+    def graphql(self, query, variables=None):
+        if query == tp.STAGE_A_QUERY:
+            self.search_queries.append(variables["q"])
+            return {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.prs}}
+        return {"repository": {f"pr_{n}": d for n, d in self.details.items()}}
+
+
+def _check_run(name, conclusion, completed_at):
+    return {"name": name, "conclusion": conclusion, "status": "COMPLETED",
+            "completedAt": completed_at, "startedAt": completed_at}
+
+
+def _pr_node(number, runs):
+    return {
+        "number": number, "title": f"Scripts: change {number}", "url": f"https://example.invalid/pull/{number}",
+        "isDraft": False, "baseRefName": "main", "headRefOid": f"{number:040x}",
+        "updatedAt": "2026-11-28T22:30:00Z", "author": {"login": "contributor"},
+        "labels": {"nodes": []},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": runs}}}}]},
+    }
+
+
+def _details(path):
+    return {"mergeable": "MERGEABLE", "body": "", "files": {"nodes": [{"path": path}]}, "comments": {"nodes": []}}
+
+
+class TestBuildFeedEndToEnd(unittest.TestCase):
+    """cmd_build_feed against a fake GitHub: the #3246 scenario, without the network."""
+
+    def run_feed(self, prs, details):
+        gh = FakeGitHub(prs, details)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "queue.json")
+            with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}), contextlib.redirect_stdout(io.StringIO()):
+                tp.cmd_build_feed(gh, "xcl-dev/xcl", out, max_pages=1, sync_labels=False)
+            with open(out, encoding="utf-8") as f:
+                return gh, json.load(f)
+
+    def test_feed_keeps_pr_whose_description_check_failed_then_passed(self):
+        # 101: PR description failed, was fixed, and every latest check is green (the #3246 case).
+        # 102: the latest PR description run is still failing, so it must stay out.
+        # 103: CI is still pending, so it must stay out.
+        prs = [
+            _pr_node(101, [
+                _check_run(tp.PR_CHECK_NAME, "FAILURE", "2026-11-28T21:37:00Z"),
+                _check_run(tp.PR_CHECK_NAME, "SUCCESS", "2026-11-28T22:10:00Z"),
+                _check_run(tp.CI_CHECK_NAME, "SUCCESS", "2026-11-28T22:11:00Z"),
+            ]),
+            _pr_node(102, [
+                _check_run(tp.PR_CHECK_NAME, "SUCCESS", "2026-11-28T21:37:00Z"),
+                _check_run(tp.PR_CHECK_NAME, "FAILURE", "2026-11-28T22:10:00Z"),
+                _check_run(tp.CI_CHECK_NAME, "SUCCESS", "2026-11-28T22:11:00Z"),
+            ]),
+            _pr_node(103, [
+                _check_run(tp.PR_CHECK_NAME, "SUCCESS", "2026-11-28T22:10:00Z"),
+                {"name": tp.CI_CHECK_NAME, "conclusion": None, "status": "IN_PROGRESS",
+                 "completedAt": None, "startedAt": "2026-11-28T22:11:00Z"},
+            ]),
+        ]
+        details = {n: _details("scripts/triage_pr.py") for n in (101, 102, 103)}
+
+        gh, feed = self.run_feed(prs, details)
+
+        self.assertEqual(gh.search_queries, [tp.build_feed_search_query("xcl-dev/xcl")])
+        self.assertNotIn("status:success", gh.search_queries[0])
+        self.assertEqual(feed["counts"]["total_open_scanned"], 3)
+        self.assertEqual(feed["counts"]["gate_passing_candidates"], 1)
+        self.assertEqual([item["number"] for item in feed["items"]], [101])
+        self.assertEqual(feed["ready_to_merge"], [])
 
 
 class TestLlmTriageValidation(unittest.TestCase):

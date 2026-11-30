@@ -320,6 +320,19 @@ def parse_merge_checks(
     }
 
 
+def build_feed_search_query(repo: str) -> str:
+    """GitHub search for open, non-draft PRs against main that the feed may consider.
+
+    Must not include ``status:success``: GitHub counts every check run on the head commit,
+    including superseded failures, so PRs whose description check failed once and passed on
+    retry stay ``status:failure`` in search even when the rollup is green (#3246).
+    """
+    return (
+        f"repo:{repo} is:pr is:open -is:draft base:main "
+        f"-label:duplicate -label:off-goal sort:updated-desc"
+    )
+
+
 def extract_gate_statuses(check_runs: list[dict[str, Any]]) -> tuple[str, str]:
     """Return (ci_state, pr_check_state) using the latest check run per check name."""
     latest: dict[str, dict[str, Any]] = {}
@@ -716,12 +729,7 @@ def cmd_build_feed(
     max_llm_calls: int = DEFAULT_MAX_LLM_CALLS,
 ) -> None:
     owner, name = repo.split("/", 1)
-    # Do NOT use `status:success` in GitHub search: its search index lags/drops newly opened PRs
-    # and misses PRs with unrelated non-required check runs. Filter directly on live CheckRuns below.
-    search_q = (
-        f"repo:{repo} is:pr is:open -is:draft base:main "
-        f"-label:duplicate -label:off-goal sort:updated-desc"
-    )
+    search_q = build_feed_search_query(repo)
     cursor = None
     all_open: list[dict[str, Any]] = []
 
