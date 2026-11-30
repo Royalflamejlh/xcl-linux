@@ -178,7 +178,7 @@ The page holds the names and paths in your logs: it is for your own machine.
 ### Finding a GPU hang
 
 vkd3d-proton can say which commands the GPU had begun and not finished when the device was lost (breadcrumbs, on
-NVIDIA through `VK_NV_device_diagnostic_checkpoints`). It needs a trace build and patch `0006`, because XCL stops the
+NVIDIA through `VK_NV_device_diagnostic_checkpoints`). It needs a trace build and patch `0007`, because XCL stops the
 title as soon as the device reads as removed:
 
 ```
@@ -195,7 +195,7 @@ covered. Three things the runs of 2026-11-30 showed (RTX 4060 Ti, driver 615.71.
   `vkd3d_wait_for_gpu_timeline_semaphore`). A world frame takes seconds with a checkpoint after every command, so a
   run can end this way with no Xid. That report is usable: one run named an `ExecuteIndirect` of one compute record.
 - After a real Xid 109 the driver returned two checkpoints for each of the five queues, both the end marker of one
-  list (2 runs with `0007`; without it the report was empty, 1 run). No command of a command list was pending, so
+  list (2 runs with `0008`; without it the report was empty, 1 run). No command of a command list was pending, so
   breadcrumbs did not name the hanging work.
 - `XCL_GPU_PROFILE=1` did: it runs a queue's operations one after the other and logs `RUNNING for N ms and not
   finished` with the record and the size. In one run that ended in Xid 109 it named a draw of 36 vertices x 2
