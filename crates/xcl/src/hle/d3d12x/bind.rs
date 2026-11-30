@@ -9351,7 +9351,7 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
             let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list_obj: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
             let list = list_obj.as_raw();
-            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let fence: ID3D12Fence = real::create_raw_fence(&dev).unwrap();
             let make_buf = |heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
                 let desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -9405,7 +9405,10 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
             // Execution #1 of closed list.
             write_upload(0x1122_3344);
             clear_readback();
-            queue.ExecuteCommandLists(&[Some(cl.clone())]);
+            {
+                let _list_guard = real::UnadoptGuard::new(list);
+                queue.ExecuteCommandLists(&[Some(cl.clone())]);
+            }
             queue.Signal(&fence, 1).unwrap();
             two_pass_submitted(queue.as_raw(), Some(&fence), 1, &[list]);
             while super::super::real::fence_completed(&fence) < 1 {
@@ -9423,7 +9426,10 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
             // Replay #2 of the SAME closed list without Reset.
             write_upload(0x5566_7788);
             clear_readback();
-            queue.ExecuteCommandLists(&[Some(cl)]);
+            {
+                let _list_guard = real::UnadoptGuard::new(list);
+                queue.ExecuteCommandLists(&[Some(cl)]);
+            }
             queue.Signal(&fence, 2).unwrap();
             two_pass_submitted(queue.as_raw(), Some(&fence), 2, &[list]);
             while super::super::real::fence_completed(&fence) < 2 {
