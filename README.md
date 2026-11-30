@@ -2,6 +2,16 @@
 > It is not the project's own port and nothing here is supported. What this branch adds, how to build it and
 > where it stands: [`linux/NEXT.md`](linux/NEXT.md). The safer branch with only what is known to work is
 > [`linux/stack`](../../tree/linux/stack) ([`linux/README.md`](linux/README.md)). Everything below is upstream's README.
+>
+> **Clone it with its submodules.** This branch builds its own vkd3d-proton from `third_party/vkd3d-proton`, which has
+> submodules of its own; without them `linux/build-vkd3d.sh` stops with "is empty" or a missing include folder.
+>
+> ```
+> git clone --recurse-submodules https://github.com/Royalflamejlh/xcl-linux
+> ```
+>
+> In a clone made without that flag: `git submodule update --init --recursive`. Run it again after a pull that moves
+> the submodule.
 
 <p align="center">
   <img src="assets/readme/banner.svg" width="100%" alt="XCL – console games you own, running natively on Windows: no CPU emulation, RDNA2 shaders recompiled to DXIL, Direct3D 12">
