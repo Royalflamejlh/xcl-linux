@@ -5,6 +5,10 @@
 //! process's working set grew by while it ran. Compiles of one process that run together divide
 //! that growth by what each was expected to take. A line an interrupted pass cut short is passed
 //! by, and of a name seen twice the larger memory and time count.
+//!
+//! A compile on record is expected to take what it took and a quarter more. One that is not is
+//! expected to take, for each byte of its DXIL, what the recorded compiles of its form (the
+//! name's extension) took for each of theirs, and a quarter more, once 16 of them are on record.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -20,6 +24,52 @@ pub(crate) struct Cost {
     pub(crate) dxil: u64,
     pub(crate) ms: u64,
     pub(crate) bytes: u64,
+}
+
+const MARGIN_PERCENT: u128 = 125;
+const FIT_LEAST: usize = 16;
+
+fn with_margin(bytes: u128) -> u64 {
+    (bytes * MARGIN_PERCENT / 100).min(u64::MAX as u128) as u64
+}
+
+fn form(name: &str) -> &str {
+    name.split_once('.').map_or("", |(_, form)| form)
+}
+
+pub(crate) struct Costs {
+    known: HashMap<String, Cost>,
+    /// bytes for each byte of DXIL, by form
+    fitted: HashMap<String, u64>,
+}
+
+impl Costs {
+    pub(crate) fn of(known: HashMap<String, Cost>) -> Costs {
+        let mut sums: HashMap<&str, (usize, u128, u128)> = HashMap::new();
+        for (name, cost) in &known {
+            let sum = sums.entry(form(name)).or_default();
+            *sum = (sum.0 + 1, sum.1 + cost.bytes as u128, sum.2 + cost.dxil as u128);
+        }
+        let fitted = sums.into_iter()
+            .filter(|(_, (count, _, dxil))| *count >= FIT_LEAST && *dxil != 0)
+            .map(|(form, (_, bytes, dxil))| (form.to_string(), (bytes / dxil) as u64))
+            .collect();
+        Costs { known, fitted }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.known.len()
+    }
+
+    /// The bytes the compile of `name` is expected to take and whether a record says so; with
+    /// `fit`, one without a record from those of its form. None: nothing is known.
+    pub(crate) fn expected(&self, name: &str, dxil: usize, fit: bool) -> Option<(u64, bool)> {
+        if let Some(cost) = self.known.get(name) {
+            return Some((with_margin(cost.bytes as u128), true));
+        }
+        let per_byte = self.fitted.get(form(name)).filter(|_| fit)?;
+        Some((with_margin(dxil as u128 * *per_byte as u128), false))
+    }
 }
 
 pub(crate) fn path() -> PathBuf {
@@ -177,6 +227,33 @@ mod tests {
     fn a_name_seen_twice_keeps_the_larger_memory_and_time() {
         let text = [line("a.pso", A), line("a.pso", Cost { ms: 100, bytes: 9 << 20, ..A }), line("a.pso", Cost { ms: 900, bytes: 1, ..A })].concat();
         assert_eq!(parse(&text)["a.pso"], Cost { dxil: 4096, ms: 900, bytes: 9 << 20 });
+    }
+
+    #[test]
+    fn a_recorded_compile_is_expected_to_take_what_it_took_and_a_quarter() {
+        let costs = Costs::of(parse(&line("a.pso", Cost { dxil: 10, ms: 5, bytes: 4000 })));
+        assert_eq!(costs.expected("a.pso", 10, true), Some((5000, true)));
+        assert_eq!(costs.expected("a.pso", 10, false), Some((5000, true)));
+        assert_eq!(costs.expected("b.pso", 10, true), None, "one record fits no factor");
+    }
+
+    #[test]
+    fn a_compile_without_a_record_takes_the_factor_of_its_form_from_16_records() {
+        let mut text = String::new();
+        for i in 0..16 {
+            text += &line(&format!("{i}.pso"), Cost { dxil: 100, ms: 1, bytes: 100 * (i % 2 * 200 + 300) });
+            text += &line(&format!("{i}.chain.pso"), Cost { dxil: 100, ms: 1, bytes: 800 });
+        }
+        for i in 0..15 {
+            text += &line(&format!("{i}.indirect.pso"), Cost { dxil: 100, ms: 1, bytes: 800 });
+        }
+        let costs = Costs::of(parse(&text));
+        assert_eq!(costs.len(), 47);
+        assert_eq!(costs.expected("new.pso", 1000, true), Some((500_000, false)), "400 for each byte, and a quarter");
+        assert_eq!(costs.expected("new.chain.pso", 1000, true), Some((10_000, false)));
+        assert_eq!(costs.expected("new.indirect.pso", 1000, true), None, "15 records");
+        assert_eq!(costs.expected("new.pso", 1000, false), None);
+        assert_eq!(costs.expected("new.pso", usize::MAX, true).unwrap().0, u64::MAX);
     }
 
     #[test]
