@@ -72,6 +72,13 @@ impl Costs {
     }
 }
 
+/// The compile a free worker takes of those waiting, each expected to take one of `costs`, with
+/// `left` of the budget: the largest that fits, else the smallest.
+pub(crate) fn pick(costs: &[u64], left: u64) -> Option<usize> {
+    let all = 0..costs.len();
+    all.clone().filter(|&i| costs[i] <= left).max_by_key(|&i| costs[i]).or_else(|| all.min_by_key(|&i| costs[i]))
+}
+
 pub(crate) fn path() -> PathBuf {
     crate::gpu::recomp::dxc::cache_dir().join("compile-costs.txt")
 }
@@ -254,6 +261,52 @@ mod tests {
         assert_eq!(costs.expected("new.indirect.pso", 1000, true), None, "15 records");
         assert_eq!(costs.expected("new.pso", 1000, false), None);
         assert_eq!(costs.expected("new.pso", usize::MAX, true).unwrap().0, u64::MAX);
+    }
+
+    /// The order compiles start in when each takes its cost in time, and the idle workers
+    /// each time one had to wait with something that fit.
+    fn packed(costs: &[u64], budget: u64, workers: usize) -> (Vec<u64>, usize) {
+        let mut waiting = costs.to_vec();
+        let mut running: Vec<(u64, u64)> = Vec::new();
+        let (mut now, mut order, mut idle_with_a_fit) = (0, Vec::new(), 0);
+        while !waiting.is_empty() || !running.is_empty() {
+            while running.len() < workers {
+                let left = budget.saturating_sub(running.iter().map(|r| r.1).sum());
+                let Some(i) = pick(&waiting, left).filter(|&i| waiting[i] <= left || running.is_empty()) else { break };
+                let cost = waiting.swap_remove(i);
+                assert!(cost <= left || running.is_empty(), "over the budget only alone");
+                running.push((now + cost, cost));
+                order.push(cost);
+            }
+            let left = budget.saturating_sub(running.iter().map(|r| r.1).sum());
+            if running.len() < workers && waiting.iter().any(|&cost| cost <= left) {
+                idle_with_a_fit += workers - running.len();
+            }
+            now = running.iter().map(|r| r.0).min().unwrap();
+            running.retain(|r| r.0 != now);
+        }
+        (order, idle_with_a_fit)
+    }
+
+    #[test]
+    fn the_largest_that_fits_starts_first_and_no_worker_is_idle_while_one_fits() {
+        assert_eq!(pick(&[], 10), None);
+        assert_eq!(pick(&[3, 9, 5], 6), Some(2));
+        assert_eq!(pick(&[3, 9, 5], 2), Some(0), "nothing fits: the smallest");
+        let costs = [1, 60, 2, 45, 30, 3, 80, 1, 25, 2, 500, 4];
+        let (order, idle_with_a_fit) = packed(&costs, 100, 4);
+        assert_eq!(order[..4], [80, 4, 3, 2], "the largest, and the small ones around it");
+        assert_eq!(idle_with_a_fit, 0);
+        assert_eq!(*order.last().unwrap(), 500, "the one over the whole budget runs last, alone");
+        let mut all = order.clone();
+        all.sort_unstable();
+        let mut expected = costs.to_vec();
+        expected.sort_unstable();
+        assert_eq!(all, expected);
+        for (budget, workers) in [(1, 1), (50, 2), (100, 16), (10_000, 3)] {
+            let (order, idle_with_a_fit) = packed(&costs, budget, workers);
+            assert_eq!((order.len(), idle_with_a_fit), (costs.len(), 0), "budget {budget}, {workers} workers");
+        }
     }
 
     #[test]

@@ -20,7 +20,9 @@
 //! What each compile took is recorded (`compile_costs`), and a compile is expected to take what
 //! the record says in place of the fixed number for each byte, unless
 //! `XCL_COMPILE_BYTES_PER_DXIL_BYTE` is set, which then counts for those not on record.
-//! `XCL_COMPILE_SCHED=0`: nothing is recorded or read.
+//! The preparation's builders take the largest waiting program whose compile fits what is left
+//! of the budget (`compile_costs::pick`). `XCL_COMPILE_SCHED=0`: nothing is recorded or read,
+//! and the programs are built in the order they are translated.
 
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -117,6 +119,12 @@ impl Budget {
         let s = self.state.lock().unwrap();
         (s.waited, s.longest)
     }
+
+    fn room(&self) -> (u64, bool) {
+        let s = self.state.lock().unwrap();
+        let left = if self.bytes == 0 { u64::MAX } else { (self.bytes as u128).saturating_sub(s.used) as u64 };
+        (left, s.running == 0)
+    }
 }
 
 const ENTRY: usize = 16;
@@ -175,6 +183,11 @@ impl Holders<'_> {
 
     fn release(&mut self, i: usize) {
         self.put(i, 0, 0, 0);
+    }
+
+    fn room(&self, budget: u64) -> (u64, bool) {
+        let running = || (0..self.len()).map(|i| self.get(i)).filter(|e| e.1 == RUNS);
+        ((budget as u128).saturating_sub(running().map(|e| e.2 as u128).sum()) as u64, running().next().is_none())
     }
 
     /// The entries of processes that are gone are free again.
@@ -321,10 +334,8 @@ pub(crate) const WORKERS: &str = "XCL_COMPILE_BUDGET_WORKERS";
 /// The name of the budget a preparation's worker processes share (`shared_name`), from their parent.
 pub(crate) const SHARED: &str = "XCL_COMPILE_BUDGET_SHARED";
 
-/// The budget takes a driver compile of `dxil_bytes`, after waiting for room with `waits`; its
-/// cost is recorded under `name`, its driver blob's.
-pub(crate) fn enter(name: Option<&str>, dxil_bytes: usize, waits: bool) -> Entered {
-    let (budget, per_byte, costs) = BUDGET.get_or_init(|| {
+fn budget() -> &'static (Process, Option<u64>, Option<crate::compile_costs::Costs>) {
+    BUDGET.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
         let set = var("XCL_COMPILE_BUDGET_MB");
         let per_byte = per_byte_of(var("XCL_COMPILE_BYTES_PER_DXIL_BYTE").as_deref());
@@ -357,10 +368,29 @@ pub(crate) fn enter(name: Option<&str>, dxil_bytes: usize, waits: bool) -> Enter
             }
         };
         (budget, per_byte, costs)
-    });
+    })
+}
+
+/// The bytes the driver compile of `dxil_bytes` under `name`, its driver blob's, is expected to take.
+pub(crate) fn expected(name: Option<&str>, dxil_bytes: usize) -> u64 {
+    let (_, per_byte, costs) = budget();
     let known = costs.as_ref().zip(name).and_then(|(costs, name)| costs.expected(name, dxil_bytes, per_byte.is_none()));
-    let cost = known.map_or_else(|| estimate(dxil_bytes, per_byte.unwrap_or(PER_BYTE)), |(bytes, _)| bytes.max(LEAST_ESTIMATE));
-    let admitted = match budget {
+    known.map_or_else(|| estimate(dxil_bytes, per_byte.unwrap_or(PER_BYTE)), |(bytes, _)| bytes.max(LEAST_ESTIMATE))
+}
+
+/// What is left of the budget beside the compiles that run, and whether none runs.
+pub(crate) fn room() -> (u64, bool) {
+    match &budget().0 {
+        Process::Own(budget) => budget.room(),
+        Process::Shared(shared) => shared.locked(|holders| holders.room(shared.bytes)),
+    }
+}
+
+/// The budget takes a driver compile of `dxil_bytes`, after waiting for room with `waits`; its
+/// cost is recorded under `name`, its driver blob's.
+pub(crate) fn enter(name: Option<&str>, dxil_bytes: usize, waits: bool) -> Entered {
+    let cost = expected(name, dxil_bytes);
+    let admitted = match &budget().0 {
         Process::Own(budget) => budget.enter(cost, waits),
         Process::Shared(shared) => Admitted::Shared(shared, shared.enter(cost, waits)),
     };
@@ -471,6 +501,7 @@ mod tests {
         let _full = budget.enter(100, true);
         let title = budget.enter(50, false);
         assert_eq!(budget.state.lock().unwrap().used, 150);
+        assert_eq!(budget.room(), (0, false));
         drop(title);
         assert_eq!(budget.state.lock().unwrap().used, 100);
     }
@@ -503,6 +534,11 @@ mod tests {
         assert!(holders.start(c, 100));
         assert!(holders.claim(5, 1).is_some() && holders.claim(6, 1).is_some());
         assert!(holders.claim(7, 1).is_none(), "every entry is taken");
+        assert_eq!(holders.room(100), (0, false), "b and c run; those that wait take nothing");
+        holders.release(b);
+        assert_eq!(holders.room(100), (60, false));
+        holders.release(c);
+        assert_eq!(holders.room(100), (100, true));
     }
 
     #[test]

@@ -2849,6 +2849,15 @@ impl Pipelines {
         Ok(())
     }
 
+    /// The bytes the budget expects the driver compile of `program` to take; 0: its blob is on disk.
+    fn whole_cost(&self, program: &recomp::pso::Compiled) -> u64 {
+        if self.whole_blob_path(&program.dxil, &program.samplers).is_some_and(|p| p.is_file()) {
+            return 0;
+        }
+        let name = crate::hle::d3d12x::real::driver_cache::name_for_root(&program.dxil, 0, false, &program.samplers);
+        crate::compile_budget::expected(Some(&name), program.dxil.len())
+    }
+
     /// Where `make_required` keeps the driver blob of `dxil` under the ABI root: the blob the
     /// runtime's `CachedWhole` loads for a split program.
     fn whole_blob_path(&self, dxil: &[u8], samplers: &[recomp::pso::StaticSampler]) -> Option<PathBuf> {
@@ -3497,6 +3506,65 @@ fn make_pipelines(pipelines: &Pipelines, mut jobs: Vec<PipelineJob>) {
     crate::compile_budget::log_summary();
 }
 
+/// Translated compute programs waiting for a builder, each with the bytes its driver compile is
+/// expected to take (0: its blob is on disk), and the translators still at work. A builder takes
+/// the one `compile_costs::pick` gives it, once that fits the compile budget or nothing runs.
+struct JobPool<T> {
+    state: Mutex<(Vec<(u64, T)>, usize)>,
+    changed: Condvar,
+}
+
+struct Translator<'a, T>(&'a JobPool<T>);
+
+impl<T> Drop for Translator<'_, T> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).1 -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+impl<T> JobPool<T> {
+    /// programs a translator may be ahead of the builders
+    const MOST: usize = 64;
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+
+    fn new() -> Self {
+        JobPool { state: Mutex::new((Vec::new(), 0)), changed: Condvar::new() }
+    }
+
+    fn translator(&self) -> Translator<'_, T> {
+        self.state.lock().unwrap().1 += 1;
+        Translator(self)
+    }
+
+    fn put(&self, cost: u64, job: T) {
+        let mut s = self.state.lock().unwrap();
+        while s.0.len() >= Self::MOST {
+            s = self.changed.wait(s).unwrap();
+        }
+        s.0.push((cost, job));
+        self.changed.notify_all();
+    }
+
+    /// None: nothing waits and no translator is left. `room`: `compile_budget::room`.
+    fn take(&self, room: impl Fn() -> (u64, bool)) -> Option<T> {
+        let mut s = self.state.lock().unwrap();
+        loop {
+            let costs: Vec<u64> = s.0.iter().map(|job| job.0).collect();
+            let (left, idle) = room();
+            match crate::compile_costs::pick(&costs, left) {
+                Some(i) if costs[i] <= left || idle => {
+                    let job = s.0.swap_remove(i).1;
+                    self.changed.notify_all();
+                    return Some(job);
+                }
+                None if s.1 == 0 => return None,
+                _ => s = self.changed.wait_timeout(s, Self::LOOK).unwrap().0,
+            }
+        }
+    }
+}
+
 fn run_pipeline_jobs<T: Send>(jobs: Vec<T>, workers: usize, build: impl Fn(&T) + Sync) {
     let workers = workers.min(jobs.len());
     let jobs = Mutex::new(jobs.into_iter());
@@ -3523,6 +3591,31 @@ mod pipeline_selection_tests {
             prewarm_indirect: false,
             compiled: recomp::pso::Compiled { dispatch_chain: None, dispatch_remap: None, dxil: vec![0; bytes], samplers: Vec::new() },
         }
+    }
+
+    #[test]
+    fn a_builder_takes_the_largest_program_that_fits_and_one_over_the_budget_when_nothing_runs() {
+        let pool = JobPool::new();
+        let translator = pool.translator();
+        for cost in [30, 500, 0, 70] {
+            pool.put(cost, cost);
+        }
+        assert_eq!(pool.take(|| (100, true)), Some(70));
+        assert_eq!(pool.take(|| (30, false)), Some(30));
+        assert_eq!(pool.take(|| (0, false)), Some(0), "a blob on disk needs no room");
+        let running = AtomicUsize::new(1);
+        std::thread::scope(|s| {
+            let big = s.spawn(|| pool.take(|| (0, running.load(Ordering::Acquire) == 0)));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            assert!(!big.is_finished(), "not beside a running compile");
+            running.store(0, Ordering::Release);
+            assert_eq!(big.join().unwrap(), Some(500));
+            let last = s.spawn(|| pool.take(|| (100, true)));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            assert!(!last.is_finished(), "a translator may still bring one");
+            drop(translator);
+            assert_eq!(last.join().unwrap(), None);
+        });
     }
 
     #[test]
@@ -4687,11 +4780,34 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
         if windows & recomp::HEAP_WINDOWS != 0 { " from the descriptor heap" } else { "" },
         if split { ", split wave64 for a GPU with 32-lane waves" } else { "" }
     );
+    let record_done = || {
+        let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(p) = startup { p.done.fetch_add(1, Ordering::Relaxed); }
+        if d % every == 0 { eprintln!("  {d}/{n} ({:.0} s)", t0.elapsed().as_secs_f64()); }
+    };
+    let pool = pipelines.filter(|_| mandatory && crate::compile_budget::scheduled()).map(|p| (p, JobPool::new()));
     std::thread::scope(|s| {
-        for k in 0..threads {
+        let translators: Vec<_> = (0..threads).map(|_| pool.as_ref().map(|(_, pool)| pool.translator())).collect();
+        if let Some((p, pool)) = &pool {
+            for k in 0..p.most {
+                worker_thread(format!("xcl-pipeline-{k}")).spawn_scoped(s, || {
+                    while let Some((name, program, prewarm_indirect)) = pool.take(crate::compile_budget::room) {
+                        if startup.is_some_and(|p| p.cancel.load(Ordering::Relaxed)) { continue; }
+                        let program: recomp::pso::Compiled = program;
+                        if let Err(e) = p.prepare_compiled_compute(&program, prewarm_indirect) {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            let mut logs = errors.lock().unwrap();
+                            if logs.len() < 10 { logs.push(format!("{name}: {e}")); }
+                        }
+                        record_done();
+                    }
+                }).expect("a pipeline thread");
+            }
+        }
+        for (k, translator) in translators.into_iter().enumerate() {
             // translation and `--pipelines`' driver builds run here: the stack of the runtime's
             // pipeline workers, not a default thread's
-            worker_thread(format!("xcl-precompile-{k}")).spawn_scoped(s, || loop {
+            worker_thread(format!("xcl-precompile-{k}")).spawn_scoped(s, || { let _translator = translator; loop {
                 // (a test checks that each of these threads has the workers' stack and its name)
                 #[cfg(test)]
                 worker_stack_tests::note_precompile_thread();
@@ -4703,11 +4819,6 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                 if slice.is_some_and(|(part, count)| i % count != part) {
                     continue;
                 }
-                let record_done = || {
-                    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if let Some(p) = startup { p.done.fetch_add(1, Ordering::Relaxed); }
-                    if d % every == 0 { eprintln!("  {d}/{n} ({:.0} s)", t0.elapsed().as_secs_f64()); }
-                };
                 if pack_proof.as_ref().is_some_and(|p| p.covered(i)) {
                     record_done();
                     continue;
@@ -4765,6 +4876,11 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                         Ok(c) => {
                             if let Some(p) = pipelines {
                                 let prewarm_indirect = indirect.is_some_and(|i| used_indirect_split(&blob, i));
+                                if let Some((p, pool)) = &pool {
+                                    pool.put(p.whole_cost(&c), (name, c, prewarm_indirect));
+                                    compiled.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
                                 if mandatory {
                                     if let Err(e) = p.prepare_compiled_compute(&c, prewarm_indirect) {
                                         failed.fetch_add(1, Ordering::Relaxed);
@@ -4802,6 +4918,11 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                     match recomp::pso::console_mesh_cs_in(&blob, split, windows) {
                         Ok(c) => {
                             if let Some(p) = pipelines {
+                                if let Some((p, pool)) = &pool {
+                                    pool.put(p.whole_cost(&c), (name, c, false));
+                                    compiled.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
                                 if mandatory {
                                     if let Err(e) = p.prepare_compiled_compute(&c, false) {
                                         failed.fetch_add(1, Ordering::Relaxed);
@@ -4895,7 +5016,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                 }
                 if let Some(proof) = &pack_proof { proof.record(i, stage_outputs); }
                 record_done();
-            }).expect("a precompile thread");
+            }}).expect("a precompile thread");
         }
     });
     if !geometry_pairs.is_empty() {
