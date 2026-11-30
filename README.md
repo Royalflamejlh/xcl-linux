@@ -1,3 +1,8 @@
+> **xcl-linux** is an unofficial test branch of [XCL](https://github.com/xcl-dev/xcl) for Linux (Wine + vkd3d-proton).
+> It is not the project's own port and nothing here is supported. What this branch adds, how to build it and
+> where it stands: [`linux/NEXT.md`](linux/NEXT.md). The safer branch with only what is known to work is
+> [`linux/stack`](../../tree/linux/stack) ([`linux/README.md`](linux/README.md)). Everything below is upstream's README.
+
 <p align="center">
   <img src="assets/readme/banner.svg" width="100%" alt="XCL – console games you own, running natively on Windows: no CPU emulation, RDNA2 shaders recompiled to DXIL, Direct3D 12">
 </p>
