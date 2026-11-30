@@ -955,6 +955,9 @@ struct ListState {
     own_alloc: Option<ID3D12CommandAllocator>,
     /// depth buffers whose depth plane and twin hold the same on this recording (`depth_uav::plan_barriers`)
     depth_in_step: Vec<u64>,
+    /// depth buffers the title has in UNORDERED_ACCESS whose draws this recording follows
+    /// (`depth_uav::before_work`)
+    depth_owed: super::depth_uav::Owed,
 }
 
 /// A `Dispatch` or a dispatching `ExecuteIndirect` put off to the submit, with its arguments.
@@ -6031,6 +6034,35 @@ pub(super) unsafe extern "system" fn set_depth_bias_x(
     }
 }
 
+/// Before a draw (`draw`: its depth target the one bound) or a dispatch on `list`: the copies
+/// between depth planes and their twins that the buffers the title has in UNORDERED_ACCESS need
+/// first (`depth_uav::before_work`). Copies and barriers only: nothing bound on the list changes.
+pub(super) unsafe fn depth_twins_before_work(list: *mut c_void, draw: bool) {
+    if !super::depth_uav::any_live() {
+        return;
+    }
+    let (mut owed, dsv) = {
+        let mut g = LISTS.lock().unwrap();
+        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else { return };
+        if s.list_type != Some(D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            return;
+        }
+        (std::mem::take(&mut s.depth_owed), if draw { s.bindings.render_targets.as_ref().and_then(|rt| rt.dsv) } else { None })
+    };
+    let copies = super::depth_uav::before_work(&mut owed, dsv);
+    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+        s.depth_owed = owed;
+    }
+    for c in copies {
+        plane_copies_on(list, std::slice::from_ref(&c.copy), c.to_twin);
+        // (into the plane: it is left in COPY_DEST there, back where the title has it)
+        if !c.to_twin {
+            let tr = [0, 0, c.copy.depth as u32, (c.copy.depth as u64 >> 32) as u32, c.copy.sub, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32, super::depth_uav::PARK, 0];
+            pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(list, PC_RESOURCE_BARRIER)(list, 1, &tr);
+        }
+    }
+}
+
 /// Apply a pending fallback `RSSetDepthBiasX` override before a draw call on `list`.
 pub(super) unsafe fn prepare_draw(list: *mut c_void) {
     if !DEPTH_BIAS_USED.load(Ordering::Acquire) {
@@ -6721,6 +6753,7 @@ unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
         s.pred_in_state = false;
         s.bindings = Bindings::default();
         s.depth_in_step.clear();
+        s.depth_owed = Default::default();
         (s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE), old_generations)
     };
     drop(old_generations);
@@ -6846,6 +6879,7 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
         let plan = super::depth_uav::plan_barriers(&mut out, direct, &mut in_step);
         if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
             s.depth_in_step = in_step;
+            s.depth_owed.apply(&plan);
         }
         plan
     });
@@ -7628,6 +7662,8 @@ unsafe fn clear_uav(this: *mut c_void, slot: usize, gpu: u64, cpu: u64, res: usi
         }
     };
     let Some(res) = uav_clear_resource(res, gpu_slot) else { return refused() };
+    // (a clear of a depth twin writes it)
+    depth_twins_before_work(this, false);
     pc::<unsafe extern "system" fn(*mut c_void, u64, u64, usize, *const c_void, u32, *const windows::Win32::Foundation::RECT)>(this, slot)(this, gpu, cpu, res, values, n, rects)
 }
 

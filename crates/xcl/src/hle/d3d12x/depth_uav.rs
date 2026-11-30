@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::core::Interface;
@@ -84,7 +84,21 @@ struct Cell {
     /// the same for the stencil plane's twin: the last transition into UNORDERED_ACCESS copied
     /// the plane into it, so it holds the plane and what shaders wrote since (`plan_barriers`)
     stencil_entered: AtomicBool,
+    /// the number of the stretch the title has had the buffer in UNORDERED_ACCESS since a
+    /// transition of all of it that put the depth twin in step (0: none): draws that test against
+    /// the buffer then are watched (`before_work`)
+    live: AtomicU64,
+    /// which of the depth plane and its twin holds what was written last in that stretch (`Side`)
+    side: AtomicU8,
     inner: Mutex<Inner>,
+}
+
+impl Drop for Cell {
+    fn drop(&mut self) {
+        if *self.live.get_mut() != 0 {
+            LIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -128,7 +142,6 @@ struct Object {
 }
 
 #[derive(Clone)]
-#[allow(dead_code)] // (read once DSV binds are followed)
 struct Dsv {
     res: usize,
     /// D3D12_DSV_FLAGS of the view: 1 read-only depth, 2 read-only stencil
@@ -161,6 +174,14 @@ static CELL_IDS: AtomicU64 = AtomicU64::new(1);
 static TO_TWIN: AtomicU64 = AtomicU64::new(0);
 static TO_PLANE: AtomicU64 = AtomicU64::new(0);
 static IN_STEP: AtomicU64 = AtomicU64::new(0);
+/// Cells with a `live` stretch, and the stretches numbered.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static STRETCHES: AtomicU64 = AtomicU64::new(1);
+/// Copies made before draws and dispatches inside such a stretch (`before_work`): [into the
+/// twin, into the plane]; copies out of UNORDERED_ACCESS not made because a draw's depth test
+/// left the plane the newer side.
+static WORK_COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PLANE_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a twin is alive: the gate of the paths that record.
 pub(super) fn any() -> bool {
@@ -205,7 +226,7 @@ fn register(res: usize, x: &[u8; 0x38], at: Option<usize>, pc_state: u32) -> boo
     let cells = g.get_or_insert_with(HashMap::new);
     let cell = cells
         .entry(key)
-        .or_insert_with(|| Arc::new(Cell { key, id: CELL_IDS.fetch_add(1, Ordering::Relaxed), console_format: u32_at(x, 0x20), twinned: AtomicBool::new(false), entered: AtomicBool::new(false), stencil_entered: AtomicBool::new(false), inner: Mutex::new(Inner::default()) }))
+        .or_insert_with(|| Arc::new(Cell { key, id: CELL_IDS.fetch_add(1, Ordering::Relaxed), console_format: u32_at(x, 0x20), twinned: AtomicBool::new(false), entered: AtomicBool::new(false), stencil_entered: AtomicBool::new(false), live: AtomicU64::new(0), side: AtomicU8::new(Side::Both as u8), inner: Mutex::new(Inner::default()) }))
         .clone();
     {
         let mut inner = cell.inner.lock().unwrap();
@@ -458,6 +479,10 @@ pub(super) struct Plan {
     /// after them: depth planes into twins (the buffer rests in PARK; the twin
     /// UNORDERED_ACCESS → COPY_DEST and back)
     pub to_twin: Vec<PlaneCopy>,
+    /// buffers whose `live` stretch these barriers began: the list follows them (`Owed::apply`)
+    pub live: Vec<Acting>,
+    /// Cells whose stretch these barriers ended
+    pub settled: Vec<u64>,
 }
 
 /// Whether the depth plane of `o`'s buffer can have a twin: a D32, D16 or D32S8 buffer, and the
@@ -579,9 +604,18 @@ fn plan_with(barriers: &mut Vec<[u32; 8]>, direct: bool, in_step: &mut Vec<u64>,
         if leaving {
             before = PARK;
             // (a twin whose last way in was not copied holds something else than the plane: not
-            // copied back – what the shaders wrote into it is lost, as without a twin)
+            // copied back – what the shaders wrote into it is lost, as without a twin; nor one
+            // whose plane draws tested and wrote since the twin was last copied into it there,
+            // `before_work`: the plane holds the newer depth)
+            let plane_newer = o.cell.live.load(Ordering::Relaxed) != 0 && Side::of(&o.cell) == Side::Plane;
             let t = (direct && !subs.is_empty()).then(|| twin_if_made(&o)).flatten();
-            if let Some((t, k)) = t.filter(|_| entered.load(Ordering::Relaxed)) {
+            if plane_newer && t.is_some() {
+                let c = PLANE_KEPT.fetch_add(1, Ordering::Relaxed) + 1;
+                if c <= 4 || c.is_power_of_two() {
+                    crate::xlog_info!("D3D12.X: depth UAV twin: the title moves depth buffer {res:#x} out of UNORDERED_ACCESS into state {after:#x} after draws tested against its plane: the twin is not copied into it ({c} such transitions so far)");
+                }
+            }
+            if let Some((t, k)) = t.filter(|_| entered.load(Ordering::Relaxed) && !plane_newer) {
                 before = COPY_DEST;
                 let c = TO_PLANE.fetch_add(1, Ordering::Relaxed) + 1;
                 if c <= 4 || c.is_power_of_two() {
@@ -595,9 +629,19 @@ fn plan_with(barriers: &mut Vec<[u32; 8]>, direct: bool, in_step: &mut Vec<u64>,
             if writes(after) {
                 in_step.retain(|&c| c != id);
             }
+            if end_stretch(&o.cell) {
+                plan.settled.push(id);
+                // (the plane holds the newer depth of every subresource – the copies before draws
+                // are whole: the twin is not copied over what is left of it in UNORDERED_ACCESS
+                // either when that leaves)
+                if plane_newer {
+                    entered.store(false, Ordering::Relaxed);
+                }
+            }
         }
         if entering {
             after = PARK;
+            let whole = direct && sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && !subs.is_empty();
             if !direct {
                 entered.store(false, Ordering::Relaxed);
             } else if !subs.is_empty() {
@@ -621,6 +665,14 @@ fn plan_with(barriers: &mut Vec<[u32; 8]>, direct: bool, in_step: &mut Vec<u64>,
                 } else {
                     entered.store(false, Ordering::Relaxed);
                 }
+            }
+            // all of a buffer whose twin now holds its depth plane, on a DIRECT list: a stretch
+            // whose draws that test against the buffer are watched (`before_work`)
+            if whole && entered.load(Ordering::Relaxed) {
+                let stretch = begin_stretch(&o.cell);
+                plan.live.push(Acting { id, stretch, cell: Arc::downgrade(&o.cell), res });
+            } else if end_stretch(&o.cell) {
+                plan.settled.push(id);
             }
         }
         (b[5], b[6]) = (before, after);
@@ -686,6 +738,177 @@ unsafe fn make_through(dev: *mut c_void, key: &Key) -> Option<ID3D12Resource> {
 /// The depth twin of `o`'s buffer when it has one, and its number.
 fn twin_if_made(o: &Object) -> Option<(ID3D12Resource, u64)> {
     o.cell.inner.lock().unwrap().twins[0].as_ref().map(|t| (t.res.clone(), t.n))
+}
+
+// ---------------------------------------------------------------------------------------
+// Draws that test against a buffer the title has in UNORDERED_ACCESS
+//
+// The twin is copied into the plane where the title moves the buffer out of UNORDERED_ACCESS.
+// A draw that tests against the buffer before that – with no transition in between, the title
+// leaving it in UNORDERED_ACCESS – tested the plane as it was before the shaders wrote the twin.
+// (VIctory-Neo, https://github.com/KyleS98/VIctory-Neo, GPL-3.0-or-later, 7da5c9d "the depth
+// image a pixel program wrote is brought up to date before the draws that test against it":
+// the title marks a mirror's pixels with a pixel program writing the depth of the mirror's view
+// through unordered access, then draws that view against it in the same list; with the copy
+// left for later the mirror showed the sky.) Here, in such a stretch, the list that began it
+// follows which side was written last and copies it into the other before the work that uses
+// that one: the twin into the plane before a draw whose depth target names the buffer, the plane
+// into the twin before any other draw or dispatch (it may write the twin: XCL does not see which
+// views a translated shader reaches). Both are copies of whole planes between resources in
+// states XCL knows (the buffer rests in PARK, the twin in UNORDERED_ACCESS): nothing bound on
+// the list changes. A D24S8 buffer's depth plane has no twin: its stretches are not followed.
+// ---------------------------------------------------------------------------------------
+
+/// The stretch of `cell` in UNORDERED_ACCESS begins; its number. The two sides hold the same.
+fn begin_stretch(cell: &Cell) -> u64 {
+    let n = STRETCHES.fetch_add(1, Ordering::Relaxed);
+    cell.side.store(Side::Both as u8, Ordering::Relaxed);
+    if cell.live.swap(n, Ordering::Relaxed) == 0 {
+        LIVE.fetch_add(1, Ordering::Relaxed);
+    }
+    n
+}
+
+/// The stretch of `cell` ends; false: it had none.
+fn end_stretch(cell: &Cell) -> bool {
+    let had = cell.live.swap(0, Ordering::Relaxed) != 0;
+    if had {
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+    had
+}
+
+/// Whether a buffer is in a `live` stretch: the gate of the draw and dispatch hooks.
+pub(super) fn any_live() -> bool {
+    LIVE.load(Ordering::Relaxed) != 0
+}
+
+/// Which of a depth plane and its twin holds what was written last in a `live` stretch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum Side {
+    /// the same (the twin was copied from the plane, or the other way)
+    Both = 0,
+    /// shaders may have written the twin since
+    Twin = 1,
+    /// a draw tested against the plane, and may have written it
+    Plane = 2,
+}
+
+impl Side {
+    fn of(cell: &Cell) -> Side {
+        match cell.side.load(Ordering::Relaxed) {
+            1 => Side::Twin,
+            2 => Side::Plane,
+            _ => Side::Both,
+        }
+    }
+}
+
+/// What a draw or dispatch does with a buffer in a `live` stretch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Use {
+    /// tests against its plane (its depth target names the buffer); `write`: the view does not
+    /// make the depth read only
+    Depth { write: bool },
+    /// anything else: it may write the twin through a UAV
+    Shader,
+}
+
+/// The copy a use `u` of a buffer whose newer side is `side` needs first (Some(true): the plane
+/// into the twin, Some(false): the twin into the plane), and the newer side after it.
+fn step(side: Side, u: Use) -> (Option<bool>, Side) {
+    match u {
+        // (a read-only depth target leaves the two as they were after the copy)
+        Use::Depth { write } => ((side == Side::Twin).then_some(false), if write || side == Side::Plane { Side::Plane } else { Side::Both }),
+        Use::Shader => ((side == Side::Plane).then_some(true), Side::Twin),
+    }
+}
+
+/// A buffer a list follows in its `live` stretch.
+#[derive(Clone)]
+pub(super) struct Acting {
+    id: u64,
+    stretch: u64,
+    cell: Weak<Cell>,
+    /// the object the title's transition named
+    res: usize,
+}
+
+/// The buffers a list follows in their `live` stretches (`before_work`). It is the list's, and
+/// goes with its recording.
+#[derive(Default)]
+pub(super) struct Owed(Vec<Acting>);
+
+impl Owed {
+    /// The buffers whose stretches `plan`'s barriers began are followed, those they ended not.
+    pub(super) fn apply(&mut self, plan: &Plan) {
+        if plan.live.is_empty() && plan.settled.is_empty() {
+            return;
+        }
+        self.0.retain(|a| !plan.settled.contains(&a.id) && !plan.live.iter().any(|l| l.id == a.id));
+        self.0.extend(plan.live.iter().cloned());
+    }
+}
+
+/// A copy to record before a draw or dispatch (`before_work`): of the plane into the twin
+/// (`to_twin`) or of the twin into the plane, all the plane's subresources.
+pub(super) struct WorkCopy {
+    pub copy: PlaneCopy,
+    pub to_twin: bool,
+}
+
+/// All of the depth plane of `res` (an object of `cell`) and its twin, and the twin's number.
+fn whole_copy(cell: &Cell, res: usize) -> Option<(PlaneCopy, u64)> {
+    let (twin, k) = cell.inner.lock().unwrap().twins[0].as_ref().map(|t| (t.res.clone(), t.n))?;
+    let n = cell.key.mips.max(1) as u32 * cell.key.array.max(1) as u32;
+    Some((PlaneCopy { depth: res, sub: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, subs: (0..n).collect(), twin }, k))
+}
+
+/// A draw whose depth target is the DSV at `dsv` (None: none, or a dispatch) is about to be
+/// recorded on a DIRECT list that follows the buffers `owed`: the copies to record before it,
+/// so that the side each buffer's use reads holds what was written last. A depth target of a
+/// buffer in a stretch the list does not follow yet (begun on another list) is followed from
+/// here on.
+pub(super) fn before_work(owed: &mut Owed, dsv: Option<usize>) -> Vec<WorkCopy> {
+    let tested = dsv.filter(|_| DSV_ENTRIES.load(Ordering::Relaxed) != 0).and_then(|h| DSVS.get(h)).and_then(|d| Some((d.res, d.flags, d.cell.upgrade()?)));
+    if let Some((res, _, cell)) = &tested {
+        let stretch = cell.live.load(Ordering::Relaxed);
+        if stretch != 0 && !owed.0.iter().any(|a| a.id == cell.id) {
+            owed.0.push(Acting { id: cell.id, stretch, cell: Arc::downgrade(cell), res: *res });
+        }
+    }
+    let mut out = Vec::new();
+    owed.0.retain(|a| {
+        let Some(cell) = a.cell.upgrade() else { return false };
+        if cell.live.load(Ordering::Relaxed) != a.stretch {
+            return false;
+        }
+        // (the copies name the object the list knows in PARK: another object of the buffer, a
+        // DSV's, may be in another PC state)
+        let target = a.res;
+        let u = match &tested {
+            Some((_, flags, c)) if Arc::ptr_eq(c, &cell) => Use::Depth { write: flags & 1 == 0 },
+            _ => Use::Shader,
+        };
+        let (copy, side) = step(Side::of(&cell), u);
+        if let Some(to_twin) = copy {
+            // (no twin: the side stays as it was)
+            let Some((c, k)) = whole_copy(&cell, target) else { return true };
+            let n = WORK_COPIES[(!to_twin) as usize].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                if to_twin {
+                    crate::xlog_info!("D3D12.X: depth UAV twin #{k}: work after draws that tested against depth buffer {target:#x}, which the title has in UNORDERED_ACCESS: its depth plane is copied into the twin first ({n} such copies so far)");
+                } else {
+                    crate::xlog_info!("D3D12.X: depth UAV twin #{k}: a draw tests against depth buffer {target:#x}, which the title has in UNORDERED_ACCESS, after shaders may have written its twin: the twin is copied into the depth plane first ({n} such copies so far)");
+                }
+            }
+            out.push(WorkCopy { copy: c, to_twin });
+        }
+        cell.side.store(side as u8, Ordering::Relaxed);
+        true
+    });
+    out
 }
 
 /// A UAV of a depth buffer stays a null view (`Resolve::Null`).
@@ -1548,6 +1771,138 @@ mod tests {
             assert_eq!(plan(tr(res, 1, UA, DEPTH_READ), true).2, one, "console {console}");
             forget(res);
         }
+    }
+
+    #[test]
+    fn a_draws_depth_test_and_other_work_each_get_the_side_written_last() {
+        let depth = |write| Use::Depth { write };
+        // a draw that tests against the buffer: the twin into the plane when shaders may have
+        // written it; the plane is the newer side after (unless the view is read only)
+        assert_eq!(step(Side::Twin, depth(true)), (Some(false), Side::Plane));
+        assert_eq!(step(Side::Both, depth(true)), (None, Side::Plane));
+        assert_eq!(step(Side::Plane, depth(true)), (None, Side::Plane));
+        assert_eq!(step(Side::Twin, depth(false)), (Some(false), Side::Both));
+        assert_eq!(step(Side::Both, depth(false)), (None, Side::Both));
+        assert_eq!(step(Side::Plane, depth(false)), (None, Side::Plane));
+        // any other work: the plane into the twin after such draws; the twin is the newer side after
+        assert_eq!(step(Side::Plane, Use::Shader), (Some(true), Side::Twin));
+        assert_eq!(step(Side::Both, Use::Shader), (None, Side::Twin));
+        assert_eq!(step(Side::Twin, Use::Shader), (None, Side::Twin));
+    }
+
+    /// (the copies before work: (object, into the twin, subresources))
+    fn work(c: &[WorkCopy]) -> Vec<(usize, bool, Vec<u32>)> {
+        c.iter().map(|c| (c.copy.depth, c.to_twin, c.copy.subs.clone())).collect()
+    }
+
+    /// A title's barrier on a DIRECT list that follows `owed`: the plan's copies into the plane
+    /// and the stretches it ended.
+    fn barrier(b: [u32; 8], owed: &mut Owed) -> (Vec<(usize, u32, Vec<u32>, usize)>, Vec<u64>) {
+        let mut v = vec![b];
+        let p = plan_with(&mut v, true, &mut Vec::new(), &mut |_r, o| twin_if_made(o));
+        owed.apply(&p);
+        (copies(&p.to_plane), p.settled)
+    }
+
+    #[test]
+    fn draws_that_test_against_a_buffer_left_in_unordered_access_get_what_shaders_wrote() {
+        let (res, dsv, ro_dsv) = (0x7E50_0000_1000usize, 0x7E50_0001_0000usize, 0x7E50_0001_0040usize);
+        // a console D32 of 2 mips with unordered access and a depth twin, two DSVs of it
+        let mut x = desc(3, 1280, 736, 40, 1, 6);
+        x[0x1E..0x20].copy_from_slice(&2u16.to_le_bytes());
+        assert!(register(res, &x, None, DEPTH_WRITE));
+        let t = stand_in();
+        plant_depth_twin(res, &t);
+        note_dsv(dsv, res, 0);
+        note_dsv(ro_dsv, res, 1);
+        let id = cell_of(res).unwrap().id;
+        let mut owed = Owed::default();
+
+        // into UNORDERED_ACCESS: followed; a pixel program writes the twin (any other draw)
+        barrier(tr(res, ALL, DEPTH_WRITE, UA), &mut owed);
+        assert!(any_live());
+        assert!(before_work(&mut owed, None).is_empty(), "the two hold the same");
+        // the draws that test against it: the twin into the plane first, once
+        assert_eq!(work(&before_work(&mut owed, Some(dsv))), [(res, false, vec![0, 1])]);
+        assert!(before_work(&mut owed, Some(dsv)).is_empty(), "the plane holds it now");
+        assert!(before_work(&mut owed, Some(ro_dsv)).is_empty());
+        // work after them may read the twin: the plane, which those draws wrote, into the twin
+        assert_eq!(work(&before_work(&mut owed, None)), [(res, true, vec![0, 1])]);
+        assert!(before_work(&mut owed, None).is_empty());
+        // a read-only depth target after it: the twin into the plane, and the two hold the same
+        assert_eq!(work(&before_work(&mut owed, Some(ro_dsv))), [(res, false, vec![0, 1])]);
+        assert!(before_work(&mut owed, Some(ro_dsv)).is_empty());
+        assert!(before_work(&mut owed, Some(dsv)).is_empty());
+        // out of UNORDERED_ACCESS after a draw tested (and wrote) the plane: the twin is not
+        // copied over it; the stretch ends
+        let kept = PLANE_KEPT.load(Ordering::Relaxed);
+        assert_eq!(barrier(tr(res, ALL, UA, DEPTH_READ), &mut owed), (vec![], vec![id]));
+        assert!(PLANE_KEPT.load(Ordering::Relaxed) > kept);
+        assert!(before_work(&mut owed, Some(dsv)).is_empty() && owed.0.is_empty(), "no longer followed");
+
+        // in and out with shaders only: copied back as before
+        barrier(tr(res, ALL, DEPTH_READ, UA), &mut owed);
+        assert!(before_work(&mut owed, None).is_empty());
+        assert_eq!(barrier(tr(res, ALL, UA, DEPTH_WRITE), &mut owed), (vec![(res, ALL, vec![0, 1], t.as_raw() as usize)], vec![id]));
+
+        // a stretch begun on another list: this one follows it from a draw that tests against it
+        let mut other = Owed::default();
+        barrier(tr(res, ALL, DEPTH_WRITE, UA), &mut other);
+        assert!(before_work(&mut owed, None).is_empty(), "not followed here: nothing");
+        assert!(before_work(&mut other, None).is_empty());
+        assert_eq!(work(&before_work(&mut owed, Some(dsv))), [(res, false, vec![0, 1])]);
+        assert_eq!(owed.0.len(), 1);
+        barrier(tr(res, ALL, UA, DEPTH_WRITE), &mut other);
+
+        // not followed: one subresource, or into UNORDERED_ACCESS on a compute list
+        barrier(tr(res, 1, DEPTH_WRITE, UA), &mut owed);
+        assert!(cell_of(res).unwrap().live.load(Ordering::Relaxed) == 0);
+        barrier(tr(res, 1, UA, DEPTH_WRITE), &mut owed);
+        let mut v = vec![tr(res, ALL, DEPTH_WRITE, UA)];
+        let p = plan_with(&mut v, false, &mut Vec::new(), &mut |_r, o| twin_if_made(o));
+        assert!(p.live.is_empty() && cell_of(res).unwrap().live.load(Ordering::Relaxed) == 0);
+        forget(res);
+        forget_dsv(dsv);
+        forget_dsv(ro_dsv);
+    }
+
+    #[test]
+    fn a_plane_newer_than_its_twin_is_kept_when_the_buffer_leaves_unordered_access_in_parts() {
+        let (res, dsv) = (0x7E60_0000_1000usize, 0x7E60_0001_0000usize);
+        // a console D32 of 2 mips with a depth twin
+        let mut x = desc(3, 64, 64, 40, 1, 6);
+        x[0x1E..0x20].copy_from_slice(&2u16.to_le_bytes());
+        assert!(register(res, &x, None, DEPTH_WRITE));
+        let t = stand_in();
+        plant_depth_twin(res, &t);
+        note_dsv(dsv, res, 0);
+        let id = cell_of(res).unwrap().id;
+        let mut owed = Owed::default();
+        barrier(tr(res, ALL, DEPTH_WRITE, UA), &mut owed);
+        // a draw tests against it and writes the plane
+        assert!(before_work(&mut owed, Some(dsv)).is_empty());
+        // out of UNORDERED_ACCESS one mip at a time: the first ends the stretch, and the twin
+        // is not copied over either mip
+        assert_eq!(barrier(tr(res, 0, UA, DEPTH_READ), &mut owed), (vec![], vec![id]));
+        assert_eq!(barrier(tr(res, 1, UA, DEPTH_READ), &mut owed), (vec![], vec![]));
+        // the next way in copies the plane into the twin again, the way out back
+        let mut v = vec![tr(res, ALL, DEPTH_READ, UA)];
+        assert_eq!(copies(&plan_with(&mut v, true, &mut Vec::new(), &mut |_r, o| twin_if_made(o)).to_twin).len(), 1);
+        assert_eq!(barrier(tr(res, ALL, UA, DEPTH_READ), &mut owed).0.len(), 1);
+        forget(res);
+        forget_dsv(dsv);
+    }
+
+    #[test]
+    fn a_d24s8_buffer_in_unordered_access_is_not_followed() {
+        let res = 0x7E70_0000_1000usize;
+        // a console D16S8 (PC R24G8): parked, its depth plane has no twin
+        assert!(register(res, &desc(3, 64, 64, 118, 1, 6), None, DEPTH_WRITE));
+        let mut v = vec![tr(res, ALL, DEPTH_WRITE, UA)];
+        let p = plan_with(&mut v, true, &mut Vec::new(), &mut |_r, o| twin_if_made(o));
+        assert_eq!(v, [tr(res, ALL, DEPTH_WRITE, PARK)]);
+        assert!(p.live.is_empty() && cell_of(res).unwrap().live.load(Ordering::Relaxed) == 0);
+        forget(res);
     }
 
     /// The library's tests run with the switch as the process has it (by default as DEFAULT_ON).
