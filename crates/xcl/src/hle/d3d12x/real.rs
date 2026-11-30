@@ -12042,7 +12042,7 @@ unsafe extern "system" fn cl_execute_bundle(this: *mut c_void, bundle: *mut c_vo
     f(this, bundle);
 }
 
-/// The title's markers are counted for `XCL_DRED=1`'s pipeline labels (`dred`).
+/// The title's markers are counted for `XCL_DRED=1` / `XCL_PIX=1` pipeline labels (`dred`).
 unsafe extern "system" fn cl_set_marker(this: *mut c_void, metadata: u32, data: *const c_void, size: u32) {
     type F = unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32);
     let f: F = std::mem::transmute(orig_fn(this, slot_of(this, "SetMarker")));
