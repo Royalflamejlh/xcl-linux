@@ -6572,11 +6572,42 @@ pub(crate) mod driver_cache {
         set(FileDispositionInfo, (&basic as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of_val(&basic) as u32)
     }
 
+    /// The file names of the folders `load` was asked about, each from one listing, with what
+    /// `write` added since. A name missing from a listing older than `NAMES_AGE` has it made anew:
+    /// another process (a preparation worker) may have written the file.
+    #[derive(Default)]
+    struct Names(std::collections::HashMap<PathBuf, (std::collections::HashSet<std::ffi::OsString>, std::time::Instant)>);
+    const NAMES_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+    static NAMES: Mutex<Option<Names>> = Mutex::new(None);
+
+    impl Names {
+        fn missing(&mut self, p: &Path, now: std::time::Instant) -> bool {
+            let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return false };
+            let list = || std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.file_name()).collect();
+            let (names, listed) = self.0.entry(dir.to_path_buf()).or_insert_with(|| (list(), now));
+            if !names.contains(name) && now.duration_since(*listed) >= NAMES_AGE {
+                (*names, *listed) = (list(), now);
+            }
+            !names.contains(name)
+        }
+
+        fn wrote(&mut self, p: &Path) {
+            let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return };
+            if let Some((names, _)) = self.0.get_mut(dir) {
+                names.insert(name.to_os_string());
+            }
+        }
+    }
+
     pub fn load(p: &Path) -> Option<LoadedBlob> {
         use windows_sys::Win32::Foundation::GENERIC_READ;
         use windows_sys::Win32::Storage::FileSystem::{
             DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
+        // (Wine lists the whole folder for an open of a name that is not there)
+        if crate::util::under_wine() && NAMES.lock().unwrap().get_or_insert_default().missing(p, std::time::Instant::now()) {
+            return None;
+        }
         let open = |access| {
             let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
             std::fs::OpenOptions::new()
@@ -6656,6 +6687,8 @@ pub(crate) mod driver_cache {
         if !ok {
             let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
             let _ = std::fs::remove_file(&tmp);
+        } else if let Some(names) = NAMES.lock().unwrap().as_mut() {
+            names.wrote(p);
         }
         ok
     }
@@ -6716,6 +6749,26 @@ pub(crate) mod driver_cache {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_missing_name_is_answered_from_one_listing_until_it_is_old() {
+            let dir = std::env::temp_dir().join(format!("xcl-driver-names-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (kept, later, own) = (dir.join("a.pso"), dir.join("b.pso"), dir.join("c.pso"));
+            std::fs::write(&kept, [1]).unwrap();
+            let mut names = Names::default();
+            let t0 = std::time::Instant::now();
+            assert!(!names.missing(&kept, t0) && names.missing(&later, t0));
+            // another process writes one: found once the listing is old, not before
+            std::fs::write(&later, [1]).unwrap();
+            assert!(names.missing(&later, t0 + NAMES_AGE / 2));
+            assert!(!names.missing(&later, t0 + NAMES_AGE));
+            // this process's own: known at once
+            assert!(names.missing(&own, t0 + NAMES_AGE));
+            names.wrote(&own);
+            assert!(!names.missing(&own, t0 + NAMES_AGE));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
 
         fn load_bytes(p: &Path) -> Option<Vec<u8>> {
             load(p).map(|b| b.bytes().to_vec())
