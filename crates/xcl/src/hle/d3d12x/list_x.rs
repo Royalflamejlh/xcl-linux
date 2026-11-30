@@ -6717,8 +6717,9 @@ enum FootprintSide {
     /// end of the buffer (`buffer_bytes`)
     Source { buffer_bytes: u64, rows: std::ops::Range<u32>, slices: std::ops::Range<u32> },
     /// texture -> buffer: only the bytes the copy writes go back, so the bytes between rows and
-    /// outside the box stay as they are. Rows and slices in blocks, bytes within a row.
-    Destination { rows: std::ops::Range<u32>, slices: std::ops::Range<u32>, bytes: std::ops::Range<u64> },
+    /// outside the box stay as they are, clamped to `buffer_bytes`. Rows and slices in blocks,
+    /// bytes within a row.
+    Destination { buffer_bytes: u64, rows: std::ops::Range<u32>, slices: std::ops::Range<u32>, bytes: std::ops::Range<u64> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -6756,7 +6757,9 @@ fn footprint_plan(offset: u64, row_pitch: u32, format: u32, height: u32, depth: 
     }
     let (p, q) = (row_pitch as u64, (row_pitch as u64).next_multiple_of(align));
     let rows = height.div_ceil(block_height(format)) as u64;
-    let scratch_bytes = rows * depth as u64 * q;
+    let Some(scratch_bytes) = rows.checked_mul(depth as u64).and_then(|n| n.checked_mul(q)) else {
+        return FootprintPlan::PassThrough;
+    };
     let mut copies = Vec::new();
     match side {
         FootprintSide::Source { buffer_bytes, rows: ys, slices: zs } => {
@@ -6786,13 +6789,19 @@ fn footprint_plan(offset: u64, row_pitch: u32, format: u32, height: u32, depth: 
                 }
             }
         }
-        FootprintSide::Destination { rows: ys, slices: zs, bytes: xs } => {
+        FootprintSide::Destination { buffer_bytes, rows: ys, slices: zs, bytes: xs } => {
+            let (ys, zs) = (ys.start..ys.end.min(rows as u32), zs.start..zs.end.min(depth));
             let n = xs.end.saturating_sub(xs.start).min(p.saturating_sub(xs.start));
-            if n > 0 {
-                for z in zs.clone() {
+            if n > 0 && !ys.is_empty() && !zs.is_empty() {
+                'rows: for z in zs {
                     for y in ys.clone() {
                         let r = z as u64 * rows + y as u64;
-                        copies.push(RowCopy { buffer: offset + r * p + xs.start, scratch: r * q + xs.start, bytes: n });
+                        let at = offset.saturating_add(r.saturating_mul(p)).saturating_add(xs.start);
+                        let bytes = n.min(buffer_bytes.saturating_sub(at));
+                        if bytes == 0 {
+                            break 'rows;
+                        }
+                        copies.push(RowCopy { buffer: at, scratch: r * q + xs.start, bytes });
                     }
                 }
             }
@@ -6844,6 +6853,9 @@ unsafe fn copy_texture_region_realigned(this: *mut c_void, d: &D3D12_TEXTURE_COP
         let (mut rows, mut row_size) = (0u32, 0u64);
         let mut sub = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         dev.GetCopyableFootprints(&tex.GetDesc(), tex_loc.Anonymous.SubresourceIndex, 1, 0, Some(&mut sub), Some(&mut rows), Some(&mut row_size), None);
+        if rows == 0 || row_size == 0 || row_size == u64::MAX {
+            return None;
+        }
         Some((row_size / sub.Footprint.Width.div_ceil(bw).max(1) as u64, sub.Footprint))
     };
     let unrestricted = if unrestricted_copy_pitch(&dev) { unit().map(|(u, _)| u) } else { None };
@@ -6862,8 +6874,9 @@ unsafe fn copy_texture_region_realigned(this: *mut c_void, d: &D3D12_TEXTURE_COP
         };
         let bx0 = (x / bw) as u64 * per_block;
         FootprintSide::Destination {
-            rows: y / bw..(y + h).div_ceil(bw),
-            slices: z..z + dz,
+            buffer_bytes: buffer.GetDesc().Width,
+            rows: y / bw..y.saturating_add(h).div_ceil(bw),
+            slices: z..z.saturating_add(dz),
             bytes: bx0..bx0 + w.div_ceil(bw) as u64 * per_block,
         }
     };
@@ -6995,7 +7008,7 @@ mod footprint_plan_tests {
     #[test]
     fn texture_to_buffer_writes_back_only_the_copied_bytes() {
         // into a packed 2-slice footprint (pitch 64, 4 rows/slice): rows 1..3, slice 1, bytes 8..24
-        let side = FootprintSide::Destination { rows: 1..3, slices: 1..2, bytes: 8..24 };
+        let side = FootprintSide::Destination { buffer_bytes: 0x40 + 8 * 64, rows: 1..3, slices: 1..2, bytes: 8..24 };
         let (pitch, bytes, copies) = via(footprint_plan(0x40, 64, 28, 4, 2, None, &side));
         assert_eq!((pitch, bytes), (256, 8 * 256));
         assert_eq!(copies, vec![
@@ -7003,6 +7016,36 @@ mod footprint_plan_tests {
             RowCopy { buffer: 0x40 + 6 * 64 + 8, scratch: 6 * 256 + 8, bytes: 16 },
         ]);
         assert_eq!(footprint_plan(0x200, 256, 28, 4, 2, None, &side), FootprintPlan::PassThrough);
+    }
+
+    #[test]
+    fn texture_to_buffer_clamps_rows_slices_and_buffer_bytes() {
+        // 4 rows/slice, 2 slices -> 8 rows total, scratch_bytes = 8 * 256 = 2048.
+        // Passing rows/slices past the footprint bounds must not emit copies past scratch_bytes.
+        let side = FootprintSide::Destination { buffer_bytes: 1 << 16, rows: 2..6, slices: 1..3, bytes: 0..32 };
+        let (_, scratch_bytes, copies) = via(footprint_plan(0x40, 64, 28, 4, 2, None, &side));
+        assert_eq!(scratch_bytes, 8 * 256);
+        assert!(
+            copies.iter().all(|c| c.scratch + c.bytes <= scratch_bytes),
+            "destination RowCopy overflows scratch_bytes ({scratch_bytes}): {copies:?}"
+        );
+        assert_eq!(copies, vec![
+            RowCopy { buffer: 0x40 + 6 * 64, scratch: 6 * 256, bytes: 32 },
+            RowCopy { buffer: 0x40 + 7 * 64, scratch: 7 * 256, bytes: 32 },
+        ]);
+
+        // Tight destination buffer: row 1 is truncated at buffer_bytes and row 2 is omitted.
+        let tight_bytes = 0x10 + 64 + 20;
+        let tight = FootprintSide::Destination { buffer_bytes: tight_bytes, rows: 0..3, slices: 0..1, bytes: 0..32 };
+        let (_, _, copies) = via(footprint_plan(0x10, 64, 28, 3, 1, None, &tight));
+        assert!(copies.iter().all(|c| c.buffer + c.bytes <= tight_bytes));
+        assert_eq!(copies, vec![
+            RowCopy { buffer: 0x10, scratch: 0, bytes: 32 },
+            RowCopy { buffer: 0x10 + 64, scratch: 256, bytes: 20 },
+        ]);
+
+        // Overflowing scratch_bytes passes through cleanly rather than panicking.
+        assert_eq!(footprint_plan(0x10, 64, 28, u32::MAX, u32::MAX, None, &tight), FootprintPlan::PassThrough);
     }
 }
 
