@@ -130,13 +130,9 @@ Two switches and a report say, per object, what is on the card and what is in sy
 - `XCL_MEM_MAP=<seconds>`: XCL writes `logs/mem_map_<n>.tsv` every that many seconds, when its report is written at
   the start and when the run ends: a row per resource it knows (`crates/xcl/src/hle/d3d12x/mem_map.rs`) with the same
   D3D12 pointer, what it is to the title, the bytes XCL counts for it and how it was used since the table before.
-- `harness/prof <run> --vram` (the bench folder's tool, not in this repository) joins the two by pointer.
-
-```
-gta6h --bench b start --tree <this tree> --seconds 240 --env GTA6_VKD3D=<kit dir> --env XCL_MEM_MAP=10 \
-    --env VKD3D_MEMORY_LOG=Z:<the bench's logs folder>/vkd3d-memory.log …
-harness/prof <run folder> --vram [--cold 30] [--tsv joined.tsv]
-```
+- The two are joined by that pointer: a resource's placement (card or system RAM) comes from the log, what it is from
+  the table. Set both in the environment XCL starts in, e.g. `XCL_MEM_MAP=10` and
+  `VKD3D_MEMORY_LOG=Z:\<a folder>\vkd3d-memory.log`; vkd3d-proton writes one `<file>.<process id>` per process.
 
 ### What a direct SPIR-V path could save
 
