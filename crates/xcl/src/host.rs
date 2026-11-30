@@ -303,6 +303,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             let (shown, presented) = crate::hle::d3d12x::present::counters();
             crate::xlog_info!("XCL_RUN_SECONDS: {secs} s – ending the title ({shown} frames shown, {presented} PresentX calls)");
+            crate::compile_budget::log_summary();
             crate::report::write_final(None);
             crate::log::flush();
             crate::hle::d3d12x::pso_async::shutdown_used();
@@ -323,6 +324,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::report::write_final(None);
     let code = crate::loader::run_main(&main);
     crate::xlog_info!("game entry point returned code {code}");
+    crate::compile_budget::log_summary();
     crate::report::write_final(None);
     crate::log::flush();
     crate::hle::d3d12x::pso_async::shutdown_used();

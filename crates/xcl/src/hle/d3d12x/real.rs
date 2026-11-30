@@ -6351,6 +6351,7 @@ fn driver_compile_identified<R: BuildResult>(kind: &str, bytes: usize, gate: boo
             huge_compile_turn(bytes)
         }
     });
+    let _budget = (!cached).then(|| crate::compile_budget::enter(bytes, budget_waits(std::thread::current().name())));
     drop(gate_stall);
     let waited = waited.elapsed();
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -6389,6 +6390,11 @@ fn driver_compile_identified<R: BuildResult>(kind: &str, bytes: usize, gate: boo
         crate::xlog_info!("D3D12.X: slow driver compile #{sequence}: {kind} PSO, {bytes} B DXIL{record}, {} ms on {thread}", took.as_millis());
     }
     (r, took)
+}
+
+/// A pipeline builder's thread waits for `compile_budget`; a title's thread is only counted there.
+fn budget_waits(thread: Option<&str>) -> bool {
+    thread.is_some_and(|n| ["xcl-pso", "xcl-pipeline", "xcl-graphics-pipeline", "xcl-corpus-pipeline", "xcl-prepare", "xcl-precompile"].iter().any(|p| n.starts_with(p)))
 }
 
 thread_local! {
