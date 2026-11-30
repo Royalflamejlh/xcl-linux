@@ -608,6 +608,11 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   (8 GB cards, [#1337](https://github.com/ivall/xcl/issues/1337)), lowering it lets a title that plans its
   streaming against the budget stay within the card, e.g. a few GB below its memory.
 
+### Developer launcher
+
+Run `.\scripts\xcl-launcher.ps1` from Windows PowerShell for saved game locations, searchable
+debug options, and repeatable presets. See the [developer launcher guide](docs/developer-launcher.md)
+for first launch, direct commands, and how to update the option catalog.
 </details>
 
 ## Reproducible cold and warm runs
