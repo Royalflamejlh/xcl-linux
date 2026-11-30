@@ -626,7 +626,8 @@ fn totals() -> [u64; 9] {
     TOTALS.each_ref().map(|t| t.load(Ordering::Relaxed))
 }
 
-/// Every 5 s in which textures were released or brought back: a line of what went and came.
+/// Every 5 s in which a sweep looked for textures or brought some back: a line of what went
+/// and came, and what the sweeps cost.
 fn note() {
     static SAID: Mutex<Option<(Instant, [u64; 9])>> = Mutex::new(None);
     let mut said = SAID.lock().unwrap();
@@ -638,15 +639,23 @@ fn note() {
     }
     *said = Some((now, t));
     let since = |k: usize| t[k] - before[k];
+    let mb = |class: Class| since(PAGES_BY_CLASS + class as usize) as usize * PAGE >> 20;
     crate::xlog_info!(
-        "D3D12.X: texture release: {} cold by-address textures gave back {} MB ({} of them streamed out), {} brought back; {} so far, {} without pages now; {} left with theirs at the last look: a descriptor names them",
+        "D3D12.X: texture release: {} cold by-address textures gave back {} MB ({} of them streamed out; {} MB streamed out, {} MB unnamed, {} MB named), {} brought back ({} within 5 s of going, {} more as there was room); {} so far, {} without pages now; left with theirs at the last look: {} a table showed lately, {} a view heap shaders index names; the sweeps took {} ms",
         since(RELEASED_TEXTURES),
         (0..3).map(|class| since(PAGES_BY_CLASS + class)).sum::<u64>() as usize * PAGE >> 20,
         since(STREAMED_TEXTURES),
-        since(BACK) + since(BACK_ROOM),
+        mb(Class::StreamedOut),
+        mb(Class::Unnamed),
+        mb(Class::Named),
+        since(BACK),
+        since(BACK_QUICK),
+        since(BACK_ROOM),
         t[RELEASED_TEXTURES],
         RELEASED_NOW.load(Ordering::Relaxed),
-        KEPT[0].load(Ordering::Relaxed) + KEPT[1].load(Ordering::Relaxed)
+        KEPT[0].load(Ordering::Relaxed),
+        KEPT[1].load(Ordering::Relaxed),
+        since(SWEEP_US) / 1000
     );
 }
 
