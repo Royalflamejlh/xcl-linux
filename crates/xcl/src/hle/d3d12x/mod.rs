@@ -9,6 +9,7 @@
 
 #![allow(non_snake_case)]
 
+mod alias_copy;
 mod alloc_pool;
 pub use alloc_pool::AllocatorSubmitStats;
 mod barrier_groups;
