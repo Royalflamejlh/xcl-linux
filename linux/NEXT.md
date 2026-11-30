@@ -16,7 +16,7 @@ This branch is for trying things, not for merging. It is `linux/stack` (see `REA
 ## Getting it
 
 ```
-git clone --recurse-submodules -b next https://github.com/Royalflamejlh/xcl
+git clone --recurse-submodules https://github.com/Royalflamejlh/xcl-linux
 cargo build --workspace --release --target x86_64-pc-windows-gnu
 linux/build-vkd3d.sh <kit dir>        # optional: the patched vkd3d-proton
 ```
