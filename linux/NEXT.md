@@ -22,6 +22,9 @@ cargo build --workspace --release --target x86_64-pc-windows-gnu
 linux/build-vkd3d.sh <kit dir>        # optional: the patched vkd3d-proton
 ```
 
+The submodules are needed: vkd3d-proton has submodules of its own (the Vulkan headers, dxil-spirv). In a clone made
+without `--recurse-submodules`, or after a pull that moves the submodule, run `git submodule update --init --recursive`.
+
 ## Where it stands (RTX 4060 Ti 16 GB, Wine 11.21, 2026-11-30)
 
 - It boots and reaches the title's world. The launch pass with 16 workers no longer runs out of memory.
