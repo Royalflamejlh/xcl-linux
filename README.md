@@ -396,6 +396,16 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   On AMD, cold 128–256 KiB compute pipelines use a separate lane (three background / four
   wanted at once on hosts with at least 32 GiB RAM, two / three below that), configurable with
   `XCL_MEDIUM_PSO_CONCURRENCY` and `XCL_MEDIUM_PSO_WANTED_CONCURRENCY`.
+- Driver compiles are also admitted by the memory they are expected to take:
+  `XCL_COMPILE_BYTES_PER_DXIL_BYTE` bytes (default 4096) for each byte of a pipeline's DXIL, 64 MB
+  at least. A compile on a pipeline worker waits until that fits in `XCL_COMPILE_BUDGET_MB`
+  (default: the physical RAM less 24 GB, between 4096 and 32768; 0 turns the budget off) beside
+  the compiles that run, and one expected to take more than the whole budget runs alone. A game
+  thread's compile is counted and never waits. The worker processes of the shader preparation
+  share one budget, which their parent names in `XCL_COMPILE_BUDGET_SHARED`; a worker that cannot
+  open it has the default divided by `XCL_COMPILE_BUDGET_WORKERS`, which the parent sets too.
+  `xcl.log` has the budget at its first use (`Driver compile budget: …`) and, at the end, how
+  many compiles waited and the longest wait.
 - A loop in a translated compute program run by a Dispatch (not ExecuteIndirect) is ended
   after its dispatch's share of passes for each entry (between 1024 and 65 536 a thread, fewer the
   more threads the dispatch has; the direct DXIL translator ends the thread's program there), so
