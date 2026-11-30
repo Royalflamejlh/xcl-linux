@@ -63,6 +63,26 @@ that may read the code's constant data (`code_loads`) keeps the window path and 
 
 Merge conflicts were resolved by keeping both sides, except where `main` already does what the pull request did; see each merge commit.
 
+## The branch's own vkd3d-proton
+
+This branch builds its own vkd3d-proton (and with it dxil-spirv) instead of running a stock one. The source is the
+submodule `third_party/vkd3d-proton` (`71cae091`, its own submodules as it pins them); our changes are the patch files in
+`linux/vkd3d/`, applied in the order `linux/vkd3d/series` lists them. Each patch says in its first three lines what it
+does, why, and how it was verified.
+
+```
+git submodule update --init --recursive
+linux/build-vkd3d.sh [kit dir]      # default ../../xcl-deps/kits/next
+```
+
+The script exports the submodule to a clean tree (`xcl-deps/src/next-vkd3d`), applies the series (it stops at the first
+patch that does not apply), builds with mingw-w64 and meson as vkd3d-proton's own release script does, and installs
+`x64/d3d12.dll` and `x64/d3d12core.dll` with a `KIT.md` naming the base commit and each applied patch. Needs
+`x86_64-w64-mingw32-gcc`, `meson`, `ninja`, `glslang` and `rsync`. To use the build, put the two DLLs in the prefix's
+`system32` (with `d3d12,d3d12core=n` in `WINEDLLOVERRIDES`), or beside `xcl.exe`; here, `gta6h start … --env
+GTA6_VKD3D=<kit dir>`. The build stamp follows the base and the patches, so vkd3d-proton's disk cache from another
+build is refused once and then rebuilt.
+
 ## vkd3d-proton
 
 Not there yet: the results below were measured on vkd3d-proton `v3.1-90-g30b0eb9b` with three local patches.
