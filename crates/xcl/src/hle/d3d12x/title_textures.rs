@@ -1093,6 +1093,7 @@ pub fn forget(res: usize) -> Option<D3D12_RESOURCE_STATES> {
     for r in &to_remap {
         unsafe {
             super::vram::remap_if_unmapped(r);
+            super::texture_release::mapped_again(r.as_raw() as usize);
             // (lazy levels: one the GPU wrote is not uploaded again, so all of it has pages)
             if super::vram::level_pages() && TEXTURES.lock().unwrap().by_res.get(&(r.as_raw() as usize)).is_some_and(|e| e.gpu_written) {
                 super::vram::map_levels(r, None);
@@ -1103,6 +1104,54 @@ pub fn forget(res: usize) -> Option<D3D12_RESOURCE_STATES> {
         TEXTURES_GEN.fetch_add(1, Ordering::Release);
     }
     state
+}
+
+/// Whether the title's memory behind the first page of a texture is gone.
+fn streamed_out(va: usize, src: usize, paged: bool) -> bool {
+    let mut at = Vec::new();
+    if paged && crate::hle::kernelx::mirrors::resolve(va, 1, &mut at).is_some() {
+        return at.first() == Some(&0);
+    }
+    let src = if paged { crate::hle::kernelx::mirrors::source(va).unwrap_or(va) } else { src };
+    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(src, 1)) || crate::hle::kernelx::physical_page_at(src) {
+        return false;
+    }
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let known = unsafe { VirtualQuery(src as *const c_void, &mut m, std::mem::size_of_val(&m)) } != 0;
+    known && m.State != MEM_COMMIT
+}
+
+/// For each of `resources`, a texture whose pages may go and come back (`texture_release`):
+/// whether it is streamed out. None: it cannot come back whole from the title's memory (not
+/// kept in step, written by the GPU, a target), is superseded, or waits for an upload.
+pub(super) fn cold_states(resources: &[usize]) -> Vec<Option<bool>> {
+    let found: Vec<Option<(usize, usize, bool)>> = {
+        let t = TEXTURES.lock().unwrap();
+        resources
+            .iter()
+            .map(|res| t.by_res.get(res).filter(|e| e.cpu_backed && e.placed && !e.gpu_written && !e.target && !e.pending).map(|e| (e.va, e.src, e.paged)))
+            .collect()
+    };
+    found.into_iter().map(|f| f.map(|(va, src, paged)| streamed_out(va, src, paged))).collect()
+}
+
+/// A texture whose pages went under memory pressure is used again: all of it goes up at the
+/// next submit. False: it stays without them (superseded since, or gone).
+pub(super) fn upload_again(res: usize) -> bool {
+    let mut t = TEXTURES.lock().unwrap();
+    if let Some(e) = t.by_res.get_mut(&res) {
+        if e.cpu_backed && !e.gpu_written {
+            texture_upload::forget(&e.known);
+            if !e.pending {
+                e.pending = true;
+                PENDING.fetch_add(1, Ordering::Relaxed);
+            }
+            t.pending_res.insert(res);
+        }
+        return true;
+    }
+    t.shadowed.get(&res).is_some_and(|e| !e.unmapped)
 }
 
 /// The title-memory address of a texture kept in step with it.
@@ -2140,6 +2189,7 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
             return outcome;
         }
         super::vram::before_execute(q);
+        super::texture_release::sweep();
     }
     // a write where a page the queue's page mappings show is kept is a write to the GPU-view pages
     // that show it: the textures read through their pages find it by their own range (sparse had
@@ -2172,6 +2222,7 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
     // textures made since the last submit and those with a written page; a reference each
     // while they are uploaded
     let measure_selection = sample.is_some();
+    let mut written_released = Vec::new();
     let (todo, selection_measurement): (Vec<Due>, _) = DIRTY_BUF.with(|dcell| {
         let dirty = dcell.borrow();
         let wait_started = measure_selection.then(std::time::Instant::now);
@@ -2214,6 +2265,11 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
                 },
             );
             if !wanted {
+                continue;
+            }
+            // a copy into its unmapped tiles would fault: it gets its pages first
+            if super::texture_release::released(res) {
+                written_released.push(res);
                 continue;
             }
             if measure_selection {
@@ -2263,6 +2319,9 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
     });
     if let (Some(sample), Some((wait, hold, visited, dirty_tests, matches, retained))) = (sample.as_deref_mut(), selection_measurement) {
         super::sparse::note_texture_selection(sample, wait, hold, visited, dirty_tests, matches, retained);
+    }
+    for res in written_released {
+        super::texture_release::bring_back(res);
     }
     seed_stream_recheck(&todo, &ranges, recheck_frame);
     let t_tex = std::time::Instant::now();

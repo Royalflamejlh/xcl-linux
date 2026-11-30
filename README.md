@@ -369,6 +369,11 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   prepared and the title translates the rest as it asks for them; a shorter list, such as one
   left by a run that ended in the menus, prepares every record. `XCL_PREPARE_ALL=1` always
   prepares every record. `XCL_PREPARE_CACHE_ONLY=1` instead stops launch if the complete native cache cannot be reused.
+  `XCL_PREPARE_CACHE_ONLY=1` instead stops launch if the complete native cache cannot be reused.
+  `XCL_PREPARE_TITLE_PSO_CACHE=1` (off by default) also builds the graphics pipelines the title's
+  own pipeline cache in `shaders.rpf` describes, before any run has recorded them; a pipeline that
+  fails is then logged and does not stop launch. `xcl shaders <shaders.rpf> --title-pso-cache`
+  prints what that cache holds, in counts.
   `xcl cache status <game>` reports the saved and current identities without preparing pipelines.
   Under Series S (`lockhart`) the usage manifests and graphics history use `-lockhart` file names;
   a missing or empty one starts once as a copy of the shared file.
@@ -517,6 +522,16 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   On AMD, cold 128–256 KiB compute pipelines use a separate lane (three background / four
   wanted at once on hosts with at least 32 GiB RAM, two / three below that), configurable with
   `XCL_MEDIUM_PSO_CONCURRENCY` and `XCL_MEDIUM_PSO_WANTED_CONCURRENCY`.
+- Driver compiles are also admitted by the memory they are expected to take:
+  `XCL_COMPILE_BYTES_PER_DXIL_BYTE` bytes (default 4096) for each byte of a pipeline's DXIL, 64 MB
+  at least. A compile on a pipeline worker waits until that fits in `XCL_COMPILE_BUDGET_MB`
+  (default: the physical RAM less 24 GB, between 4096 and 32768; 0 turns the budget off) beside
+  the compiles that run, and one expected to take more than the whole budget runs alone. A game
+  thread's compile is counted and never waits. The worker processes of the shader preparation
+  share one budget, which their parent names in `XCL_COMPILE_BUDGET_SHARED`; a worker that cannot
+  open it has the default divided by `XCL_COMPILE_BUDGET_WORKERS`, which the parent sets too.
+  `xcl.log` has the budget at its first use (`Driver compile budget: …`) and, at the end, how
+  many compiles waited and the longest wait.
 - A loop in a translated compute program run by a Dispatch (not ExecuteIndirect) is ended
   after its dispatch's share of passes for each entry (between 1024 and 65 536 a thread, fewer the
   more threads the dispatch has; the direct DXIL translator ends the thread's program there), so
@@ -536,6 +551,11 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
 - `XCL_TEXTURE_LEVEL_PAGES=1` gives sampled title textures backing as their mip levels stream in.
   Zero-filled mip uploads in a batch share one staging span and still clear any mapped tiles.
 - Reserved sampled textures are recycled for reuse (at most 512 idle per device, matched by exact description and uniform state, with tiles unmapped while parked); `XCL_RESERVED_POOL=0` turns this off.
+- `XCL_TEXTURE_RELEASE=1` (off by default) takes the video memory pages of cold textures made for
+  views by address while less than `XCL_TEXTURE_RELEASE_BELOW_MB` (1024) of the video memory budget
+  is free: sampled ones no view was made of for `XCL_TEXTURE_RELEASE_IDLE_FRAMES` (600) frames,
+  streamed-out ones first. A texture gets its pages and its texels back when a view of it is made
+  or copied, or the title writes its memory.
 - `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` enables parallel CPU decompression for file-backed zlib
   requests with virtual destinations. Defaults: four workers and a shared 32 MiB staging budget
   (`XCL_DSTORAGE_WORKERS`, `XCL_DSTORAGE_MEMORY_BUDGET_MIB`). Requests retire in queue order.

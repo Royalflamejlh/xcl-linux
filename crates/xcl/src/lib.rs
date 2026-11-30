@@ -10,6 +10,7 @@ pub mod log;
 pub mod manifest;
 pub(crate) mod cli;
 pub mod config;
+mod compile_budget;
 pub mod disasm;
 pub mod eh;
 pub mod gpu;

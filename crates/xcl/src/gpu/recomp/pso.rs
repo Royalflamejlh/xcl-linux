@@ -3294,7 +3294,7 @@ mod shader_cache_tests {
         //    write neither `.bin` nor `.err`, and allow a valid translation afterward.
         let blob1 = b"console-bad-whole-dxil";
         let err = translated::cached_rerouted(&dir, ident, 7, blob1, Stage::Compute, 0, 1, false, || {
-            Ok((Compiled { dxil: bad_bytes.clone(), samplers: Vec::new(), dispatch_chain: None }, true))
+            Ok((Compiled { dxil: bad_bytes.clone(), samplers: Vec::new(), dispatch_chain: None, dispatch_remap: None }, true))
         })
         .err()
         .expect("cached_rerouted must reject invalid whole DXIL");
@@ -3315,7 +3315,7 @@ mod shader_cache_tests {
         for (i, chain) in bad_chains.into_iter().enumerate() {
             let blob = format!("console-bad-chain-{i}");
             let err = translated::cached_rerouted(&dir, ident, 7, blob.as_bytes(), Stage::Compute, 0, 1, false, || {
-                Ok((Compiled { dxil: valid_piece.clone(), samplers: Vec::new(), dispatch_chain: Some(std::sync::Arc::new(chain)) }, true))
+                Ok((Compiled { dxil: valid_piece.clone(), samplers: Vec::new(), dispatch_chain: Some(std::sync::Arc::new(chain)), dispatch_remap: None }, true))
             })
             .err()
             .expect("cached_rerouted must reject invalid dispatch_chain");
@@ -3336,6 +3336,7 @@ mod shader_cache_tests {
                 dwords_per_group: 4,
                 pieces: vec![valid_piece.clone(), bad_bytes.clone()],
             })),
+            dispatch_remap: None,
         };
         translated::store_in(&path_store, ident, blob_store, &bad_compiled);
         assert!(!path_store.exists(), "store_in must refuse to write invalid dispatch_chain pieces");
@@ -3350,6 +3351,7 @@ mod shader_cache_tests {
                 dwords_per_group: 8,
                 pieces: vec![valid_piece.clone(), compiled(22).dxil],
             })),
+            dispatch_remap: None,
         };
         let r1 = translated::cached_rerouted(&dir, ident, 7, blob_ok, Stage::Compute, 0, 1, false, || Ok((good.clone(), true))).unwrap();
         let r2 = translated::cached_rerouted(&dir, ident, 7, blob_ok, Stage::Compute, 0, 1, false, || panic!("must hit cache")).unwrap();

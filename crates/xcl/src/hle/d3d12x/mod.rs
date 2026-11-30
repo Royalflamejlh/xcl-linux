@@ -59,6 +59,7 @@ mod targets;
 mod watch;
 pub mod title_list;
 mod submit_cost;
+mod texture_release;
 mod texture_upload;
 mod texture_compression;
 pub mod title_textures;

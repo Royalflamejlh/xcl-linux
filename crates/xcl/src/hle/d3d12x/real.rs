@@ -3550,6 +3550,7 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     let f: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = std::mem::transmute(orig_fn(this, 24));
     f(this, if d0.sampler { n } else { 2 * n }, d0.pc_srv, s0.pc_srv, ty);
     super::console_heap::publish_range(&d0, n, &names);
+    super::texture_release::copied(&names);
     let mut tracked_copies = (!d0.sampler && super::vram::srv_tracking_enabled()).then(Vec::new);
     for k in 0..n as u64 {
         if let (Some(d), Some(s)) = (slot(dst + k * step), slot(src + k * step)) {
@@ -4171,6 +4172,7 @@ unsafe extern "system" fn dev_create_srv_at_x(this: *mut c_void, rdesc: *const u
         return dev_create_srv_inner(this, r, &compressed_view, cpu);
     }
     let r = resource_at(this, rdesc, va);
+    super::texture_release::viewed(r as usize, false);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     dev_create_srv_inner(this, r, &v, cpu);
 }
@@ -4196,6 +4198,7 @@ unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdesc: *const u
         return super::console_heap::write(&slot, &words);
     }
     let r = resource_at(this, rdesc, va);
+    super::texture_release::viewed(r as usize, true);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     dev_create_uav_checked_inner(this, r, std::ptr::null_mut(), &v, cpu);
 }
@@ -6789,6 +6792,7 @@ fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool, record: Op
             huge_compile_turn(bytes)
         }
     });
+    let _budget = (!cached).then(|| crate::compile_budget::enter(bytes, budget_waits(std::thread::current().name())));
     drop(gate_stall);
     let waited = waited.elapsed();
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -6826,6 +6830,11 @@ fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool, record: Op
         crate::xlog_info!("D3D12.X: slow driver compile #{sequence}: {kind} PSO, {bytes} B DXIL{record}, {} ms on {thread}", took.as_millis());
     }
     (r, took)
+}
+
+/// A pipeline builder's thread waits for `compile_budget`; a title's thread is only counted there.
+fn budget_waits(thread: Option<&str>) -> bool {
+    thread.is_some_and(|n| ["xcl-pso", "xcl-pipeline", "xcl-graphics-pipeline", "xcl-corpus-pipeline", "xcl-prepare", "xcl-precompile"].iter().any(|p| n.starts_with(p)))
 }
 
 thread_local! {
@@ -9595,7 +9604,8 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
         copy.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     }
     let final_gs = shader_bytes(&copy.GS);
-    let bytes = vs_dxil.len() + ps_dxil.as_ref().map_or(0, Vec::len) + final_gs.map_or(0, <[u8]>::len);
+    let bytes = vs_dxil.len() + ps_dxil.as_ref().map_or(0, Vec::len) + final_gs.map_or(0, <[u8]>::len)
+        + copy.HS.BytecodeLength + copy.DS.BytecodeLength;
     let disk_key = depth_bounds_key(graphics_blob_key(&copy, &vs_dxil, ps_dxil.as_deref(), final_gs, &samplers), depth_bounds);
     let gkey = (disk_key.0, disk_key.1, rs as usize);
     let cacheable = graphics_blob_cacheable(cacheable, &copy, final_gs.is_some());
@@ -9791,9 +9801,14 @@ pub(crate) fn shaders_key<T: AsRef<[u8]>>(blobs: &[T]) -> u64 {
 }
 
 pub(crate) fn shader_set_key<'a>(blobs: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    shader_set_key_of_hashes(blobs.into_iter().map(crate::gpu::shader::fnv64))
+}
+
+/// `shader_set_key` of the shaders whose dump hashes (`fnv64`) are `hashes`.
+pub(crate) fn shader_set_key_of_hashes(hashes: impl IntoIterator<Item = u64>) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in blobs {
-        h = (h ^ crate::gpu::shader::fnv64(b.as_ref())).wrapping_mul(0x0000_0100_0000_01b3);
+    for hash in hashes {
+        h = (h ^ hash).wrapping_mul(0x0000_0100_0000_01b3);
     }
     h | 1
 }

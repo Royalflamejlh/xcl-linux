@@ -3078,7 +3078,7 @@ mod int_minmax_tests {
 }
 
 #[cfg(test)]
-mod int_minmax_tests {
+mod int_minmax_tests_2 {
     use super::*;
     use crate::gpu::dxil::{
         kernel::{self, KernelOptions},
