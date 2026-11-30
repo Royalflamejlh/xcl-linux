@@ -1,8 +1,9 @@
 # XCL on Linux: the stack
 
 The branch that gets XCL furthest on Linux (Wine + vkd3d-proton): `main` plus the open pull requests Linux needs.
-The aim is to run on stock vkd3d-proton: `master` `71cae091` (2026-11-25) with its own dxil-spirv `b540c8a2`, no
-patch, and the next release once it ships. Every fix goes in XCL, nothing in the layers. It moves as pull requests merge or new ones help. Measured on NVIDIA (RTX 4060 Ti 16 GB, driver
+The stack's aim was to run on stock vkd3d-proton: `master` `71cae091` (2026-11-25) with its own dxil-spirv `b540c8a2`, no
+patch, with every fix in XCL. This play branch now builds its own vkd3d-proton from that commit with patches (see
+"The branch's own vkd3d-proton"). It moves as pull requests merge or new ones help. Measured on NVIDIA (RTX 4060 Ti 16 GB, driver
 615.71.09); AMD / RADV not tested.
 
 Updated 2026-11-29.
@@ -80,6 +81,41 @@ patch that does not apply), builds with mingw-w64 and meson as vkd3d-proton's ow
 `system32` (with `d3d12,d3d12core=n` in `WINEDLLOVERRIDES`), or beside `xcl.exe`; here, `gta6h start … --env
 GTA6_VKD3D=<kit dir>`. The build stamp follows the base and the patches, so vkd3d-proton's disk cache from another
 build is refused once and then rebuilt.
+
+| Patch | What it does | Turned on by |
+|---|---|---|
+| `0001-accept-replaced-vtables` | objects whose vtable XCL replaced are accepted (no assert, no refused list or allocator) | always |
+| `0002-command-pool-release-switch` | a command pool gives its memory back to the driver at every reset | `VKD3D_COMMAND_POOL_RELEASE=1` |
+| `0003-placed-heap-mapping` | a heap's CPU mapping at an address XCL names (`VK_EXT_map_memory_placed`) | XCL's `XCL_UMA_PLACED=1` |
+| `0004-spirv-blob-for-compute` | a compute shader blob with the `XSPV` header is used as SPIR-V, without dxil-spirv | a blob with that header |
+| `0005-compute-pipeline-timing` | one line per compute pipeline: time in dxil-spirv and in the driver's compile | `VKD3D_PIPELINE_TIMING=<file>` |
+
+`XCL_UMA_PLACED=1` makes each coherent unified-memory window a driver heap mapped over the window itself
+(`uma_driver.rs`, `remake_placed`), where `XCL_UMA_DRIVER=custom` has to release the window and hope the driver maps
+into the hole, which it never did under Wine. Two limits. Wine 11.21 hides `VK_EXT_map_memory_placed` from
+Windows code and passes the placed flag and address to the driver unchanged in a 64-bit process
+(`dlls/win32u/vulkan.c`, `win32u_vkMapMemory2KHR`), so the feature is used without being enabled; it worked on NVIDIA
+615.71.09. And a placed window is not write-watched: Wine's write watch (userfaultfd) does not follow a driver mapping,
+in a probe `GetWriteWatch` on a placed mapping named 16 pages after 2 were written (a system-memory type) and none (a device-local type).
+
+The `XSPV` blob: 32 bytes (`"XSPV"`, version 1, header size, SPIR-V size as `u32`; the workgroup size as three
+`u16`, one `u16` zero; minimum, maximum and preferred wave size as `u8`, zero to 32 bytes), then the SPIR-V, which must
+use the bindings vkd3d-proton gives the pipeline's root signature on that device. XCL has no SPIR-V writer; the test
+`gpu_a_spirv_blob_runs_as_the_dxil_it_was_converted_from` feeds it one shader converted by hand.
+
+Title runs on the kit with all five patches (`kits/next`), RTX 4070 12 GB, this tree, `XCL_PREPARE=0
+XCL_DIRECT_DXIL=1 XCL_PSO_DISK_CACHE=1 XCL_PREPARE_WORKERS=8 VKD3D_CONFIG=ignore_shared_fence`, the first-run screens
+completed once, 1 run each:
+
+| Kit and switch | Result |
+|---|---|
+| `stock-master` (control) | first `#101` at 93.6 s, the device removed at 103.2 s (`0x887a0005`), 2 NVIDIA kernel messages |
+| `next` | 1,763 frames, first `#101` at 80.1 s, the device removed at 163.2 s, no NVIDIA kernel message |
+| `next`, `VKD3D_COMMAND_POOL_RELEASE=1` | 1,824 frames, first `#101` at 91.5 s, ran its 240 s, no device removal, exit 0, 1 NVIDIA kernel message |
+| `next`, `XCL_UMA_PLACED=1` | the 4,095 MB window placed at `0xb00000000` in 441 ms; 1,389 frames, then the process ended with status 3 at 84.4 s, before `#101`, at about 48 GB resident |
+
+With the launch pass on (no `XCL_PREPARE=0`) a first run on a new kit spent all its time in that pass: 23,992 of 26,503
+records after 499 s, no frame.
 
 ## vkd3d-proton
 
