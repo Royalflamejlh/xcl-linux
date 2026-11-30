@@ -597,6 +597,7 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
     `report.json` records cumulative detach, owner-retirement and restoration totals under
     `d3d12.pipeline_pressure`. A generation-owner release means XCL issued COM `Release`; it does
     not prove that the driver immediately reclaimed the allocation or video memory.
+  - `XCL_PSO_REBUILD_RECIPES=1`: keep the inputs a background-built pipeline would need to be rebuilt later, without turning on the pressure policy above — nothing is evicted or rebuilt. Either pressure switch keeps the same inputs on its own, so this only matters when neither is set. Only the exact value `1` counts.
   - `XCL_THREAD_DUMP_AT=s1,s2,…`: at each of those seconds after the start, the state of every
     thread of the title goes into `xcl.log`, for a title that stalls.
   - `XCL_THREAD_SAMPLE=<from s>,<period ms>,<count>`: from `<from>` seconds of log time, every
