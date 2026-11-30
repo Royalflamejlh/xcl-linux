@@ -28,6 +28,8 @@ copy of #2229 (`41f1a85a`); the stack keeps #2229's head over it. #1520 (test on
 stack keeps carrying them.
 `main` `8ccca2a4` (2026-11-30) is merged on top of that. #3492 is our carry of #867 and #2477 onto `main`, the same
 changes as here in one commit.
+`main` `f97120dc` (2026-11-30, with #2753) is merged on top of that, so #2753 leaves the table; `main`'s rewritten
+late-release seal keeps its raw fence.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
@@ -35,7 +37,6 @@ changes as here in one commit.
 | #1860 | `bb2165b9` | dxil-spirv crashing on XCL's direct DXIL |
 | #2229 | `98a629a3` | the constant data that left the world flat grey |
 | #1975 | `72960386` | (with #2229 and #1803, now in `main`) the world in place of grey (its mesh barrier guard is left out: `main`'s wider one, 2ca91276, covers it) |
-| #2753 | `e07d03bf` | 3-D LUT pages: no white overexposure |
 | #2551 | `3567b2ef` | XCL's pipeline blob cache (the precompile builds every split program's whole form; `main` builds it only for those an earlier run used through `ExecuteIndirect`) |
 | #2070 | `86e96d09` | 64 MB stacks for offline pipeline builds (a dxil-spirv stack overflow) |
 | #1368 | `92ef1316` | pipelines built with `NodeMask` 0, so vkd3d-proton takes the offline pass's blobs (#2453) |

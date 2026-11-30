@@ -4490,6 +4490,7 @@ unsafe extern "system" fn cl_reset(this: *mut c_void, allocator: *mut c_void, in
     let prepared = super::bind::PreparedNativePipeline::new(initial_state as usize);
     let resolved = prepared.raw();
     let hr = {
+        let _in_reset = super::late_release::InListReset::enter();
         let _alloc_guard = UnadoptGuard::new(allocator);
         let _pso_guard = UnadoptGuard::new(resolved as *mut c_void);
         f(this, allocator, resolved as *mut c_void)
