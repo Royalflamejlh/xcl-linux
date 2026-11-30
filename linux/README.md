@@ -31,6 +31,10 @@ changes as here in one commit.
 `main` `f97120dc` (2026-11-30, with #2753) is merged on top of that, so #2753 leaves the table; `main`'s rewritten
 late-release seal keeps its raw fence.
 `main` `1183cd43` (2026-11-30, with #2070) is merged on top of that, so #2070 leaves the table.
+`main` `d52ff48c` (2026-11-30, with #3500) is merged on top of that. Its flat scalar reads conflicted with #2229: a load
+that may read the code's constant data (`code_loads`) keeps the window path and #2229's replacement, the others take
+`main`'s flat read. `main`'s new test `gpu_smem_flat_descriptor_windows_and_limits` ends in a GPU fence timeout here, on
+`main` alone too (2 of 2), and the tests that run after it in the same process then time out as well.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
