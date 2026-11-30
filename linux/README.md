@@ -88,7 +88,13 @@ build is refused once and then rebuilt.
 | `0003-placed-heap-mapping` | a heap's CPU mapping at an address XCL names (`VK_EXT_map_memory_placed`) | XCL's `XCL_UMA_PLACED=1` |
 | `0004-spirv-blob-for-compute` | a compute shader blob with the `XSPV` header is used as SPIR-V, without dxil-spirv | a blob with that header |
 | `0005-compute-pipeline-timing` | one line per compute pipeline: time in dxil-spirv and in the driver's compile | `VKD3D_PIPELINE_TIMING=<file>` |
+<<<<<<< HEAD
 | `0006-memory-log` | one line per device memory allocation and free, per heap and resource with the memory it got, per sparse bind range and per `SetName`; the driver's usage per heap once a second | `VKD3D_MEMORY_LOG=<file>` |
+||||||| parent of 7e788e5f6 (README: finding a GPU hang with the own vkd3d-proton's breadcrumbs and the GPU profile)
+=======
+| `0007-report-before-removed` | on a device loss the breadcrumb and fault reports are written before the device is marked removed | a build with `-Denable_trace=true` and `VKD3D_CONFIG=breadcrumbs` |
+| `0008-breadcrumbs-pending-list` | the NVIDIA breadcrumb report logs every checkpoint the driver returns, and says when a queue's last list is complete | the same |
+>>>>>>> 7e788e5f6 (README: finding a GPU hang with the own vkd3d-proton's breadcrumbs and the GPU profile)
 
 `XCL_UMA_PLACED=1` makes each coherent unified-memory window a driver heap mapped over the window itself
 (`uma_driver.rs`, `remake_placed`), where `XCL_UMA_DRIVER=custom` has to release the window and hope the driver maps
@@ -117,6 +123,7 @@ completed once, 1 run each:
 With the launch pass on (no `XCL_PREPARE=0`) a first run on a new kit spent all its time in that pass: 23,992 of 26,503
 records after 499 s, no frame.
 
+<<<<<<< HEAD
 ### Where the memory is
 
 Two switches and a report say, per object, what is on the card and what is in system memory:
@@ -166,6 +173,35 @@ one log without a logs folder, `--memory-log <file>` an allocation log kept else
 work. Frames in Windows modules other than `xcl.exe` stay addresses: Wine maps them without a file name.
 The page holds the names and paths in your logs: it is for your own machine.
 
+||||||| parent of 7e788e5f6 (README: finding a GPU hang with the own vkd3d-proton's breadcrumbs and the GPU profile)
+=======
+### Finding a GPU hang
+
+vkd3d-proton can say which commands the GPU had begun and not finished when the device was lost (breadcrumbs, on
+NVIDIA through `VK_NV_device_diagnostic_checkpoints`). It needs a trace build and patch `0006`, because XCL stops the
+title as soon as the device reads as removed:
+
+```
+VKD3D_MESON_ARGS=-Denable_trace=true linux/build-vkd3d.sh <kit dir>
+# run with VKD3D_CONFIG=...,breadcrumbs (or breadcrumbs_sync) and VKD3D_LOG_FILE=<file>, then
+linux/crumbs.py <vkd3d-proton log> <xcl.log>
+```
+
+With `breadcrumbs` in `VKD3D_CONFIG` XCL logs each compute record's hash as vkd3d-proton prints it (FNV-1 of the DXIL),
+and `crumbs.py` puts the record beside each hash in the report's crash region. Graphics and mesh pipelines are not
+covered. Three things the runs of 2026-11-30 showed (RTX 4060 Ti, driver 615.71.09):
+
+- With breadcrumbs on, vkd3d-proton itself calls the device lost when a fence wait takes 5 s (`VK_TIMEOUT`,
+  `vkd3d_wait_for_gpu_timeline_semaphore`). A world frame takes seconds with a checkpoint after every command, so a
+  run can end this way with no Xid. That report is usable: one run named an `ExecuteIndirect` of one compute record.
+- After a real Xid 109 the driver returned two checkpoints for each of the five queues, both the end marker of one
+  list (2 runs with `0007`; without it the report was empty, 1 run). No command of a command list was pending, so
+  breadcrumbs did not name the hanging work.
+- `XCL_GPU_PROFILE=1` did: it runs a queue's operations one after the other and logs `RUNNING for N ms and not
+  finished` with the record and the size. In one run that ended in Xid 109 it named a draw of 36 vertices x 2
+  instances that had run for 3 s.
+
+>>>>>>> 7e788e5f6 (README: finding a GPU hang with the own vkd3d-proton's breadcrumbs and the GPU profile)
 ### What a direct SPIR-V path could save
 
 Measured with `0005` on `kits/next`, RTX 4070, 2026-11-30: XCL's offline pass (`xcl shaders <package> --precompile
