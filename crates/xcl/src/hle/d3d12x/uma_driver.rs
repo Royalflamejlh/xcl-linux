@@ -20,6 +20,11 @@
 //!
 //! `XCL_UMA_DRIVER`: `custom` or `1` on, `mixed:...` on with the ranges above, `0` off; unset: on
 //! (one CUSTOM heap) for an NVIDIA adapter outside Wine.
+//!
+//! `XCL_UMA_PLACED=1` (the branch's own vkd3d-proton, `linux/vkd3d/`): the window stays allocated
+//! and the heap's CPU mapping is placed over it (`VK_EXT_map_memory_placed`), so nothing is
+//! released or reserved. Such a window is not write-watched: Wine's write watch does not see
+//! writes to a driver mapping.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +47,7 @@ extern "system" {
 
 /// Whether the coherent windows of `device` become driver heaps (see the module's comment).
 pub(super) fn wanted(device: &ID3D12Device) -> bool {
-    decide(std::env::var("XCL_UMA_DRIVER").ok().as_deref(), crate::util::under_wine, || vendor(device))
+    placed_wanted() || decide(std::env::var("XCL_UMA_DRIVER").ok().as_deref(), crate::util::under_wine, || vendor(device))
 }
 
 /// `wanted` from the switch's value, whether the process runs under Wine and the adapter's vendor.
@@ -53,6 +58,54 @@ fn decide(switch: Option<&str>, wine: impl FnOnce() -> bool, vendor: impl FnOnce
         Some("0") => false,
         _ => !wine() && vendor() == Some(0x10DE),
     }
+}
+
+fn placed_wanted() -> bool {
+    std::env::var("XCL_UMA_PLACED").is_ok_and(|v| v.trim() == "1")
+}
+
+/// vkd3d-proton private data (`linux/vkd3d/`): the next heap this thread creates maps at the pointer given.
+const PLACED_HEAP_MAPPING: windows::core::GUID = windows::core::GUID::from_u128(0x8c5e7a31_4b0e_4d58_9a55_58434c504c31);
+
+/// `remake` with `XCL_UMA_PLACED=1`: a driver CUSTOM heap whose CPU mapping the driver places over
+/// the window, its pages as they were, not write-watched. On failure the window is untouched.
+unsafe fn remake_placed(device: &ID3D12Device, base: usize, size: usize) -> Result<Remade, String> {
+    let t0 = std::time::Instant::now();
+    let pages = written_pages(base, size)?;
+    device
+        .SetPrivateData(&PLACED_HEAP_MAPPING, std::mem::size_of::<usize>() as u32, Some(&base as *const usize as *const c_void))
+        .map_err(|e| format!("placed mapping not offered: {e}"))?;
+    let (heap, buf, p) = match mapped_segment(device, size, false, false) {
+        Ok(made) => made,
+        Err(why) if why.starts_with("CreateHeap") => return Err(why),
+        Err(why) => {
+            // the heap was placed and is gone again: its range is reserved, the title's pages are not there
+            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+            let p = VirtualAlloc(base as *const c_void, size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+            if p as usize != base {
+                stop_unbacked(base, size, p, &why);
+            }
+            for (a, bytes) in &pages {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), *a as *mut u8, bytes.len());
+            }
+            return Err(why);
+        }
+    };
+    if p != base {
+        buf.Unmap(0, None);
+        return Err(format!("Map gave {p:#x}, not the window's {base:#x} (no placed mapping in this vkd3d-proton)"));
+    }
+    for (a, bytes) in &pages {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), *a as *mut u8, bytes.len());
+    }
+    crate::xlog_info!(
+        "D3D12.X: the coherent window at {base:#x} ({} MB) is a driver CUSTOM write-back L0 heap placed at its address, not write-watched ({} pages kept, {} ms)",
+        size >> 20,
+        pages.len(),
+        t0.elapsed().as_millis()
+    );
+    let gpu_va = buf.GetGPUVirtualAddress();
+    Ok(Remade { buf_raw: buf.into_raw() as usize, gpu_va, heaps: vec![(0, size, heap.into_raw() as usize)], watched_regions: Some(Vec::new()) })
 }
 
 /// `XCL_UMA_DRIVER=mixed:<start_mb>:<size_mb>[,...]`: the window's `GPU_UPLOAD` ranges
@@ -273,6 +326,9 @@ pub(super) struct Remade {
 /// `remake`, or `remake_mixed` with `XCL_UMA_DRIVER=mixed:...` when `first` (the ranges are those
 /// of the first coherent window; a 16-window layout's further ones are one CUSTOM heap each).
 pub(super) unsafe fn remake_window(device: &ID3D12Device, base: usize, size: usize, first: bool) -> Result<Remade, String> {
+    if placed_wanted() {
+        return remake_placed(device, base, size);
+    }
     if let Some(ranges) = mixed_ranges().filter(|_| first) {
         if gpu_upload_heaps(device) {
             return remake_mixed(device, base, size, &ranges);
@@ -779,6 +835,56 @@ mod tests {
             assert!(read_vram_bytes(base + at[0] + 0x1000, 4).is_none());
             let got = read_vram_bytes(base + at[1] + 0x1000, 4).expect("read of the GPU_UPLOAD segment");
             assert_eq!(u32::from_le_bytes(got.try_into().unwrap()), 0xCAFE_0001);
+        }
+    }
+
+    /// A placed window keeps the title's bytes at its address, and the GPU reads what the CPU
+    /// writes there afterwards.
+    #[test]
+    fn gpu_placed_window_keeps_its_bytes_and_the_gpu_reads_them() {
+        use super::*;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut dev: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_err() {
+            return crate::gpu::recomp::runner::skip_test("no D3D12 device");
+        }
+        let dev = dev.unwrap();
+        unsafe {
+            let size = 64 << 20;
+            let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            let at = [0x1000, (32 << 20) + 0x2000];
+            for (i, &o) in at.iter().enumerate() {
+                std::ptr::write_volatile((base + o) as *mut u32, 0x2222_0000 + i as u32);
+            }
+            let remade = match remake_placed(&dev, base, size) {
+                Ok(r) => r,
+                Err(e) if e.contains("placed mapping") => {
+                    assert_eq!(std::ptr::read_volatile((base + at[0]) as *const u32), 0x2222_0000, "a refused window keeps its bytes");
+                    return crate::gpu::recomp::runner::skip_test("this vkd3d-proton places no mapping");
+                }
+                Err(e) => panic!("remake_placed: {e}"),
+            };
+            assert_eq!(remade.watched_regions, Some(Vec::new()));
+            for (i, &o) in at.iter().enumerate() {
+                assert_eq!(std::ptr::read_volatile((base + o) as *const u32), 0x2222_0000 + i as u32);
+                std::ptr::write_volatile((base + o + 0x1000) as *mut u32, 0xBEEF_0000 + i as u32);
+            }
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let (rb, ptr) = make_readback(&dev, 256).unwrap();
+            let raw = remade.buf_raw as *mut c_void;
+            let src = ID3D12Resource::from_raw_borrowed(&raw).unwrap();
+            for (i, &o) in at.iter().enumerate() {
+                list.CopyBufferRegion(&rb, 4 * i as u64, src, (o + 0x1000) as u64, 4);
+            }
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            crate::gpu::fence::wait(&fence, 1, &dev, None, 2000).unwrap();
+            assert_eq!(std::slice::from_raw_parts(ptr as *const u32, 2), &[0xBEEF_0000, 0xBEEF_0001]);
         }
     }
 
