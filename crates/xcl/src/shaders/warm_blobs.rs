@@ -42,6 +42,13 @@ fn legacy_path(dir: &Path, native: u64, slice: &str) -> PathBuf {
     dir.join(format!("verified-compute-v1-{key:016x}.bin"))
 }
 
+/// The v1 receipts in `dir`, from one listing: under Wine every open of a name that is not
+/// there lists the whole cache folder. Lower-case, as that open matches; None when the listing fails.
+fn legacy_names(dir: &Path) -> Option<HashSet<std::ffi::OsString>> {
+    let entries = std::fs::read_dir(dir).ok()?.collect::<std::io::Result<Vec<_>>>().ok()?;
+    Some(entries.iter().map(|entry| entry.file_name().to_ascii_lowercase()).filter(|name| name.to_string_lossy().starts_with("verified-compute-v1-")).collect())
+}
+
 impl Verified {
     pub(super) fn for_device(dev: &ID3D12Device) -> Option<Self> {
         let native = super::warm_replay::native_key(dev)?;
@@ -55,13 +62,12 @@ impl Verified {
             entries.known = keys;
         } else {
             // v1 hashed the worker slice into the filename. Only import this native identity.
-            for count in 1..=32 {
-                for i in 0..count {
-                    let old = legacy_path(dir, native, &format!("{i}/{count}"));
-                    if let Some(keys) = read_keys(&old) { entries.known.extend(keys); }
-                }
+            let present = crate::util::under_wine().then(|| legacy_names(dir)).flatten();
+            let slices = (1..=32).flat_map(|count| (0..count).map(move |i| format!("{i}/{count}"))).chain([String::new()]);
+            for old in slices.map(|slice| legacy_path(dir, native, &slice)) {
+                if present.as_ref().is_some_and(|present| !present.contains(old.file_name().unwrap())) { continue; }
+                if let Some(keys) = read_keys(&old) { entries.known.extend(keys); }
             }
-            if let Some(keys) = read_keys(&legacy_path(dir, native, "")) { entries.known.extend(keys); }
             entries.unsaved = entries.known.len();
         }
         Self { path, keys: Mutex::new(entries) }
@@ -170,6 +176,21 @@ mod tests {
         for i in 0..64 { merged.record([4, i, 0]); }
         drop(merged);
         assert!(Verified::open(&dir, native).contains(&[4, 63, 0]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_legacy_import_takes_its_names_from_one_listing() {
+        let dir = std::env::temp_dir().join(format!("xcl-warm-legacy-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(legacy_names(&dir.join("missing")).is_none());
+        let (old, renamed) = (legacy_path(&dir, 3, "0/2"), legacy_path(&dir, 3, "1/2"));
+        let upper = dir.join(renamed.file_name().unwrap().to_ascii_uppercase());
+        for path in [old.clone(), upper, dir.join("verified-compute-v2-0000000000000003.bin"), dir.join("0123456789abcdef.dxil")] {
+            std::fs::write(path, []).unwrap();
+        }
+        let names = [&old, &renamed].map(|path| path.file_name().unwrap().to_os_string());
+        assert_eq!(legacy_names(&dir), Some(HashSet::from(names)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
