@@ -3218,6 +3218,10 @@ fn tier2(dev: &ID3D12Device) -> bool {
     unsafe { dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut o as *mut _ as *mut c_void, std::mem::size_of_val(&o) as u32).is_ok() && o.ResourceHeapTier.0 >= 2 }
 }
 
+pub(super) fn sampled_texture_pages_enabled(dev: &ID3D12Device) -> bool {
+    tier2(dev) && std::env::var_os("XCL_VRAM_ARENAS").is_none()
+}
+
 /// A sampled texture of the title at `va` (`desc`: the PC description, `console_bytes` its size on
 /// the console) backed by shared 64 KiB video-memory pages; None when reserved placement is not
 /// available (the caller falls back to a committed resource).
@@ -3233,7 +3237,7 @@ pub unsafe fn place_pages(
     ppv: *mut *mut c_void,
 ) -> Option<HRESULT> {
     let dev = ID3D12Device::from_raw_borrowed(&this)?;
-    if !tier2(dev) || std::env::var_os("XCL_VRAM_ARENAS").is_some() {
+    if !sampled_texture_pages_enabled(dev) {
         return None;
     }
     if console_has_packed_3d_mips(desc) {

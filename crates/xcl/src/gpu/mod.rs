@@ -3,6 +3,7 @@
 
 pub mod adapter;
 pub mod agility;
+pub(crate) mod block_compression;
 pub mod bvh;
 pub mod desc;
 pub mod dxbc;

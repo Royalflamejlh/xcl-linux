@@ -60,6 +60,7 @@ mod watch;
 pub mod title_list;
 mod submit_cost;
 mod texture_upload;
+mod texture_compression;
 pub mod title_textures;
 pub mod view_want;
 mod uma_driver;
