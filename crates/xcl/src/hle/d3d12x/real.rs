@@ -3021,6 +3021,57 @@ pub fn skip_named_cs(pso: usize) -> bool {
     !list.is_empty() && pso_shaders(pso).is_some_and(|(h, _)| list.contains(&h))
 }
 
+/// `XCL_SKIP_PS=<hash>,<hash>` (diagnostic): draws (direct and indirect) whose console pixel
+/// shader is one of these (its dump hash, as `XCL_DUMP_TARGETS`' pipeline lists and `XCL_DRED`
+/// name it) are left out, counted in the log as skipped draws: the check that a draw found by its
+/// effect on the picture is the one.
+fn skip_ps_list() -> &'static [u64] {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let v = std::env::var("XCL_SKIP_PS").map(|v| hash_list(&v)).unwrap_or_default();
+        if !v.is_empty() {
+            crate::xlog_warn!("D3D12.X: XCL_SKIP_PS: draws with ps {} are skipped", v.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(", "));
+        }
+        v
+    })
+}
+
+/// Comma-separated hex hashes (`0x` optional); words that are not one, and 0, are left out.
+pub(super) fn hash_list(v: &str) -> Vec<u64> {
+    v.split(',').filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()).filter(|&h| h != 0).collect()
+}
+
+/// Whether `XCL_SKIP_PS` names a pixel shader (translated graphics pipelines then keep their
+/// console shaders' hashes, `pso_shaders`).
+pub(super) fn skip_ps_on() -> bool {
+    !skip_ps_list().is_empty()
+}
+
+/// Whether a draw with translated pipeline `pso` is left out (`XCL_SKIP_PS`); each one counted.
+/// Unset, a draw costs one cached check.
+pub fn skip_named_ps(pso: usize) -> bool {
+    let list = skip_ps_list();
+    let Some(ps) = (!list.is_empty()).then(|| pso_shaders(pso)).flatten().map(|(_, ps)| ps).filter(|ps| list.contains(ps)) else { return false };
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        crate::xlog_warn!("D3D12.X: XCL_SKIP_PS: a draw with ps {ps:016x} skipped ({n} draws skipped so far)");
+    }
+    true
+}
+
+#[cfg(test)]
+mod skip_ps_tests {
+    #[test]
+    fn skip_ps_hashes_parse_and_unset_skips_nothing() {
+        assert_eq!(super::hash_list("0xDFD42921aabbccdd, 12,zz,0"), vec![0xdfd4_2921_aabb_ccdd, 0x12]);
+        // (the tests run without XCL_SKIP_PS)
+        assert!(std::env::var_os("XCL_SKIP_PS").is_none());
+        assert!(!super::skip_ps_on());
+        assert!(!super::skip_named_ps(0x1234));
+    }
+}
+
 pub fn pso_shaders(pso: usize) -> Option<(u64, u64)> {
     PSO_SHADERS.lock().unwrap().as_ref()?.get(&pso).copied()
 }
@@ -9142,7 +9193,8 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
     super::dred::label(*ppv as usize, &[("vs", Some(vs)), ("ps", shader_bytes(&d.PS))]);
     TRANSLATED_GRAPHICS.insert(*ppv as usize, ());
     note_rect_list_gs(*ppv as usize, &copy, rect_gs.is_some());
-    if (super::gpu_profile::on() || super::gpu_times::enabled()) && !super::present::trace_frame() {
+    super::pixel_history::note_pipeline(*ppv as usize, &copy.BlendState);
+    if (super::gpu_profile::on() || super::gpu_times::enabled() || super::pixel_history::keeps_shaders()) && !super::present::trace_frame() {
         let ps = shader_bytes(&d.PS).map_or(0, crate::gpu::shader::fnv64);
         PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (crate::gpu::shader::fnv64(vs), ps));
     }
@@ -13088,6 +13140,7 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
         f(this, res, desc, handle);
     }
     super::present::note_rtv(handle, res);
+    super::pixel_history::note_rtv(handle, copy.as_ref());
     if super::capture::enabled() {
         super::capture::note_view(handle, res as usize, false, (!desc.is_null()).then(|| (desc as *const [u32; 6]).read_unaligned()));
     }
