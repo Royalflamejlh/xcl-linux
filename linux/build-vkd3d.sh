@@ -88,6 +88,6 @@ ninja -j"$jobs" -C "$src/build" install > "$src/ninja.log" 2>&1 ||
     echo
     echo "## Run it"
     echo
-    echo "\`gta6h start … --env GTA6_VKD3D=$kit\`"
+    echo "the DLLs of $kit/x64 beside xcl.exe"
 } > "$kit/KIT.md"
 echo "build-vkd3d: $kit (vkd3d_build 0x$stamp, ${#applied[@]} patches)"

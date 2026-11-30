@@ -80,8 +80,7 @@ The script exports the submodule to a clean tree (`xcl-deps/src/next-vkd3d`), ap
 patch that does not apply), builds with mingw-w64 and meson as vkd3d-proton's own release script does, and installs
 `x64/d3d12.dll` and `x64/d3d12core.dll` with a `KIT.md` naming the base commit and each applied patch. Needs
 `x86_64-w64-mingw32-gcc`, `meson`, `ninja`, `glslang` and `rsync`. To use the build, put the two DLLs in the prefix's
-`system32` (with `d3d12,d3d12core=n` in `WINEDLLOVERRIDES`), or beside `xcl.exe`; here, `gta6h start … --env
-GTA6_VKD3D=<kit dir>`. The build stamp follows the base and the patches, so vkd3d-proton's disk cache from another
+`system32` (with `d3d12,d3d12core=n` in `WINEDLLOVERRIDES`), or beside `xcl.exe`. The build stamp follows the base and the patches, so vkd3d-proton's disk cache from another
 build is refused once and then rebuilt.
 
 | Patch | What it does | Turned on by |
