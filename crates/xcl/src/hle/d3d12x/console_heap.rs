@@ -345,6 +345,7 @@ impl Names {
     /// destroyed resource's). With `SLOT_WRITES` held, along with the write of the descriptor.
     fn note(&self, i: u32, res: usize) {
         let Some(s) = self.slots.get(i as usize) else { return };
+        super::texture_release::named(i);
         if s.swap(res, Relaxed) == res || res == 0 || res == GONE {
             return;
         }
@@ -422,12 +423,17 @@ pub fn resource_gone(res: usize) -> usize {
     nulled
 }
 
-/// Whether a descriptor of the shared heap names `res` now.
-pub(super) fn names_resource(res: usize) -> bool {
-    NAMES.get().is_some_and(|n| n.by.get(res).is_some_and(|indexes| indexes.iter().any(|&i| n.name(i) == res)))
+/// The indexes of the shared heap whose descriptor names `res` now.
+pub(super) fn naming(res: usize) -> Vec<u32> {
+    let Some(n) = NAMES.get() else { return Vec::new() };
+    let mut indexes = n.by.get(res).unwrap_or_default();
+    indexes.retain(|&i| n.name(i) == res);
+    indexes.sort_unstable();
+    indexes.dedup();
+    indexes
 }
 
-/// Whether every view heap of the title has its descriptors in the shared heap: `names_resource`
+/// Whether every view heap of the title has its descriptors in the shared heap: `naming`
 /// then knows of every view a shader can read.
 pub(super) fn all_views_shared() -> bool {
     HEAPS.lock().unwrap().iter().all(|h| h.sampler || !h.pages.is_empty())

@@ -1086,6 +1086,9 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                         let user_sgprs = super::real::pso_user_sgprs_exact(real);
                         // (the list is submitted after this: its root views in a GPU view get their tiles there)
                         super::bind::want_root_views(layout.as_deref(), &table, super::view_want::Path::RootView);
+                        if let Some(u) = crate::gpu::uma::get() {
+                            super::texture_release::bound(u, layout.as_deref(), &table);
+                        }
                         let inline = layout.as_ref().map_or(0, |l| inline_for(l, user_sgprs) as usize).min(table.len());
                         let table_at = uma_copy(st, &table[inline..]).ok_or("UMA: argument table")?;
                         let mut io = match layout.as_ref() {
