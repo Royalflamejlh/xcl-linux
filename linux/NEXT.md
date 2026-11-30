@@ -30,6 +30,11 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
 ## Where it stands (RTX 4060 Ti 16 GB and RTX 4070 12 GB, Wine 11.21, NVIDIA 615.71, 2026-11-30)
 
 - It boots and gets into the title, about 1,500 to 1,800 frames, at 1 to 5 frames a second. It is not playable.
+- **A regression in this branch, not found yet:** in 6 of 6 runs it skipped 25 to 75 % of the title's draws and 55
+  to 70 % of its compute dispatches, because their pipelines were still being built when they were first used
+  (`XCL_PSO_WAIT_MS=8`: a late pipeline's work is left out). The same settings on the first two merge tiers skipped
+  under 0.1 % in 5 of 5 runs and got to frame 2,090 at 22 to 29 frames a second. The ways a run ends below were all
+  seen on the skipping build, so read them as its symptoms until they are seen without it.
 - Runs end in one of three ways, none solved (the notes are in `linux/README.md`, "Finding a GPU hang"):
   - indirect compute dispatches whose group counts grow every frame (one from 248 to 274,608 groups in 36 s, 2.7 ms
     to over 2 s), until XCL's queue watchdog ends the run. This is the default. `XCL_INDIRECT_MAX_GROUPS=32768`
