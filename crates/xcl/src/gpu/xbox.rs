@@ -671,7 +671,10 @@ pub fn header_qwords(f: &Fssm, limit: usize) -> Vec<(usize, u64)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootKind {
     Constants,
+    /// 64-bit root descriptor (2 user SGPRs)
     Descriptor,
+    /// 32-bit root descriptor (1 user SGPR holding a 32-bit GPU VA)
+    Descriptor32,
     /// one entry per descriptor range of the table
     Table,
     StaticSampler,
@@ -686,6 +689,7 @@ impl RootKind {
         Some(match t {
             0 => RootKind::Constants,
             1 => RootKind::Descriptor,
+            2 => RootKind::Descriptor32,
             3 => RootKind::Table,
             4 => RootKind::StaticSampler,
             5 => RootKind::ViewHeap,
@@ -698,6 +702,7 @@ impl RootKind {
         match self {
             RootKind::Constants => "constants",
             RootKind::Descriptor => "root descriptor",
+            RootKind::Descriptor32 => "root descriptor (32-bit)",
             RootKind::Table => "table",
             RootKind::StaticSampler => "static sampler",
             RootKind::ViewHeap => "view heap",
@@ -791,8 +796,9 @@ fn layout_entries<'a>(d: &'a [u8], rec: usize, at: usize, count_at: usize, what:
 /// ```text
 /// root layout    u32 type | u32 offset in the table (dwords) | u32 user SGPRs | u32 base register
 ///                | u8 first user-data dword | u8 root slot | u16 0
-///                type: 0 constants, 1 root descriptor, 3 table (one entry per range),
-///                4 static sampler, 5 view-heap address, 6 sampler-heap address
+///                type: 0 constants, 1 64-bit root descriptor, 2 32-bit root descriptor,
+///                3 table (one entry per range), 4 static sampler, 5 view-heap address,
+///                6 sampler-heap address
 /// used resource  u8 kind (0 SRV, 1 sampler, 2 CBV, 3 UAV) | u8 root type | u16 0
 ///                | u32 offset in the table (dwords) | u32 register | u32 ?
 ///                | u8 descriptor dwords | u8 first user-data dword | u8 root slot | u8 0
@@ -1148,9 +1154,18 @@ pub(crate) mod tests {
             let e = layout_of(with_layout(cs(), &root, &[], None, Some(at)), 5).unwrap_err();
             assert!(e.contains("do not fit"), "{e}");
         }
+        // 32-bit root descriptor (type 2, 1 user SGPR)
+        let l32 = layout_of(
+            with_layout(cs(), &[root_entry(2, 0, 1, 0, 4, 0)], &[used_entry(2, 2, 0, 0, 4, 4, 0)], None, None),
+            5,
+        )
+        .unwrap();
+        assert_eq!(l32.slots, vec![RootSlot { slot: 0, kind: RootKind::Descriptor32, dword: 4, sgprs: 1 }]);
+        assert_eq!(l32.used[0].via, RootKind::Descriptor32);
+        assert_eq!(RootKind::Descriptor32.name(), "root descriptor (32-bit)");
         // types outside the known ones
-        let e = layout_of(with_layout(cs(), &[root_entry(2, 0, 1, 0, 4, 0)], &[], None, None), 5).unwrap_err();
-        assert_eq!(e, "root-layout entry 0: unknown type 2");
+        let e = layout_of(with_layout(cs(), &[root_entry(7, 0, 1, 0, 4, 0)], &[], None, None), 5).unwrap_err();
+        assert_eq!(e, "root-layout entry 0: unknown type 7");
         let e = layout_of(with_layout(cs(), &root, &[used_entry(4, 3, 0, 0, 4, 8, 0)], None, None), 5).unwrap_err();
         assert_eq!(e, "used-resource entry 0: unknown kind 4");
         let e = layout_of(with_layout(cs(), &root, &[used_entry(0, 7, 0, 0, 4, 8, 0)], None, None), 5).unwrap_err();
