@@ -39,15 +39,10 @@ impl Lw {
         let v = self.selc(le, 0x8000_0000, v);
         self.selc(n, 0, v)
     }
-    /// `f32tof16(e) & 0xFFFF`
-    /// The recompiler's `to_f16_expr`: `f32tof16(e) & 0xFFFF`, or under a program-set
-    /// MODE[3:2] the software conversion with the current mode.
+    /// The recompiler's `to_f16_expr`: binary32 → binary16 rounded in the shader's mode,
+    /// nearest even by default (`legacyF32ToF16` rounds toward zero, #111).
     pub fn to_f16(&mut self, e: Value) -> Value {
-        if self.dyn_rm {
-            return self.to_f16_rounded(e);
-        }
-        let h = self.s.f32_to_f16(e);
-        self.andc(h, 0xFFFF)
+        self.to_f16_rounded(e)
     }
     /// Round an exact binary32 input to binary16 in the selected RDNA mode
     /// (`recomp/emit.rs` `to_f16_rounded_expr`). Legacy `f32tof16` uses

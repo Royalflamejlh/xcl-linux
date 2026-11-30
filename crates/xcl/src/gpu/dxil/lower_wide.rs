@@ -609,6 +609,14 @@ impl Lw {
                 let e = self.un(if name == "v_sin_f16" { op::SIN } else { op::COS }, x);
                 fr(self, e)
             }
+            // fract_f clamps below 1.0 in binary32, but 1 - 2^-24 narrows to 1.0 in binary16 by
+            // nearest even: keep the binary16 result below 1.0 too (0x3BFF), as `recomp/emit.rs`
+            // does (#655)
+            "v_fract_f16" if m.omod == 0 => {
+                let h = f1!(|s: &mut Self, x| s.fract_f(x));
+                let one = self.cmpc(Pred::Eq, h, 0x3C00);
+                self.selc(one, 0x3BFF, h)
+            }
             "v_fract_f16" => f1!(|s: &mut Self, x| s.fract_f(x)),
             "v_floor_f16" => f1!(|s: &mut Self, x| s.un(op::ROUND_NI, x)),
             "v_ceil_f16" => f1!(|s: &mut Self, x| s.un(op::ROUND_PI, x)),
