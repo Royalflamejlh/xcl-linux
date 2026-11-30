@@ -134,6 +134,38 @@ Two switches and a report say, per object, what is on the card and what is in sy
   the table. Set both in the environment XCL starts in, e.g. `XCL_MEM_MAP=10` and
   `VKD3D_MEMORY_LOG=Z:\<a folder>\vkd3d-memory.log`; vkd3d-proton writes one `<file>.<process id>` per process.
 
+### The profiler page
+
+`linux/prof` puts what a run can say about itself on one page for the browser: one local HTML file, nothing loaded
+from anywhere, light and dark, sortable tables. Python 3.12 or newer, standard library only (run here with 3.12 and 3.14).
+Each part is optional, and a tab without its data says which switch gives it:
+
+| Tab | From | Switch on |
+|---|---|---|
+| Overview: frames a second over the run | `logs/xcl.log` | `XCL_ACTIVITY=1` |
+| Overview: cores, memory, GPU use, video memory over the run | `/proc`, `nvidia-smi` | `linux/prof --watch` |
+| CPU: flame graph, top functions | `perf` | `--cpu <s>` or `--watch` |
+| Off-CPU: where threads sleep | `bpftrace` through `sudo -n` | `--off <s>` |
+| Memory: each process by kind; XCL's memory by owner | smaps, the log | `--watch` |
+| Video memory: per object, on the card or in system memory | `logs/mem_map_*.tsv`, the allocation log | `XCL_MEM_MAP=10`; `VKD3D_MEMORY_LOG=Z:\<a folder>\vkd3d-memory.log` on the kit `linux/build-vkd3d.sh` builds |
+| Shaders: GPU time by form, the split wave64 programs ranked | the log | `XCL_GPU_TIMES=3,120`; `XCL_EXCHANGE_COUNTS=1` adds exchanges and spins |
+| Shader pass: progress, the line on its driver compiles | the log | nothing |
+| Log: warnings and errors counted, the last 200 lines | the log | nothing |
+
+```
+linux/prof --logs-dir <XCL's logs folder>              # the page once, after or during a run: xcl-prof.html
+linux/prof --logs-dir <XCL's logs folder> --watch      # while XCL runs: sampled and rebuilt every few seconds
+x86_64-w64-mingw32-nm -C --defined-only target/x86_64-pc-windows-gnu/release/xcl.exe > xcl.syms
+linux/prof --logs-dir <logs folder> --syms xcl.syms --cpu 20      # 20 s of CPU samples with XCL's frames named
+```
+
+`--watch` takes every process named `xcl.exe` (the title and the launch pass's workers; `--pid` picks), and its page
+reloads itself and keeps its tab and place; when the processes are gone the last build stays. `--log <file>` reads
+one log without a logs folder, `--memory-log <file>` an allocation log kept elsewhere, `--out` names the page;
+`linux/prof --help` has the rest. Without `perf`, `bpftrace`, `sudo` or `nvidia-smi` that tab says so and the others
+work. Frames in Windows modules other than `xcl.exe` stay addresses: Wine maps them without a file name.
+The page holds the names and paths in your logs: it is for your own machine.
+
 ### What a direct SPIR-V path could save
 
 Measured with `0005` on `kits/next`, RTX 4070, 2026-11-30: XCL's offline pass (`xcl shaders <package> --precompile
