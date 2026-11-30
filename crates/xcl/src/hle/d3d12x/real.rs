@@ -4704,6 +4704,22 @@ fn pc_feature_size(feature: i32) -> Option<usize> {
         D3D12_FEATURE_D3D12_OPTIONS11 => size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS11>(),
         D3D12_FEATURE_D3D12_OPTIONS12 => size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>(),
         D3D12_FEATURE_D3D12_OPTIONS13 => size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS13>(),
+        D3D12_FEATURE_D3D12_OPTIONS14 => size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS14>(),
+        D3D12_FEATURE_D3D12_OPTIONS15 => size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS15>(),
+        D3D12_FEATURE_D3D12_OPTIONS16 => size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>(),
+        D3D12_FEATURE_D3D12_OPTIONS17 => size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS17>(),
+        D3D12_FEATURE_D3D12_OPTIONS18 => size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS18>(),
+        D3D12_FEATURE_D3D12_OPTIONS19 => size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS19>(),
+        D3D12_FEATURE_D3D12_OPTIONS20 => size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS20>(),
+        D3D12_FEATURE_D3D12_OPTIONS21 => size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS21>(),
+        D3D12_FEATURE_SERIALIZATION => size_of::<D3D12_FEATURE_DATA_SERIALIZATION>(),
+        D3D12_FEATURE_CROSS_NODE => size_of::<D3D12_FEATURE_DATA_CROSS_NODE>(),
+        D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT => size_of::<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT>(),
+        D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT => size_of::<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPE_COUNT>(),
+        D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPES => size_of::<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPES>(),
+        D3D12_FEATURE_DISPLAYABLE => size_of::<D3D12_FEATURE_DATA_DISPLAYABLE>(),
+        D3D12_FEATURE_PLACED_RESOURCE_SUPPORT_INFO => size_of::<D3D12_FEATURE_DATA_PLACED_RESOURCE_SUPPORT_INFO>(),
+        D3D12_FEATURE_HARDWARE_COPY => size_of::<D3D12_FEATURE_DATA_HARDWARE_COPY>(),
         _ => return None,
     })
 }
@@ -4742,10 +4758,18 @@ type CheckFeatureSupportFn = unsafe extern "system" fn(*mut c_void, i32, *mut u8
 
 /// `dev_check_feature_support` with the PC device's own CheckFeatureSupport `f`.
 pub(super) unsafe fn check_feature_support_x(f: CheckFeatureSupportFn, this: *mut c_void, feature: i32, data: *mut u8, size: u32) -> HRESULT {
-    let console = console_format_query(feature, data, size);
+    let console_fmt = console_format_query(feature, data, size);
+    let console_node = single_adapter_node_query(feature, data, size);
+    let console_msaa_flags = multisample_flags_query(feature, data, size);
     let hr = check_feature_support_pc(f, this, feature, data, size);
-    if let Some(format) = console {
+    if let Some(format) = console_fmt {
         (data as *mut u32).write_unaligned(format);
+    }
+    if let Some(node) = console_node {
+        (data as *mut u32).write_unaligned(node);
+    }
+    if let Some(flags) = console_msaa_flags {
+        (data.add(8) as *mut u32).write_unaligned(flags);
     }
     hr
 }
@@ -4755,6 +4779,19 @@ fn feature_takes_format(feature: i32) -> bool {
     matches!(
         D3D12_FEATURE(feature),
         D3D12_FEATURE_FORMAT_SUPPORT | D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS | D3D12_FEATURE_FORMAT_INFO | D3D12_FEATURE_PLACED_RESOURCE_SUPPORT_INFO
+    )
+}
+
+/// The features whose data starts with a single-adapter `NodeIndex` field.
+fn feature_takes_node_index(feature: i32) -> bool {
+    matches!(
+        D3D12_FEATURE(feature),
+        D3D12_FEATURE_ARCHITECTURE
+            | D3D12_FEATURE_ARCHITECTURE1
+            | D3D12_FEATURE_SERIALIZATION
+            | D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT
+            | D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT
+            | D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPES
     )
 }
 
@@ -4769,6 +4806,33 @@ unsafe fn console_format_query(feature: i32, data: *mut u8, size: u32) -> Option
     (pc != format).then(|| {
         (data as *mut u32).write_unaligned(pc);
         format
+    })
+}
+
+/// On a single-adapter PC device, a non-zero `NodeIndex` fails with `E_INVALIDARG`; query node 0
+/// and restore the caller's value afterwards.
+unsafe fn single_adapter_node_query(feature: i32, data: *mut u8, size: u32) -> Option<u32> {
+    if !feature_takes_node_index(feature) || data.is_null() || size < 4 {
+        return None;
+    }
+    let node = (data as *const u32).read_unaligned();
+    (node != 0).then(|| {
+        (data as *mut u32).write_unaligned(0);
+        node
+    })
+}
+
+/// Strip console-only flag bits from `D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS::Flags`
+/// (offset 8; PC only allows `TILED_RESOURCE`) and restore the caller's flags afterwards.
+unsafe fn multisample_flags_query(feature: i32, data: *mut u8, size: u32) -> Option<u32> {
+    if D3D12_FEATURE(feature) != D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS || data.is_null() || size < 12 {
+        return None;
+    }
+    let flags = (data.add(8) as *const u32).read_unaligned();
+    let pc = flags & D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_TILED_RESOURCE.0 as u32;
+    (pc != flags).then(|| {
+        (data.add(8) as *mut u32).write_unaligned(pc);
+        flags
     })
 }
 
@@ -17448,4 +17512,78 @@ mod heap_release_order_tests {
         assert_eq!(kept.map(|heap| heap.size), Some(0x2_0000), "the final Release must not remove replacement bookkeeping");
     }
 }
+
+#[cfg(test)]
+mod check_feature_support_tests {
+    use super::*;
+
+    fn warp_device() -> Option<ID3D12Device> {
+        let mut dev: Option<ID3D12Device> = None;
+        unsafe {
+            let warp = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()).ok()?;
+            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).ok()?;
+        }
+        dev
+    }
+
+    #[test]
+    fn pc_feature_size_covers_modern_options_and_placed_support() {
+        assert_eq!(pc_feature_size(D3D12_FEATURE_D3D12_OPTIONS14.0), Some(std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS14>()));
+        assert_eq!(pc_feature_size(D3D12_FEATURE_D3D12_OPTIONS19.0), Some(std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS19>()));
+        assert_eq!(pc_feature_size(D3D12_FEATURE_D3D12_OPTIONS21.0), Some(std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS21>()));
+        assert_eq!(pc_feature_size(D3D12_FEATURE_PLACED_RESOURCE_SUPPORT_INFO.0), Some(std::mem::size_of::<D3D12_FEATURE_DATA_PLACED_RESOURCE_SUPPORT_INFO>()));
+        assert_eq!(pc_feature_size(D3D12_FEATURE_SERIALIZATION.0), Some(std::mem::size_of::<D3D12_FEATURE_DATA_SERIALIZATION>()));
+        assert_eq!(pc_feature_size(D3D12_FEATURE_CROSS_NODE.0), Some(std::mem::size_of::<D3D12_FEATURE_DATA_CROSS_NODE>()));
+        assert_eq!(pc_feature_size(D3D12_FEATURE_DISPLAYABLE.0), Some(std::mem::size_of::<D3D12_FEATURE_DATA_DISPLAYABLE>()));
+    }
+
+    #[test]
+    fn warp_check_feature_support_sanitizes_size_node_index_and_msaa_flags() {
+        let Some(dev) = warp_device() else { return crate::gpu::recomp::runner::skip_test("no WARP device") };
+        let this = dev.as_raw();
+        let slot = super::layout::slot(super::layout::find("ID3D12Device").unwrap(), "CheckFeatureSupport").unwrap();
+        let f: CheckFeatureSupportFn = unsafe { std::mem::transmute(*vt(this).add(slot)) };
+
+        // 1. Oversized console OPTIONS14 struct retries with PC size and zeros trailing bytes.
+        let pc_sz = std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS14>();
+        let mut buf = vec![0xAAu8; pc_sz + 8];
+        let hr = unsafe { check_feature_support_x(f, this, D3D12_FEATURE_D3D12_OPTIONS14.0, buf.as_mut_ptr(), buf.len() as u32) };
+        assert!(hr >= 0, "oversized OPTIONS14 failed: {hr:#x}");
+        assert!(buf[pc_sz..].iter().all(|&b| b == 0), "trailing console bytes must be zeroed");
+
+        // 2. Single-adapter ARCHITECTURE1 query with NodeIndex > 0 clamps to 0 and restores caller's NodeIndex.
+        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1 { NodeIndex: 1, ..Default::default() };
+        let hr = unsafe {
+            check_feature_support_x(
+                f,
+                this,
+                D3D12_FEATURE_ARCHITECTURE1.0,
+                &mut arch as *mut _ as *mut u8,
+                std::mem::size_of_val(&arch) as u32,
+            )
+        };
+        assert!(hr >= 0, "ARCHITECTURE1 with NodeIndex 1 failed: {hr:#x}");
+        assert_eq!(arch.NodeIndex, 1, "caller NodeIndex must be restored");
+
+        // 3. MULTISAMPLE_QUALITY_LEVELS with console flag bits strips unknown bits and restores caller's Flags.
+        let mut ms = D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleCount: 4,
+            Flags: D3D12_MULTISAMPLE_QUALITY_LEVEL_FLAGS(0x10),
+            NumQualityLevels: 0,
+        };
+        let hr = unsafe {
+            check_feature_support_x(
+                f,
+                this,
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS.0,
+                &mut ms as *mut _ as *mut u8,
+                std::mem::size_of_val(&ms) as u32,
+            )
+        };
+        assert!(hr >= 0 && ms.NumQualityLevels >= 1, "MULTISAMPLE_QUALITY_LEVELS with console flags failed: {hr:#x} levels={}", ms.NumQualityLevels);
+        assert_eq!(ms.Flags, D3D12_MULTISAMPLE_QUALITY_LEVEL_FLAGS(0x10), "caller Flags must be restored");
+    }
+}
+
 
