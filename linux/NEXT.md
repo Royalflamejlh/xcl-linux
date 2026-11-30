@@ -27,11 +27,13 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
 ## Where it stands (RTX 4060 Ti 16 GB and RTX 4070 12 GB, Wine 11.21, NVIDIA 615.71, 2026-11-30)
 
 - It boots and gets into the title, about 1,500 to 1,800 frames, at 1 to 5 frames a second. It is not playable.
-- One large compute program decides how a run ends, and neither form of it works yet:
-  - in the plain form (the default since upstream #3516) it takes 2 to 3 s of GPU time every frame, and XCL's
-    queue watchdog ends the run;
-  - in the compact form (`XCL_COMPACT_TABLE_WORDS=32768`) the device was removed in 4 of 4 runs at frames 1,398 to
-    1,787 (NVIDIA Xid 109 in some), and its first driver compile took more than 28 GB of memory in one worker.
+- Runs end in one of three ways, none solved (the notes are in `linux/README.md`, "Finding a GPU hang"):
+  - indirect compute dispatches whose group counts grow every frame (one from 248 to 274,608 groups in 36 s, 2.7 ms
+    to over 2 s), until XCL's queue watchdog ends the run. This is the default. `XCL_INDIRECT_MAX_GROUPS=32768`
+    refuses the large ones: 273 s in the world against 44 s, 1 run, with whatever those passes draw missing;
+  - with `XCL_COMPACT_TABLE_WORDS=32768` (one large program in its compact form), NVIDIA Xid 109 at the first world
+    frames in 2 of 4 runs, 0 of 3 at the default; its first driver compile took more than 28 GB in one worker;
+  - once at the default, Xid 109 after 273 s in the world with one draw running for 3 s.
 - Programs split in halves for 32-lane cards are the next cost: about a third of the measured GPU time on an
   earlier build. `XCL_EXCHANGE_COUNTS=1` counts their exchanges; a run with it on is several times slower in those
   programs, so its timings are not to be compared with a run without it.
