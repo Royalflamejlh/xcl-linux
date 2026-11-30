@@ -284,7 +284,10 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   With presentation disabled, preparation runs without a window. A staged corpus still gates
   launch when the null renderer is selected. For an unstaged title set `XCL_PREPARE=0`
   to skip startup preparation, or `XCL_PREPARE_GRAPHICS=0` to skip optional graphics history.
-  `XCL_PREPARE_CACHE_ONLY=1` instead stops launch if the complete native cache cannot be reused.
+  Once earlier runs have used at least 1,000 shaders (`XCL_PREPARE_USED_MIN`), only those are
+  prepared and the title translates the rest as it asks for them; a shorter list, such as one
+  left by a run that ended in the menus, prepares every record. `XCL_PREPARE_ALL=1` always
+  prepares every record. `XCL_PREPARE_CACHE_ONLY=1` instead stops launch if the complete native cache cannot be reused.
   `xcl cache status <game>` reports the saved and current identities without preparing pipelines.
   Under Series S (`lockhart`) the usage manifests and graphics history use `-lockhart` file names.
   `XCL_PREPARE_HISTORY_PRESENT=N` instead prepares at most 500 compute and exact graphics/mesh
