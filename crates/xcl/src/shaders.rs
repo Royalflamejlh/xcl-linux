@@ -3758,6 +3758,7 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut 
     let counts: Vec<AtomicUsize> = (0..workers).map(|_| AtomicUsize::new(0)).collect();
     let summaries: Vec<Mutex<String>> = (0..workers).map(|_| Mutex::new(String::new())).collect();
     let mut children = Vec::new();
+    crate::compile_budget::pass_begin();
     for i in 0..workers {
         let mut worker = command(i);
         worker.env(crate::compile_budget::WORKERS, workers.to_string());

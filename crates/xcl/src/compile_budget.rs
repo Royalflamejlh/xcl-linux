@@ -8,7 +8,9 @@
 //! take more than the whole budget runs alone. After five-star-recomp's `CompileBudget`.
 //!
 //! `XCL_COMPILE_BUDGET_MB=<MB>`: the budget; 0: none. Unset: the physical RAM less 24 GB,
-//! between 4 and 32 GB.
+//! between 4 and 32 GB; for a preparation's worker processes, the physical memory available
+//! when they start less 8 GB, 4 GB at least. Their compiles also start only in what is available
+//! at that moment less the 8 GB, and the budget is that when it is more.
 //!
 //! The preparation's worker processes build one pipeline at a time each, and several of them
 //! in a 10 - 17 GB compile at once ended the pass. They share one budget: their parent names a
@@ -24,6 +26,7 @@
 //! of the budget (`compile_costs::pick`). `XCL_COMPILE_SCHED=0`: nothing is recorded or read,
 //! and the programs are built in the order they are translated.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -38,6 +41,7 @@ const MB: u64 = 1 << 20;
 const GB: u64 = 1 << 30;
 const LEAST_ESTIMATE: u64 = 64 * MB;
 const TITLE_RESERVE: u64 = 24 * GB;
+const PASS_RESERVE: u64 = 8 * GB;
 
 pub(crate) struct Budget {
     /// 0: no budget
@@ -131,6 +135,10 @@ const ENTRY: usize = 16;
 const ENTRIES: usize = 256;
 const RUNS: u32 = 1;
 const WAITS: u32 = 2;
+/// numbers of a pass after the entries of a shared budget's mapping
+const COUNTS: usize = 8;
+/// the budget from the memory available at the pass's start; 0: `Shared::bytes`
+const START: usize = 0;
 
 /// The compiles of a shared budget in its mapping's bytes, 16 for each: process id, `RUNS` or
 /// `WAITS` (0: free), expected bytes.
@@ -160,8 +168,9 @@ impl Holders<'_> {
         Some(i)
     }
 
-    /// The compile of entry `i` runs from now, if it fits beside the others (`Budget::fits`).
-    fn start(&mut self, i: usize, budget: u64) -> bool {
+    /// The compile of entry `i` runs from now, if it fits beside the others (`Budget::fits`) and
+    /// takes no more than `most`, or nothing runs.
+    fn start(&mut self, i: usize, budget: u64, most: u64) -> bool {
         let (pid, _, cost) = self.get(i);
         let (mut running, mut used, mut alone_waiting) = (0usize, 0u128, false);
         for (_, state, other) in (0..self.len()).filter(|&k| k != i).map(|k| self.get(k)) {
@@ -174,7 +183,7 @@ impl Holders<'_> {
                 _ => {}
             }
         }
-        let fits = if cost > budget { running == 0 } else { !alone_waiting && used + cost as u128 <= budget as u128 };
+        let fits = if cost > budget.min(most) { running == 0 } else { !alone_waiting && used + cost as u128 <= budget as u128 };
         if fits {
             self.put(i, pid, RUNS, cost);
         }
@@ -211,15 +220,28 @@ pub(crate) struct Shared {
 
 impl Shared {
     const LOOK: Duration = Duration::from_millis(50);
+    const SIZE: usize = ENTRY * ENTRIES + 8 * COUNTS;
+
+    fn count(&self, i: usize) -> &AtomicU64 {
+        unsafe { &*((self.view + ENTRY * ENTRIES) as *const AtomicU64).add(i) }
+    }
+
+    /// The budget now and the most one compile may take.
+    fn now(&self) -> (u64, u64) {
+        match self.count(START).load(Ordering::Relaxed) {
+            0 => (self.bytes, u64::MAX),
+            start => budget_now(start, available_physical()),
+        }
+    }
 
     fn open(name: &str, bytes: u64) -> Option<Shared> {
         let wide = |s: String| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         unsafe {
-            let mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, (ENTRY * ENTRIES) as u32, wide(format!("{name}-map")).as_ptr());
+            let mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, Self::SIZE as u32, wide(format!("{name}-map")).as_ptr());
             if mapping.is_null() {
                 return None;
             }
-            let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, ENTRY * ENTRIES).Value;
+            let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, Self::SIZE).Value;
             let mutex = CreateMutexW(std::ptr::null(), 0, wide(format!("{name}-lock")).as_ptr());
             if view.is_null() || mutex.is_null() {
                 return None;
@@ -246,13 +268,14 @@ impl Shared {
         let mut entry = None;
         let mut waited = false;
         loop {
+            let (budget, most) = self.now();
             let runs = self.locked(|holders| {
                 if waited {
                     holders.prune(|other| other == pid || process_alive(other));
                 }
                 entry = entry.or_else(|| holders.claim(pid, cost));
                 match entry {
-                    Some(i) if waits => holders.start(i, self.bytes),
+                    Some(i) if waits => holders.start(i, budget, most),
                     Some(i) => {
                         holders.put(i, pid, RUNS, cost);
                         true
@@ -305,10 +328,31 @@ fn per_byte_of(set: Option<&str>) -> Option<u64> {
     set.and_then(|v| v.trim().parse::<u64>().ok())
 }
 
-fn total_physical() -> Option<u64> {
+/// A pass's budget with `free` bytes of physical memory available at its start; 0: unknown.
+fn pass_budget(free: Option<u64>) -> u64 {
+    free.map_or(0, |free| free.saturating_sub(PASS_RESERVE).max(4 * GB))
+}
+
+/// The budget of a pass that started with `start`, and the most one compile may take, with
+/// `free` bytes of physical memory available now.
+fn budget_now(start: u64, free: Option<u64>) -> (u64, u64) {
+    let Some(free) = free else { return (start, u64::MAX) };
+    let most = free.saturating_sub(PASS_RESERVE);
+    (start.max(most), most)
+}
+
+fn memory_status() -> Option<MEMORYSTATUSEX> {
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m)
+}
+
+fn total_physical() -> Option<u64> {
+    memory_status().map(|m| m.ullTotalPhys)
+}
+
+fn available_physical() -> Option<u64> {
+    memory_status().map(|m| m.ullAvailPhys)
 }
 
 enum Process {
@@ -354,7 +398,10 @@ fn budget() -> &'static (Process, Option<u64>, Option<crate::compile_costs::Cost
         );
         let budget = match shared {
             Some(shared) => {
-                crate::xlog_info!("Driver compile budget: {} MB shared with the other preparation workers, {note}", whole / MB);
+                match shared.count(START).load(Ordering::Relaxed) {
+                    0 => crate::xlog_info!("Driver compile budget: {} MB shared with the other preparation workers, {note}", whole / MB),
+                    start => crate::xlog_info!("Driver compile budget: {} MB of the memory available shared with the other preparation workers, {note}", start / MB),
+                }
                 Process::Shared(shared)
             }
             None => {
@@ -382,7 +429,11 @@ pub(crate) fn expected(name: Option<&str>, dxil_bytes: usize) -> u64 {
 pub(crate) fn room() -> (u64, bool) {
     match &budget().0 {
         Process::Own(budget) => budget.room(),
-        Process::Shared(shared) => shared.locked(|holders| holders.room(shared.bytes)),
+        Process::Shared(shared) => {
+            let (budget, most) = shared.now();
+            let (left, idle) = shared.locked(|holders| holders.room(budget));
+            (left.min(most), idle)
+        }
     }
 }
 
@@ -400,19 +451,30 @@ pub(crate) fn enter(name: Option<&str>, dxil_bytes: usize, waits: bool) -> Enter
     Entered { _measured: measured, _admitted: admitted }
 }
 
+fn made() -> Option<&'static (String, Shared)> {
+    static MADE: OnceLock<Option<(String, Shared)>> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let name = format!("Local\\xcl-compile-budget-{}", std::process::id());
+        // (never closed: the workers come and go)
+        let shared = Shared::open(&name, 0);
+        if shared.is_none() {
+            crate::xlog_warn!("Driver compile budget: {name} cannot be made – each preparation worker has a budget of its own");
+        }
+        shared.map(|shared| (name, shared))
+    }).as_ref()
+}
+
 /// The name of the budget this process's preparation workers share, made at the first call;
 /// None: it could not be made.
 pub(crate) fn shared_name() -> Option<&'static str> {
-    static NAME: OnceLock<Option<String>> = OnceLock::new();
-    NAME.get_or_init(|| {
-        let name = format!("Local\\xcl-compile-budget-{}", std::process::id());
-        // (never closed: the workers come and go)
-        let made = Shared::open(&name, 0).is_some();
-        if !made {
-            crate::xlog_warn!("Driver compile budget: {name} cannot be made – each preparation worker has a budget of its own");
-        }
-        made.then_some(name)
-    }).as_deref()
+    made().map(|(name, _)| name.as_str())
+}
+
+/// A pass of preparation workers starts: their budget is from the memory available now.
+pub(crate) fn pass_begin() {
+    let Some((_, shared)) = made() else { return };
+    let follows = scheduled() && std::env::var_os("XCL_COMPILE_BUDGET_MB").is_none();
+    shared.count(START).store(if follows { pass_budget(available_physical()) } else { 0 }, Ordering::Relaxed);
 }
 
 /// One line on the compiles that waited for the budget, when any did.
@@ -520,18 +582,18 @@ mod tests {
         let mut holders = Holders(&mut bytes);
         let a = holders.claim(1, 60).unwrap();
         let b = holders.claim(2, 60).unwrap();
-        assert!(holders.start(a, 100));
-        assert!(!holders.start(b, 100));
+        assert!(holders.start(a, 100, u64::MAX));
+        assert!(!holders.start(b, 100, u64::MAX));
         let big = holders.claim(3, 500).unwrap();
-        assert!(!holders.start(big, 100), "not beside a running compile");
+        assert!(!holders.start(big, 100, u64::MAX), "not beside a running compile");
         holders.release(a);
-        assert!(!holders.start(b, 100), "nothing starts ahead of the one that waits to run alone");
-        assert!(holders.start(big, 100));
-        assert!(!holders.start(b, 100), "nothing starts beside it");
+        assert!(!holders.start(b, 100, u64::MAX), "nothing starts ahead of the one that waits to run alone");
+        assert!(holders.start(big, 100, u64::MAX));
+        assert!(!holders.start(b, 100, u64::MAX), "nothing starts beside it");
         holders.release(big);
-        assert!(holders.start(b, 100));
+        assert!(holders.start(b, 100, u64::MAX));
         let c = holders.claim(4, 40).unwrap();
-        assert!(holders.start(c, 100));
+        assert!(holders.start(c, 100, u64::MAX));
         assert!(holders.claim(5, 1).is_some() && holders.claim(6, 1).is_some());
         assert!(holders.claim(7, 1).is_none(), "every entry is taken");
         assert_eq!(holders.room(100), (0, false), "b and c run; those that wait take nothing");
@@ -542,18 +604,39 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_has_what_is_available_less_8_gb_and_a_compile_starts_in_what_is_available_now() {
+        assert_eq!(pass_budget(Some(40 * GB)), 32 * GB);
+        assert_eq!(pass_budget(Some(9 * GB)), 4 * GB);
+        assert_eq!(pass_budget(None), 0);
+        assert_eq!(budget_now(32 * GB, Some(40 * GB)), (32 * GB, 32 * GB));
+        assert_eq!(budget_now(32 * GB, Some(20 * GB)), (32 * GB, 12 * GB), "memory went elsewhere");
+        assert_eq!(budget_now(4 * GB, Some(50 * GB)), (42 * GB, 42 * GB), "memory came back");
+        assert_eq!(budget_now(32 * GB, None), (32 * GB, u64::MAX));
+        let mut bytes = [0u8; 4 * ENTRY];
+        let mut holders = Holders(&mut bytes);
+        let (a, b, c) = (holders.claim(1, 20).unwrap(), holders.claim(2, 50).unwrap(), holders.claim(3, 30).unwrap());
+        assert!(holders.start(a, 100, 40));
+        assert!(!holders.start(b, 100, 40), "fits the budget, not what is available");
+        assert!(holders.start(c, 100, 40));
+        holders.release(a);
+        assert!(!holders.start(b, 100, 40));
+        holders.release(c);
+        assert!(holders.start(b, 100, 40), "nothing runs");
+    }
+
+    #[test]
     fn a_dead_process_leaves_its_shared_budget() {
         let mut bytes = [0u8; 4 * ENTRY];
         let mut holders = Holders(&mut bytes);
         let dead = holders.claim(7, 90).unwrap();
-        assert!(holders.start(dead, 100));
+        assert!(holders.start(dead, 100, u64::MAX));
         let dead_waiter = holders.claim(7, 500).unwrap();
         let live = holders.claim(8, 60).unwrap();
-        assert!(!holders.start(live, 100));
+        assert!(!holders.start(live, 100, u64::MAX));
         holders.prune(|pid| pid != 7);
         assert_eq!(holders.get(dead), (0, 0, 0));
         assert_eq!(holders.get(dead_waiter), (0, 0, 0));
-        assert!(holders.start(live, 100));
+        assert!(holders.start(live, 100, u64::MAX));
         assert_eq!(holders.get(live), (8, RUNS, 60));
     }
 
