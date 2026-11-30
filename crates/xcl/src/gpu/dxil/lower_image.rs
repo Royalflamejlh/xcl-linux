@@ -1352,7 +1352,7 @@ impl Lw {
                             [v[0]; 4]
                         }
                         (Some(z), _, _, _) => {
-                            let v = lw.s.sample_cmp(tex, smp, &coord, &[], *z, if dim == 3 { None } else { cl });
+                            let v = lw.s.sample_cmp(tex, smp, &coord, &[], *z, cl);
                             [v[0]; 4]
                         }
                         (None, Some((dx, dy)), _, _) if dim == 3 => {
@@ -1379,7 +1379,7 @@ impl Lw {
                         }
                         (None, Some((dx, dy)), _, _) => lw.s.sample_grad(tex, smp, &coord, &[], dx, dy, cl),
                         (None, None, Some(l), _) => lw.s.sample_level(tex, smp, &coord, &[], *l),
-                        (None, None, None, Some(b)) if ps => lw.s.sample_bias(tex, smp, &coord, &[], *b, if dim == 3 { None } else { cl }),
+                        (None, None, None, Some(b)) if ps => lw.s.sample_bias(tex, smp, &coord, &[], *b, cl),
                         (None, None, None, Some(b)) => {
                             let l = floor(lw, *b);
                             lw.s.sample_level(tex, smp, &coord, &[], l)
@@ -1389,7 +1389,7 @@ impl Lw {
                             let l = floor(lw, z);
                             lw.s.sample_level(tex, smp, &coord, &[], l)
                         }
-                        _ => lw.s.sample(tex, smp, &coord, &[], if dim == 3 { None } else { cl }),
+                        _ => lw.s.sample(tex, smp, &coord, &[], cl),
                     }
                 };
                 Ok(r)
