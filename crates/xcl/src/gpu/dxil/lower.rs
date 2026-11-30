@@ -345,6 +345,8 @@ pub struct Lw {
     /// split form: SGPRs whole-live after each instruction (`recomp::x64_masks::by_pc`)
     pub whole_live: std::collections::BTreeMap<u64, u128>,
     pub(super) mask_batch_end: std::collections::BTreeMap<u64, bool>,
+    pub(super) spill: super::lane_spill::Plan,
+    pub(super) spill_vars: HashMap<super::lane_spill::Slot, u32>,
     pub(super) waterfall_ssamp: std::collections::BTreeMap<u64, u64>,
     pub(super) pending_masks: Vec<(Dst, Value)>,
     /// pixel shaders: compares whose mask needs less than the per-quad form (`recomp::ps_masks`)

@@ -1928,6 +1928,15 @@ impl Lw {
         VAR_TMP + self.ntmp
     }
 
+    pub(super) fn spill_var(&mut self, slot: super::lane_spill::Slot) -> u32 {
+        if let Some(&var) = self.spill_vars.get(&slot) {
+            return var;
+        }
+        let var = self.tmp_var();
+        self.spill_vars.insert(slot, var);
+        var
+    }
+
     /// 64-bit atomic at `a`; data at VGPRs `data`/+1, compare at `cmp`/+1; old → `dst` (GLC).
     #[allow(clippy::too_many_arguments)]
     fn atomic64(&mut self, d: &Decoded, op: &str, a: Value, data: u64, cmp: u64, glc: bool, dst: u64, active: Value) -> LResult<()> {

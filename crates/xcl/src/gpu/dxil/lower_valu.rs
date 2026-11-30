@@ -1057,8 +1057,16 @@ impl Lw {
                 return Ok(());
             }
             "v_readlane_b32" => {
-                let l = self.andc(b, wmask);
-                let t = self.read_lane_uniform(a, l);
+                let t = match self.spill.reads.get(&d.pc).copied() {
+                    Some(slot) => {
+                        let var = self.spill_var(slot);
+                        self.rd(var)
+                    }
+                    None => {
+                        let l = self.andc(b, wmask);
+                        self.read_lane_uniform(a, l)
+                    }
+                };
                 self.write32(&dst, t);
                 return Ok(());
             }
@@ -1069,6 +1077,10 @@ impl Lw {
                     let me = self.cmp(Pred::Eq, lane, l);
                     let v = self.sel(me, a, cur);
                     self.wr(VAR_VGPR + n as u32, v);
+                }
+                if let Some(slot) = self.spill.stores.get(&d.pc).copied() {
+                    let var = self.spill_var(slot);
+                    self.wr(var, a);
                 }
                 return Ok(());
             }

@@ -549,6 +549,10 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   12 288 words: `XCL_COMPACT_TABLE_WORDS` raises that, up to 32 768) and `XCL_PER_LANE` keep
   only the thread's 65 536 passes in all. `XCL_DISPATCH_LOOP_BUDGET=0` leaves every loop the
   thread's 65 536 passes, as before (to compare).
+- A scalar that a compute program keeps in a lane of a vector register (`v_writelane`) and reads
+  back (`v_readlane`) is taken from the thread's own copy by the direct DXIL translator (outside
+  its compact form), so on a GPU with 32-lane waves the two halves of a wave64 program do not
+  meet for it. `XCL_SPILL_FORWARD=0` makes each such read a lane read again (to compare).
 - With `XCL_DRED=1`, a D3D12 device removal logs GPU breadcrumbs in `xcl.log`.
   XCL examines up to 4,096 command lists and reports up to 64 unfinished lists, starting with
   those on which the GPU completed at least one operation. For each, it names the translated

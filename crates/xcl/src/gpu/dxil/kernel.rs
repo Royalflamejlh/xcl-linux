@@ -113,12 +113,14 @@ pub(crate) use super::compact::COMPACT_MIN_FOR_TEST;
 
 /// Non-default `XCL_DIRECT_COMPACT_NEST` cache tag for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
-    // (with a table limit other than the default too, `compact::table_words_tag`)
-    match (super::compact::nest_mode().cache_tag(), super::compact::table_words_tag()) {
-        (n, None) => n,
-        (None, t) => t,
-        (Some(n), Some(t)) => Some(format!("{n}-{t}")),
-    }
+    // (with a table limit other than the default too, `compact::table_words_tag`, and `XCL_SPILL_FORWARD=0`)
+    let tags = [
+        super::compact::nest_mode().cache_tag(),
+        super::compact::table_words_tag(),
+        (!super::lane_spill::enabled()).then(|| "xcl-spill-forward-0".to_string()),
+    ];
+    let tags: Vec<String> = tags.into_iter().flatten().collect();
+    (!tags.is_empty()).then(|| tags.join("-"))
 }
 
 /// `translate_full` in the compact form (`compact = true`) or the plain one.
@@ -463,6 +465,9 @@ fn translate_on_this_thread(
     if let Some(p) = &plan {
         crate::xlog_info!("[SHADER] direct DXIL compact form: {} blocks of {} kinds", p.order.len(), p.rep.len());
     }
+    if plan.is_none() && (compute || kernel) && super::lane_spill::enabled() {
+        lw.spill = super::lane_spill::plan(&cfg, o.wave64);
+    }
     let n = cfg.blocks.len();
     let mut heads: Vec<Option<Block>> = vec![None; n];
     let entry = *cfg.rpo.first().ok_or("empty program")?;
@@ -790,6 +795,8 @@ impl Lw {
             whole_live: Default::default(),
             ps_masks: Default::default(),
             mask_batch_end: Default::default(),
+            spill: Default::default(),
+            spill_vars: HashMap::new(),
             waterfall_ssamp: Default::default(),
             pending_masks: Vec::new(),
             guard_override: None,
