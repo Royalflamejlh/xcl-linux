@@ -5429,6 +5429,12 @@ fn gpu_sparse_vram_descriptors_buffers_and_xmem() {
     // 4 windows, or 16 with `XCL_UMA_WINDOWS=16` (windows 0..3 as with 4; then view windows and
     // windows without memory)
     assert_eq!(u.shader_windows(), crate::gpu::uma::configured_runtime_windows(), "runtime layout has the configured shader windows");
+    // 16 windows keep 4 sparse windows, so the coherent window is window 4, which this program's
+    // 4 root-UAV windows do not reach (`XCL_SPARSE_WINDOWS=3` runs it with 16 windows)
+    if u.committed_window() != Some(3) {
+        runner::skip_test("the coherent window is not window 3");
+        return;
+    }
     assert!(u.is_sparse_window(0) && u.is_sparse_window(1) && u.is_sparse_window(2), "windows 0..2 sparse VRAM");
     assert!(u.is_committed_window(3), "window 3 coherent committed RAM");
     let windows = crate::hle::d3d12x::real::uma_window_vas();
