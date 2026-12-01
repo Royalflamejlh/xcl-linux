@@ -290,9 +290,11 @@ before an LDS access. The program is rewritten before translation into a wave32 
 Not covered, and left to the split form above: more than 128 VGPRs, `ds_bpermute` /
 `ds_permute`, `ds_append` / `ds_consume` and the GDS, loads into LDS, scratch, `s_movrel*` /
 `v_movrel*`, calls and indirect jumps, `src_vccz` / `src_execz` / `lds_direct` as operands,
-EXEC or VCC as a memory instruction's operand, and a vector instruction whose two copies
-each write a scalar the other reads. `XCL_WAVE64_FOLD=0` turns the form off (the translated
-cache keys on it). `wave64_fold_census` (an ignored test, `XCL_SAMPLE_RPF`) counts a pack's
+EXEC or VCC as a memory instruction's operand, a vector instruction whose two copies
+each write a scalar the other reads, and a program whose compact form's tables pass their
+limit once folded (each copy of a repeated memory access is a block of its own in that
+form). `XCL_WAVE64_FOLD=0` turns the form off (the translated cache keys on it).
+`wave64_fold_census` (an ignored test, `XCL_SAMPLE_RPF`) counts a pack's
 wave64 compute programs by what happens to them.
 
 It assumes what the wave32 path assumes of a one-dimensional group: a hardware wave holds 32

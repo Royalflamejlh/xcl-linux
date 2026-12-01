@@ -488,6 +488,10 @@ fn translate_on_this_thread(
         Some(true) => super::compact::plan(&cfg, &lw),
         None => super::compact::automatic_plan(&cfg, &lw, compute && split),
     };
+    // folded, a program's tables can pass the limit its split form's stay under
+    if fold.is_some() && plan.is_none() && compact.is_none() && super::compact::wanted_plan(&cfg, &lw, false).is_some_and(|p| !super::compact::fits(&p)) {
+        return Err("a folded program whose compact tables pass their limit".into());
+    }
     if let Some(p) = &plan {
         crate::xlog_info!("[SHADER] direct DXIL compact form: {} blocks of {} kinds", p.order.len(), p.rep.len());
     }
