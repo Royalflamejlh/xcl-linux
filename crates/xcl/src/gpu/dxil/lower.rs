@@ -396,6 +396,8 @@ pub struct Lw {
     /// split form: the program writes LDS (`recomp::emit::writes_lds`), so its LDS reads and
     /// atomics keep the console wave's order (`VAR_XLW`)
     pub writes_lds: bool,
+    /// where a folded program's upper copies of ADD_TID accesses are (`fold::Twins::upper_tid`)
+    pub lane_plus_32: Vec<u64>,
 }
 
 impl Lw {

@@ -1352,7 +1352,7 @@ impl Lw {
             let t = self.andc(t, 1);
             let on = self.cmpc(Pred::Ne, t, 0);
             let z = self.c(0);
-            let lane = self.lane;
+            let lane = self.tid_lane();
             self.sel(on, lane, z)
         };
         let voff = if offen { self.vreg(vaddr + idxen as u64) } else { self.c(0) };
@@ -2034,7 +2034,7 @@ impl Lw {
             let t = self.andc(t, 1);
             let on = self.cmpc(Pred::Ne, t, 0);
             let z = self.c(0);
-            let lane = self.lane;
+            let lane = self.tid_lane();
             self.sel(on, lane, z)
         };
         let voff = if offen { self.vreg(vaddr + idxen as u64) } else { self.c(0) };
@@ -2153,7 +2153,7 @@ impl Lw {
         let a = if op.ends_with("_addtid") {
             self.addtid_window(d, store);
             let saddr = Self::fv(d, "SADDR");
-            let lane = self.lane;
+            let lane = self.tid_lane();
             let l4 = self.shlc(lane, 2);
             let base = match saddr {
                 0x7D | 0x7F => l4,
@@ -2470,6 +2470,14 @@ impl Lw {
         let vs = self.bin(BinOp::Shl, vm, sh);
         self.s.gs_atomic(RmwOp::Or, g, i, vs);
         Ok(())
+    }
+
+    /// The lane an ADD_TID access counts: console lane t + 32 in a folded program's upper copy.
+    fn tid_lane(&mut self) -> Value {
+        if self.lane_plus_32.binary_search(&self.pc).is_ok() {
+            return self.addc(self.lane, 32);
+        }
+        self.lane
     }
 
     /// `ds_swizzle_b32`'s source lane of this lane (`emit::swizzle_lane`; the upper
