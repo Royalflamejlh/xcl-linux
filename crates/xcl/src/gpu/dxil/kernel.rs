@@ -511,12 +511,12 @@ fn translate_on_this_thread(
     let kernel = matches!(entry, Entry::Kernel);
     let follow_loads = matches!(entry, Entry::Kernel | Entry::Compute(_));
     let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
-    if gfx && o.wave64 {
-        let upper = crate::gpu::recomp::upper_lanes::analyze(&cfg.insts);
+    if gfx {
+        let upper = crate::gpu::recomp::upper_lanes::analyze_for(&cfg.insts, o.wave64);
         if upper.reads.values().any(|&r| r == crate::gpu::recomp::upper_lanes::Read::Shadow) {
-            return Err("wave64 graphics v_writelane spill needs the HLSL path".into());
+            return Err("graphics v_writelane spill needs the HLSL path".into());
         }
-        if o.split && upper.reads.values().any(|&r| r != crate::gpu::recomp::upper_lanes::Read::Native) {
+        if o.wave64 && o.split && upper.reads.values().any(|&r| r != crate::gpu::recomp::upper_lanes::Read::Native) {
             return Err("wave64 VS / PS in 32-lane waves: a read of lanes 32–63".into());
         }
     }
@@ -1064,7 +1064,7 @@ impl Lw {
             lw.whole_live = crate::gpu::recomp::x64_masks::by_pc(insts, kernel);
         }
         if matches!(entry, Entry::Pixel(_)) && !split {
-            lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts);
+            lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts, o.wave64);
         }
         // (before the storage: the spin exchange has its own slots and counters)
         if let (Some(t), true) = (group_threads, split) {

@@ -5889,22 +5889,39 @@ pub(super) unsafe fn track_end_title_fence(fence: &ID3D12Fence) {
 /// the title's threads suspended – a reader that holds it then blocks no other reader)
 static FENCES: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
 
-/// CreateFence: as on the PC; the fence is remembered for `end_title`
+const PC_FENCE_FLAGS_MASK: u32 = (D3D12_FENCE_FLAG_SHARED.0
+    | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER.0
+    | D3D12_FENCE_FLAG_NON_MONITORED.0) as u32;
+
+/// Strip console-only `D3D12_FENCE_FLAGS` bits outside PC's valid mask (`SHARED`,
+/// `SHARED_CROSS_ADAPTER`, `NON_MONITORED`) and any upper-32-bit caller garbage.
+fn pc_fence_flags(flags: usize) -> usize {
+    ((flags as u32) & PC_FENCE_FLAGS_MASK) as usize
+}
+
+/// CreateFence: strip console-only fence flags for the PC runtime; the fence is remembered for `end_title`
 unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: usize, flags: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let pc_flags = pc_fence_flags(flags);
+    if (flags as u32) & !PC_FENCE_FLAGS_MASK != 0 {
+        static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SEEN.swap(true, Ordering::Relaxed) {
+            crate::xlog_info!("D3D12.X: fence flags {:#x} – console-only bits dropped (passing {pc_flags:#x})", flags as u32);
+        }
+    }
     let hr = if crate::util::under_wine() {
         type F = unsafe extern "system" fn(*mut c_void, usize, usize, *const GUID, *mut *mut c_void) -> HRESULT;
         let f: F = std::mem::transmute(orig_fn(this, slot_of(this, "CreateFence")));
-        let mut hr = f(this, value, flags, riid, ppv);
+        let mut hr = f(this, value, pc_flags, riid, ppv);
         if hr == E_NOINTERFACE {
             let iid = pc_iid(Kind::Fence);
-            hr = f(this, value, flags, &iid, ppv);
+            hr = f(this, value, pc_flags, &iid, ppv);
         }
         if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
             *ppv = wrap_fence_proxy(*ppv);
         }
         hr
     } else {
-        dev_create_fence_pc(this, value, flags, riid, ppv)
+        dev_create_fence_pc(this, value, pc_flags, riid, ppv)
     };
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
         let add: RefFn = std::mem::transmute(*vt(*ppv).add(1));
@@ -19536,6 +19553,71 @@ mod check_feature_support_tests {
         };
         assert!(hr >= 0 && ms.NumQualityLevels >= 1, "MULTISAMPLE_QUALITY_LEVELS with console flags failed: {hr:#x} levels={}", ms.NumQualityLevels);
         assert_eq!(ms.Flags, D3D12_MULTISAMPLE_QUALITY_LEVEL_FLAGS(0x10), "caller Flags must be restored");
+    }
+}
+
+#[cfg(test)]
+mod fence_flags_tests {
+    use super::*;
+
+    fn warp_device() -> Option<ID3D12Device> {
+        let mut dev: Option<ID3D12Device> = None;
+        unsafe {
+            let warp = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()).ok()?;
+            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).ok()?;
+            adopt(dev.as_ref()?.as_raw(), Kind::Device);
+        }
+        dev
+    }
+
+    #[test]
+    fn pc_fence_flags_strips_console_and_upper_bits() {
+        let shared = D3D12_FENCE_FLAG_SHARED.0 as usize;
+        let cross = D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER.0 as usize;
+        let non_mon = D3D12_FENCE_FLAG_NON_MONITORED.0 as usize;
+        assert_eq!(pc_fence_flags(0), 0);
+        assert_eq!(pc_fence_flags(shared | cross | non_mon), shared | cross | non_mon);
+        assert_eq!(pc_fence_flags(0x10000), 0);
+        assert_eq!(pc_fence_flags(0x8 | non_mon), non_mon);
+        assert_eq!(pc_fence_flags((0xdead_beefusize << 32) | 0x20 | shared), shared);
+    }
+
+    #[test]
+    fn dev_create_fence_sanitizes_console_flags() {
+        const CHILD: &str = "XCL_TEST_FENCE_FLAGS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hle::d3d12x::real::fence_flags_tests::dev_create_fence_sanitizes_console_flags",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let Some(dev) = warp_device() else { return crate::gpu::recomp::runner::skip_test("no WARP device") };
+        let riid = &ID3D12Fence::IID as *const windows::core::GUID as *const GUID;
+        let shared = D3D12_FENCE_FLAG_SHARED.0 as usize;
+
+        let cases = [
+            ("console high bit 0x10000", 7usize, 0x10000usize),
+            ("console bit 0x8 + SHARED", 11usize, 0x8usize | shared),
+            ("upper 32-bit garbage + console bit 0x20", 13usize, (0xdead_beefusize << 32) | 0x20usize),
+        ];
+
+        unsafe {
+            for (label, initial, flags) in cases {
+                let mut p = std::ptr::null_mut();
+                let hr = dev_create_fence(dev.as_raw(), initial, flags, riid, &mut p);
+                assert!(hr >= 0 && !p.is_null(), "{label}: CreateFence failed with {hr:#x}");
+                let fence = ID3D12Fence::from_raw(p);
+                assert_eq!(fence.GetCompletedValue(), initial as u64, "{label}: initial completed value");
+                assert!(is_fence(p as usize), "{label}: fence must be tracked");
+            }
+        }
     }
 }
 
