@@ -58,9 +58,11 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   draws waiting on pipelines that are still being built.
 - `linux/prof` puts a run's time and memory in one browser page (see `linux/README.md`); every profiler is off
   until its switch is set. Leave them off for an ordinary run: with all of them on the process took 45 GB.
-- Tearing: XCL presents without vsync, and vkd3d-proton then uses the immediate present mode where the desktop
-  offers it. `VKD3D_SWAPCHAIN_PRESENT_MODE=MAILBOX` (or `FIFO`) shows whole frames. Read from the code; not yet
-  confirmed on a screen.
+- Tearing, at times with half or a quarter of the picture black: seen with the window going through XWayland
+  (NVIDIA 615.71, KDE); gone with Wine's Wayland driver (start Wine with `DISPLAY` unset), 2 runs watched.
+  `VKD3D_SWAPCHAIN_PRESENT_MODE=MAILBOX` and `XCL_PRESENT_SYNC=1` made no difference under XWayland.
+- Single black frames in the title's intro films are XCL's own: sampled frames that are empty between whole ones,
+  first at a change of film. Not understood yet.
 - Not tested: AMD, Windows, anything past those first frames.
 
 Reports are welcome as issues on this repository: the commit, card, driver, Wine and vkd3d-proton build, the switches,
