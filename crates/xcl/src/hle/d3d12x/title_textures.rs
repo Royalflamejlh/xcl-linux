@@ -3321,6 +3321,11 @@ pub(super) unsafe fn read_committed(at: usize, len: usize) -> Vec<u8> {
 
 /// `read_committed` of `out.len()` bytes at `at` into `out` (every byte of it written).
 pub(super) unsafe fn read_committed_into(at: usize, out: &mut [u8]) {
+    read_committed_into_as(at, out, crate::util::under_wine())
+}
+
+/// `read_committed_into` as it reads on Windows or, with `wine`, under Wine.
+unsafe fn read_committed_into_as(at: usize, out: &mut [u8], wine: bool) {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -3337,12 +3342,17 @@ pub(super) unsafe fn read_committed_into(at: usize, out: &mut [u8]) {
     // of MiB – a 16 KiB texture cost ~120 µs at the start of a 64 MiB run, ~1.3 ms of 512 MiB.
     // `ReadProcessMemory` refuses a range with a page that is not committed, no-access or a guard
     // page (and leaves the guard in place: `title_bytes_leave_guard_pages_alone`). Under Wine
-    // that test fails with it (#2844), so there it is region by region.
+    // that test fails with it (#2844), so there it is one read of up to 16 pages the working set
+    // holds as readable (a guard page never is), else region by region.
     let mut read = 0usize;
     if len == 0 {
         return;
     }
-    if !crate::util::under_wine() && ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out.as_mut_ptr() as *mut c_void, len, &mut read) != 0 {
+    if !wine && ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out.as_mut_ptr() as *mut c_void, len, &mut read) != 0 {
+        return;
+    }
+    if wine && ((limit - 1) >> 12) - (at >> 12) < crate::gpu::shader::SMALL_RANGE_PAGES && crate::gpu::shader::pages_readable(at, limit) == Some(true) {
+        copy_committed_region(at, out.as_mut_ptr(), len);
         return;
     }
     // with holes: region by region (a refused `ReadProcessMemory` costs more than the walk; a
@@ -3351,6 +3361,8 @@ pub(super) unsafe fn read_committed_into(at: usize, out: &mut [u8]) {
     let mut p = at;
     while p < limit {
         let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        #[cfg(test)]
+        tests::REGION_QUERIES.with(|n| n.set(n.get() + 1));
         if VirtualQuery(p as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 || m.RegionSize == 0 {
             break;
         }
@@ -4858,6 +4870,8 @@ pub(super) mod tests {
     thread_local! {
         /// the VirtualQuery calls `mirror_source` made on this thread
         pub(super) static QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// the VirtualQuery calls `read_committed_into` made on this thread
+        pub(super) static REGION_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     /// One call of the queue's page-mapping method: `ranges` (kind, start, count) from GPU-view
@@ -7196,6 +7210,29 @@ pub(super) mod tests {
             stop.store(true, Ordering::Relaxed);
             mutator.join().unwrap();
             assert!(during > 0, "no page was decommitted while the bytes were hashed");
+            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn a_few_resident_pages_are_read_without_asking_their_regions() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        let few = crate::gpu::shader::SMALL_RANGE_PAGES << 12;
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 2 * few, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            std::ptr::write_bytes(base as *mut u8, 0x5A, 2 * few);
+            let under_wine = |at: usize, len: usize| {
+                let mut out = vec![0u8; len];
+                read_committed_into_as(at, &mut out, true);
+                out
+            };
+            let asked = || REGION_QUERIES.with(|n| n.get());
+            let before = asked();
+            assert_eq!(under_wine(base + 0x1F0, 32), vec![0x5A; 32]);
+            assert_eq!(under_wine(base + 0x1000, few), vec![0x5A; few]);
+            assert_eq!(asked(), before, "no region asked about");
+            assert_eq!(under_wine(base, 2 * few), vec![0x5A; 2 * few]);
             VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
         }
     }

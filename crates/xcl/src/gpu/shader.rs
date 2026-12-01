@@ -230,6 +230,9 @@ pub fn readable(p: usize, len: usize) -> bool {
     true
 }
 
+/// Up to this many pages `pages_readable` reads no byte of a range: a page not resident is `None`
+pub(crate) const SMALL_RANGE_PAGES: usize = 16;
+
 /// Whether each page of `[p, end)` is readable, asked of the working set – the kernel answers for
 /// up to 512 pages in one call that touches none of them. `readable` asks this first because
 /// `VirtualQuery` sizes the whole region around an address by walking it: in a title's 2 GB block
@@ -243,15 +246,14 @@ pub fn readable(p: usize, len: usize) -> bool {
 /// out, guard, reserved, no access). In a longer range such a page is read by the kernel (a
 /// byte of it): a committed one is then resident, as the caller's reads would make it, any other
 /// is not readable.
-fn pages_readable(p: usize, end: usize) -> Option<bool> {
+pub(crate) fn pages_readable(p: usize, end: usize) -> Option<bool> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_NOACCESS};
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    const SMALL: usize = 16;
     const BATCH: usize = 512;
     let (first, last) = (p >> 12, (end - 1) >> 12);
-    let small = last - first < SMALL;
+    let small = last - first < SMALL_RANGE_PAGES;
     let mut ws: [PSAPI_WORKING_SET_EX_INFORMATION; BATCH] = unsafe { std::mem::zeroed() };
     let mut at = first;
     while at <= last {
