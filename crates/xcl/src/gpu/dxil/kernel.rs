@@ -153,6 +153,31 @@ fn the_spin_limit_is_twenty_unless_set_between_eight_and_twenty_four() {
     assert_eq!(spin_log2_of(Some("many")), 20);
 }
 
+/// `XCL_PS_SKIP_RUN_THROUGH`: `1` or `0` runs pixel shaders' execz skips through
+/// (`recomp::ps_masks::flat_skips`) or keeps them; unset: through on an NVIDIA adapter.
+pub fn ps_skip_run_through() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| ps_skip_run_through_for(std::env::var("XCL_PS_SKIP_RUN_THROUGH").ok().as_deref(), crate::gpu::adapter::vendor))
+}
+
+fn ps_skip_run_through_for(switch: Option<&str>, vendor: impl FnOnce() -> Option<u32>) -> bool {
+    match switch.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => vendor() == Some(0x10DE),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ps_skips_run_through_on_nvidia_unless_switched() {
+    assert!(ps_skip_run_through_for(None, || Some(0x10DE)));
+    assert!(!ps_skip_run_through_for(None, || Some(0x1002)));
+    assert!(!ps_skip_run_through_for(None, || None));
+    assert!(!ps_skip_run_through_for(Some("0"), || Some(0x10DE)));
+    assert!(ps_skip_run_through_for(Some("1"), || Some(0x1002)));
+}
+
 /// Non-default `XCL_DIRECT_COMPACT_NEST` cache tag for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
     // (with a table limit other than the default too, `compact::table_words_tag`, `XCL_SPILL_FORWARD=0`, `XCL_EXCHANGE_COUNTS=1`, `XCL_WAVE64_IDIOMS=0` and `XCL_WAVE64_SPIN_LOG2`)
@@ -1069,7 +1094,9 @@ impl Lw {
         }
         if matches!(entry, Entry::Pixel(_)) && !split {
             lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts, o.wave64);
-            lw.flat_skips = crate::gpu::recomp::ps_masks::flat_skips(insts, o.wave64);
+            if ps_skip_run_through() {
+                lw.flat_skips = crate::gpu::recomp::ps_masks::flat_skips(insts, o.wave64);
+            }
         }
         // (before the storage: the spin exchange has its own slots and counters)
         if let (Some(t), true) = (group_threads, split) {

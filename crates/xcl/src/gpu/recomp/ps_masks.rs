@@ -485,9 +485,10 @@ pub fn flat_skips(insts: &[Decoded], wave64: bool) -> BTreeSet<u64> {
             w |= writes(dk, wave64) | bits(rdna2::sgpr_uses(dk).1);
             scc |= writes_scc(nk);
             !indirect[k]
+                && !succ[k].is_empty()
                 && succ[k].iter().all(|&s| s > k && s <= t)
                 && writes(dk, wave64) & exec == 0
-                && !matches!(nk, "EXP" | "S_ENDPGM" | "V_WRITELANE_B32")
+                && !matches!(nk, "EXP" | "V_WRITELANE_B32")
                 && !nk.starts_with("S_SENDMSG")
                 && !(dk.enc.name == "ENC_SMEM" && (nk.contains("STORE") || nk.contains("ATOMIC")))
         });
@@ -693,6 +694,16 @@ mod tests {
         let load = ("S_LOAD_DWORDX8", "ENC_SMEM", vec![("SDATA", 16), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]);
         assert_eq!(flat_of(&with(&[load, sample.clone()], &[sample_lz.clone()])), [false]);
         assert_eq!(flat_of(&with(&[sop1("S_MOV_B32", 24, 129), sample.clone()], &[sample_lz])), [false]);
+    }
+
+    #[test]
+    fn execz_skips_over_a_program_end_keep_the_branch() {
+        let cmpx = ("V_CMPX_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 2)]);
+        let sample = ("IMAGE_SAMPLE", "ENC_MIMG", vec![("VDATA", 4), ("VADDR", 2), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)]);
+        for end in ["S_ENDPGM", "S_ENDPGM_SAVED", "S_ENDPGM_ORDERED_PS_DONE"] {
+            let prog = vec![sop1("S_MOV_B64", 20, 126), cmpx.clone(), branch("S_CBRANCH_EXECZ", 3), sample.clone(), (end, "ENC_SOPP", vec![]), sop1("S_MOV_B64", 126, 20)];
+            assert_eq!(flat_of(&prog), [false], "{end}");
+        }
     }
 
     #[test]
