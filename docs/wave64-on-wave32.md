@@ -177,6 +177,18 @@ different sides. It holds when, between the branch and its target,
 the EXEC that `s_and_saveexec_b64` saved right before the branch gives `s`: EXEC there is
 within it. A whole read of EXEC after the `if` then asks for `s` and not for the compare.
 
+**A uniform first lane.** `v_readfirstlane` of a value every lane of EXEC holds: the compiler's
+scalar arithmetic that has no scalar instruction (float conversion, reciprocal, a 0 / 1 from a
+scalar condition), done in a VGPR and read back. When both halves have a running lane in EXEC
+each reads its own first one, the same value; when one has none the halves exchange as before
+(EXEC is still read whole, so both know). A value is known to be in every lane of EXEC when,
+in its block and after the last write of EXEC, it came from plain VALU instructions whose
+operands are scalars or such values again, and whose `v_cndmask_b32` masks have one bit for
+all of EXEC's lanes (`s_cselect_b64` of EXEC and constants, bitwise 64-bit operations and
+compares of such operands). Not a lane's rank or index (`v_mbcnt`), a cross-lane read, a
+carry, an SDWA / DPP form, nor a memory load: another wave may write that memory between the
+halves' loads.
+
 The decision is made with the mask demand (`mask_exchange.rs`): the votes are assumed local,
 and one whose side turns out to exchange a compare, or to be followed by a whole read of the
 EXEC it wrote, is taken back until nothing changes. `Kernel::exchange_sites` counts the places

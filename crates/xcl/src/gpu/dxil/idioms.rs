@@ -6,11 +6,17 @@
 //! branch reads each half's own word of EXEC and the compare behind it stays in its half.
 //! Where the skipped side ends at `s_or_b64 exec, exec, s` of the EXEC saved before the vote,
 //! EXEC there is within `s`, so the result is `s` and does not ask for EXEC whole.
-use std::collections::BTreeMap;
+//!
+//! A uniform first lane: `v_readfirstlane` of a value every lane of EXEC holds (the compiler's
+//! scalar arithmetic through a VGPR). A half with a lane in EXEC reads its own; the halves
+//! exchange only when one of them has none.
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::cfg::{Cfg, Term};
+use super::lower::Lw;
 use super::mask_exchange::{self, Uses, EXEC, SCC};
-use crate::gpu::{rdna2::{self, Decoded}, recomp::x64_masks};
+use super::module::{BinOp, Pred, Value};
+use crate::gpu::{rdna2::{self, Decoded, Variant}, recomp::x64_masks};
 
 /// `XCL_WAVE64_IDIOMS=0` exchanges every such value.
 pub fn enabled() -> bool {
@@ -117,7 +123,7 @@ fn vote(cfg: &Cfg, info: &[Uses], x64: &BTreeMap<u64, u128>, branch: usize, end:
     let index_of = |pc: u64| cfg.insts.binary_search_by_key(&pc, |d| d.pc).ok();
     let inside = branch + 1..end;
     let mut alone = true;
-    for (_, d) in cfg.insts.iter().enumerate().filter(|(i, _)| !(branch..end).contains(i)) {
+    for d in cfg.insts[..branch].iter().chain(&cfg.insts[end..]) {
         match rdna2::branch_target(d).and_then(index_of) {
             Some(t) if inside.contains(&t) => return None,
             Some(t) if t == branch || t == end => alone = false,
@@ -169,6 +175,109 @@ fn vote(cfg: &Cfg, info: &[Uses], x64: &BTreeMap<u64, u128>, branch: usize, end:
         }
     }
     (written_all & !EXEC & live == 0).then_some(v)
+}
+
+/// VALU instructions whose result in a lane is a function of their operands in that lane.
+fn lane_arithmetic(d: &Decoded) -> bool {
+    let n = d.inst.name;
+    valu(d) && d.variant == Variant::Plain
+        && !["READLANE", "READFIRSTLANE", "WRITELANE", "MBCNT", "PERMLANE", "REL", "SWAP", "INTERP"].iter().any(|k| n.contains(k))
+}
+
+/// The `v_readfirstlane`s (by pc) of a value every lane of EXEC holds: lane arithmetic on
+/// scalars, on masks with one bit for all of EXEC's lanes and on such values again, with no
+/// write of EXEC since the first of it in the block.
+pub(super) fn uniform_reads(cfg: &Cfg) -> BTreeSet<u64> {
+    let mut reads = BTreeSet::new();
+    for b in cfg.blocks.iter().filter(|_| enabled()) {
+        let mut vgprs = BTreeSet::new();
+        let mut masks = 1u128 << 126;
+        for d in b.insts.iter().map(|&i| &cfg.insts[i]) {
+            let name = d.inst.name;
+            let (mut read, to) = rdna2::vgpr_uses(d);
+            if name.contains("MAC") {
+                read.extend(&to);
+            }
+            let mask = |f: &str| field(d, f).is_some_and(|r| matches!(r, 128 | 193) || (r <= 126 && masks >> r & 1 == 1));
+            let select = name != "V_CNDMASK_B32" || if d.enc.field("SRC2").is_some() { mask("SRC2") } else { masks >> 106 & 1 == 1 };
+            let w = written(d);
+            let uniform = lane_arithmetic(d) && select && read.iter().all(|r| vgprs.contains(r));
+            if name == "V_READFIRSTLANE_B32" && d.variant == Variant::Plain && read.iter().all(|r| vgprs.contains(r)) {
+                reads.insert(d.pc);
+            }
+            if name.contains("REL") {
+                vgprs.clear();
+            }
+            for r in to {
+                if uniform && w == 0 {
+                    vgprs.insert(r);
+                } else {
+                    vgprs.remove(&r);
+                }
+            }
+            let dst = match name {
+                "S_CSELECT_B64" | "S_AND_B64" | "S_OR_B64" | "S_XOR_B64" | "S_ANDN2_B64" | "S_ORN2_B64" | "S_NAND_B64" | "S_NOR_B64" | "S_XNOR_B64" => {
+                    field(d, "SDST").filter(|_| mask("SSRC0") && mask("SSRC1"))
+                }
+                "S_MOV_B64" | "S_NOT_B64" => field(d, "SDST").filter(|_| mask("SSRC0")),
+                _ => mask_exchange::cmp_dst(d, mask_exchange::uses(d)).filter(|_| uniform).map(|m| m.trailing_zeros() as u64),
+            };
+            masks &= !(w | w >> 1);
+            if w & EXEC != 0 {
+                vgprs.clear();
+                masks = 0;
+            } else if let Some(r) = dst.filter(|&r| r <= 122) {
+                masks |= 1 << r;
+            }
+            masks |= 1 << 126;
+        }
+    }
+    reads
+}
+
+impl Lw {
+    /// A half's lanes as a mask: `n` of them, from lane 0.
+    fn lanes_mask(&mut self, n: Value) -> Value {
+        let k = self.c(32);
+        let s = self.sub(k, n);
+        let s = self.andc(s, 31);
+        let ones = self.c(!0);
+        let m = self.bin(BinOp::LShr, ones, s);
+        let none = self.cmpc(Pred::Eq, n, 0);
+        self.selc(none, 0, m)
+    }
+
+    /// Split form, `v_readfirstlane` of `v`, which every lane of EXEC (lo, hi) holds: this
+    /// half's first running lane of EXEC when both halves have one, the exchange otherwise.
+    pub(super) fn read_first_lane_uniform(&mut self, v: Value, lo: Value, hi: Value) -> super::lower::LResult<Value> {
+        let u = self.upper;
+        let (mine, theirs) = match self.live_exec {
+            Some((l, h)) => (self.sel(u, h, l), self.sel(u, l, h)),
+            None => {
+                let t = self.s.m.i1c(true);
+                let n = self.s.wave_all_bit_count(t);
+                (self.lanes_mask(n), self.lanes_mask(self.xn))
+            }
+        };
+        let (own, other) = (self.sel(u, hi, lo), self.sel(u, lo, hi));
+        let (own, other) = (self.and(own, mine), self.and(other, theirs));
+        let l = self.firstbitlow(own);
+        let l = self.andc(l, 31);
+        let r = self.s.wave_read_lane_at(v, l);
+        let out = self.tmp_var();
+        self.wr(out, r);
+        let (a, b) = (self.cmpc(Pred::Eq, own, 0), self.cmpc(Pred::Eq, other, 0));
+        let lone = self.lor(a, b);
+        let sites = self.exchange_sites;
+        self.guarded(lone, &mut |lw| {
+            let l = lw.first_lane(lo, hi);
+            let r = lw.read_lane_uniform(v, l);
+            lw.wr(out, r);
+            Ok(())
+        })?;
+        self.exchange_sites = sites;
+        Ok(self.rd(out))
+    }
 }
 
 fn entry_at(cfg: &Cfg, entry: &[u128], pc: u64) -> u128 {
@@ -380,6 +489,104 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_first_lane_of_scalar_arithmetic_is_uniform() {
+        let read = ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 256 + 1)]);
+        let double = ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 129), ("VSRC1", 1)]);
+        let uniform = |before: &[Vec<u8>]| {
+            let mut p = before.to_vec();
+            p.push(read.clone());
+            let cfg = Cfg::build(&code(&p)).unwrap();
+            let at = cfg.insts.iter().find(|d| d.inst.name == "V_READFIRSTLANE_B32").unwrap().pc;
+            assert!(with_idioms(false, || uniform_reads(&cfg)).is_empty());
+            with_idioms(true, || uniform_reads(&cfg)).contains(&at)
+        };
+        assert!(uniform(&[vmov(1, 3), double.clone()]));
+        assert!(!uniform(&[]), "a register from before the block");
+        assert!(!uniform(&[vmov(1, 256)]), "the thread's own id");
+        assert!(!uniform(&[vmov(1, 3), ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 256 + 1), ("VSRC1", 0)])]));
+        assert!(!uniform(&[vmov(1, 3), sop2("S_OR_B64", 126, 126, 4)]), "lanes that were off when it was written");
+        assert!(!uniform(&[vmov(1, 3), ins("V_MBCNT_LO_U32_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 193), ("SRC1", 256 + 1)])]), "a lane's rank");
+        assert!(!uniform(&[vmov(1, 3), ins("V_WRITELANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 129), ("SRC1", 128)])]));
+        assert!(!uniform(&[vmov(6, 128), vmov(7, 128), ins("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("VDST", 1), ("SADDR", 125)])]), "memory another wave may write");
+        let select = |mask: Vec<u8>| [mask, ins("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 128), ("SRC1", 129), ("SRC2", 8)])];
+        assert!(uniform(&select(sop2("S_CSELECT_B64", 8, 126, 128))), "all of EXEC's lanes or none");
+        assert!(!uniform(&select(ins("V_CMP_EQ_U32", "ENC_VOP3", &[("VDST", 8), ("SRC0", 130), ("SRC1", 256)]))), "a mask of some lanes");
+        assert!(uniform(&select(ins("V_CMP_EQ_U32", "ENC_VOP3", &[("VDST", 8), ("SRC0", 130), ("SRC1", 3)]))), "a compare of scalars");
+        assert!(!uniform(&[sop2("S_CSELECT_B64", 8, 126, 128), ins("S_BITSET1_B64", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 129)]), select(vec![])[1].clone()]), "a mask changed in one lane");
+    }
+
+    /// v1 = tid + 100; then for each of six masks: under it v1 = 2 * (33 + j), s[10 + j] =
+    /// the first lane's v1; every thread stores the six, a byte each
+    fn six_first_lanes() -> Vec<u8> {
+        let lit = |n: &str, enc: &str, f: &[(&str, u64)], l: u32| rdna2::encode(n, enc, f, Some(l)).unwrap();
+        let masks = [
+            cmp("V_CMP_LT_U32", 40), cmp("V_CMP_GT_U32", 8),
+            lit("V_CMP_EQ_U32", "ENC_VOP3", &[("VDST", 106), ("SRC0", 255), ("SRC1", 256)], 200),
+            cmp("V_CMP_GT_U32", 60),
+            lit("V_CMP_LT_U32", "ENC_VOP3", &[("VDST", 106), ("SRC0", 255), ("SRC1", 256)], 100),
+            lit("V_CMP_GT_U32", "ENC_VOP3", &[("VDST", 106), ("SRC0", 255), ("SRC1", 256)], 80),
+        ];
+        let mut p = Vec::new();
+        for (j, mask) in masks.into_iter().enumerate() {
+            let j = j as u64;
+            p.extend([
+                lit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 255), ("VSRC1", 0)], 100),
+                mask,
+                ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)]),
+                vmov(1, 128 + 33 + j),
+                ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 129), ("VSRC1", 1)]),
+                ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 10 + j), ("SRC0", 256 + 1)]),
+                restore(),
+            ]);
+        }
+        for j in [11, 12, 13, 15] {
+            p.push(sop2("S_LSHL_B32", j, j, 136));
+            p.push(sop2("S_OR_B32", j, j, j - 1));
+        }
+        p.extend([
+            vmov(4, 13), vmov(5, 15), vmov(7, 128),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 131), ("VSRC1", 0)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 132), ("VSRC1", 6)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 5), ("SADDR", 125)]),
+        ]);
+        code(&p)
+    }
+
+    #[test]
+    fn uniform_first_lanes_leave_the_masks_to_exchange() {
+        let cs = CsInterface { threads: [128, 1, 1], tid_components: 1, ..Default::default() };
+        let sites = |on| with_idioms(on, || kernel::translate_compute(&six_first_lanes(), SPLIT, &cs)).unwrap().exchange_sites;
+        assert_eq!((sites(true), sites(false)), (6, 12));
+    }
+
+    #[test]
+    fn gpu_split_wave64_uniform_first_lanes_read_what_the_exchange_reads() {
+        match runner::wave32_supported() {
+            Ok(true) => {}
+            Ok(false) => return runner::skip_test("no wave32"),
+            Err(e) => return runner::skip_test(&e),
+        }
+        let code = six_first_lanes();
+        let on: [fn(u32) -> bool; 6] = [|t| t > 40, |t| t < 8, |t| t == 200, |t| t < 60, |t| t > 100, |t| t < 80];
+        for threads in [32u32, 48, 64, 96, 128] {
+            let cs = CsInterface { threads: [threads, 1, 1], tid_components: 1, ..Default::default() };
+            let run = |idioms: bool| {
+                let k = with_idioms(idioms, || kernel::translate_compute(&code, SPLIT, &cs)).unwrap();
+                runner::dispatch(&k.dxil, [1; 3], &[0; KERNEL_SGPRS], &vec![0; 2 * threads as usize]).unwrap()
+            };
+            let (mem, mem_off) = (run(true), run(false));
+            for tid in 0..threads {
+                let wave = tid & !63;
+                let first = |j: usize| if (wave..threads.min(wave + 64)).any(on[j]) { 2 * (33 + j as u32) } else { 100 + wave };
+                let want = [first(0) | first(1) << 8 | first(2) << 16 | first(3) << 24, first(4) | first(5) << 8];
+                assert_eq!(mem[2 * tid as usize..][..2], want, "thread {tid} of {threads}");
+            }
+            assert_eq!(mem[..2 * threads as usize], mem_off[..2 * threads as usize], "{threads} threads");
+        }
+    }
+
     /// What the halves of a pack's wave64 compute and mesh programs exchange, with the idioms
     /// and without, and how often the instructions other idioms would start from occur
     /// (`XCL_SAMPLE_RPF`).
@@ -431,6 +638,7 @@ mod tests {
                     others += usize::from(!kind.starts_with('('));
                     *n.entry(kind).or_default() += 1;
                 }
+                *n.entry("v_readfirstlane of a value every lane of EXEC holds").or_default() += with_idioms(true, || uniform_reads(&cfg)).len();
                 let votes = cfg.blocks.iter().filter(|b| matches!(b.term, Term::Cond(i, ..) if cfg.insts[i].inst.name == "S_CBRANCH_EXECZ")).count();
                 *n.entry("(s_cbranch_execz)").or_default() += votes;
                 *n.entry("(s_cbranch_execz over lane work)").or_default() += with_idioms(true, || candidates(&cfg, &cfg.insts.iter().map(mask_exchange::uses).collect::<Vec<_>>())).len();

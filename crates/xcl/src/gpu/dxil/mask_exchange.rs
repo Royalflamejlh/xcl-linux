@@ -16,6 +16,7 @@ pub(super) struct Plan {
     pub demand: BTreeMap<u64, u128>,
     // A member queues its ballot word. The last member exchanges and writes all destinations.
     pub batch_end: BTreeMap<u64, bool>,
+    pub uniform_reads: std::collections::BTreeSet<u64>,
     pub words: u32,
 }
 
@@ -138,7 +139,7 @@ pub(super) fn demand(cfg: &Cfg, info: &[Uses]) -> (Vec<u128>, Vec<u128>) {
 pub(super) fn plan(cfg: &Cfg) -> Plan {
     let mut info: Vec<_> = cfg.insts.iter().map(uses).collect();
     let after = super::idioms::local_votes(cfg, &mut info);
-    let mut p = Plan::default();
+    let mut p = Plan { uniform_reads: super::idioms::uniform_reads(cfg), ..Default::default() };
     for &b in &cfg.rpo {
         let mut group = Vec::with_capacity(3);
         let (mut read, mut written) = (0, 0);
