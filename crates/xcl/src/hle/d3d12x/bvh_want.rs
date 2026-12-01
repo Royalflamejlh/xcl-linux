@@ -157,6 +157,70 @@ pub fn frame() {
     for va in with(due) {
         walk(va);
     }
+    static F: AtomicU64 = AtomicU64::new(0);
+    if std::env::var_os("XCL_BVH_LOG").is_some() && F.fetch_add(1, Ordering::Relaxed) % 300 == 299 {
+        for va in super::bvh_builder::diag_tops().into_iter().rev().take(6) {
+            audit(va);
+        }
+    }
+}
+
+fn read_span(base: u64, end: u64) -> Option<Vec<u8>> {
+    let mut b = vec![0u8; (end - base + 4096).min(64 << 20) as usize];
+    read_title(base, &mut b).then_some(b)
+}
+
+fn audit(va: u64) {
+    let s = bvh::walk_scene(&mut read_title, va, &bvh::Limits::default(), &mut |_| true);
+    let Some(top) = read_span(va, s.top.span.1) else {
+        crate::xlog_info!("XCL_BVH_LOG audit {va:#x}: top unreadable");
+        return;
+    };
+    let mut blas: HashMap<u64, Vec<u8>> = HashMap::new();
+    let mut empty = 0;
+    let u = crate::gpu::uma::get();
+    let mut kinds = [0u32; 4];
+    for &a in &s.referenced {
+        kinds[u.map_or(3, |u| if u.is_view(a as usize) { 0 } else if u.is_sparse(a as usize) { 1 } else if u.is_committed(a as usize) { 2 } else { 3 })] += 1;
+    }
+    for b in &s.bottoms {
+        empty += (b.nodes == 0) as u32;
+        if let Some(d) = read_span(b.base, b.span.1) {
+            blas.insert(b.base, d);
+        }
+    }
+    let word = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+    let t = bvh::Bvh { root: word(&top, bvh::ROOT_AT), data: top.clone() };
+    let (mn, mx) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.bounds())).unwrap_or(([0.0; 3], [0.0; 3]));
+    let c = [0, 1, 2].map(|a| (mn[a] + mx[a]) / 2.0);
+    let mut seed = 99u64;
+    let mut r = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    };
+    let lookup = |a: u64| blas.get(&a).map(|v| v.as_slice());
+    let hits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut hits = 0;
+        for _ in 0..256 {
+            let d = [r(), r(), r()];
+            hits += t.trace_scene(&lookup, c, d, 1e6).is_some() as u32;
+        }
+        hits as i64
+    }))
+    .unwrap_or(-1);
+    let hdr = |d: &[u8]| (0..16).map(|k| format!("{:x}", word(d, 4 * k))).collect::<Vec<_>>().join(" ");
+    let b0 = s.bottoms.first().and_then(|b| blas.get(&b.base)).map_or(String::new(), |d| hdr(d));
+    crate::xlog_info!(
+        "XCL_BVH_LOG audit {va:#x}: top {} nodes, {} bottoms referenced (view/sparse/coherent/outside {kinds:?}), {} walked ({} with no node, {} B), cut {:?}; bounds {mn:?}..{mx:?}; 256 rays from the centre: {hits} hits; top header {}; first bottom {:#x} header {b0}",
+        s.top.nodes,
+        s.referenced.len(),
+        s.bottoms.len(),
+        empty,
+        blas.values().map(|v| v.len()).sum::<usize>(),
+        s.cut,
+        hdr(&top),
+        s.bottoms.first().map_or(0, |b| b.base)
+    );
 }
 
 /// `frame` with the registry locked: the top levels to walk again
@@ -269,6 +333,9 @@ fn walk(va: u64) {
     ask(&tiles);
     static WALKS: AtomicU64 = AtomicU64::new(0);
     let n = WALKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if std::env::var_os("XCL_BVH_LOG").is_some() && s.top.nodes == 0 && (n < 64 || n.is_power_of_two()) {
+        crate::xlog_info!("XCL_BVH_LOG walk {n} of {} (a build's/copy's top level: {}): header {}", super::bvh_builder::diag_where(va), super::bvh_builder::diag_top(va), super::bvh_builder::diag_peek(va, 64));
+    }
     if n.is_power_of_two() {
         let top_kib = s.top.tiles.iter().map(|x| x.1).sum::<u64>() >> 10;
         let cut = s.cut.map_or(String::new(), |c| format!(", truncated: {c}"));

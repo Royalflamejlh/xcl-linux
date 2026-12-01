@@ -56,7 +56,7 @@ struct BatchedDesc {
 /// XboxBvhBuilder.dll's build and copy exports goes through its hook here, with
 /// `XCL_SPARSE_LAZY=1` only.
 pub(crate) fn intercept(module: &MappedModule, what: &ImportName, rva: u32, original: usize) -> usize {
-    if !module.name.eq_ignore_ascii_case("xboxbvhbuilder.dll") || !super::sparse::lazy_asked() {
+    if !module.name.eq_ignore_ascii_case("xboxbvhbuilder.dll") || !(super::sparse::lazy_asked() || diag()) {
         return original;
     }
     let name = match what {
@@ -151,7 +151,125 @@ fn give(va: u64, len: u64) {
     super::sparse::will_write(va as usize, len as usize);
 }
 
+fn diag() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("XCL_BVH_LOG").is_some());
+    *ON
+}
+
+fn where_is(va: u64) -> String {
+    let u = crate::gpu::uma::get();
+    let k = u.and_then(|u| u.window_of(va as usize));
+    let c = super::view_want::cpu(va);
+    let kind = u.map_or("?", |u| if u.is_view(va as usize) { "view" } else if u.is_sparse(va as usize) { "sparse" } else if u.is_committed(va as usize) { "coherent" } else { "outside" });
+    format!("{va:#x}[{kind} w{k:?} cpu {c:#x}]")
+}
+
+fn peek(va: u64, n: usize) -> String {
+    let mut b = vec![0u8; n * 4];
+    let c = super::view_want::cpu(va);
+    let ok = c != 0 && unsafe { crate::hle::dstorage::read_own(c as usize, b.as_mut_ptr(), b.len()) };
+    if !ok {
+        return "unreadable".into();
+    }
+    b.chunks(4).map(|w| format!("{:x}", u32::from_le_bytes(w.try_into().unwrap()))).collect::<Vec<_>>().join(" ")
+}
+
+static LOGGED: AtomicUsize = AtomicUsize::new(0);
+static TOPS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+unsafe fn log_build(how: &str, b: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC) {
+    if !diag() {
+        return;
+    }
+    let i = &b.Inputs;
+    let top = i.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+    if top {
+        let mut t = TOPS.lock().unwrap_or_else(|e| e.into_inner());
+        if !t.contains(&b.DestAccelerationStructureData) {
+            t.push(b.DestAccelerationStructureData);
+        }
+    }
+    if n >= 400 && !(top && n < 4000 && n % 8 == 0) {
+        return;
+    }
+    let descs = i.Anonymous.InstanceDescs;
+    let mut extra = if top && descs != 0 { format!(" instances {} first: {}", where_is(descs), peek(descs, 16)) } else { String::new() };
+    if top && descs != 0 && i.NumDescs > 0 {
+        extra += &blas_census(descs, i.NumDescs.min(4096) as usize);
+    }
+    crate::xlog_info!(
+        "XCL_BVH_LOG {how} #{n}: {} flags {:#x} n {} layout {} dest {} scratch {} source {}{extra}",
+        if top { "TOP" } else { "bottom" },
+        i.Flags.0,
+        i.NumDescs,
+        i.DescsLayout.0,
+        where_is(b.DestAccelerationStructureData),
+        where_is(b.ScratchAccelerationStructureData),
+        where_is(b.SourceAccelerationStructureData)
+    );
+}
+
+fn blas_census(descs: u64, n: usize) -> String {
+    let mut b = vec![0u8; n * 64];
+    let c = super::view_want::cpu(descs);
+    if !unsafe { crate::hle::dstorage::read_own(c as usize, b.as_mut_ptr(), b.len()) } {
+        return " census: instances unreadable".into();
+    }
+    let mut addrs: Vec<u64> = b.chunks(64).map(|d| u64::from_le_bytes(d[56..64].try_into().unwrap())).collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    // zero, compressed, version 6 with a box root, other, unreadable
+    let mut k = [0u32; 5];
+    let mut shown = String::new();
+    let mut kinds = std::collections::BTreeMap::new();
+    for &a in &addrs {
+        let mut h = [0u8; 64];
+        let hc = super::view_want::cpu(a);
+        *kinds.entry(where_is(a).split('[').nth(1).unwrap_or("").split(' ').next().unwrap_or("").to_string()).or_insert(0u32) += 1;
+        if hc == 0 || !unsafe { crate::hle::dstorage::read_own(hc as usize, h.as_mut_ptr(), 64) } {
+            k[4] += 1;
+            continue;
+        }
+        let w = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap());
+        let slot = if h.iter().all(|&x| x == 0) {
+            0
+        } else if w(0) & 0x0100_0000 != 0 {
+            1
+        } else if w(0) & 0xFFFF == 6 && matches!(w(0x30) & 7, 4 | 5) {
+            2
+        } else {
+            3
+        };
+        k[slot] += 1;
+        if shown.len() < 900 && (slot != 2 || k[2] <= 2) {
+            shown += &format!(" | {}: {}", where_is(a), (0..16).map(|j| format!("{:x}", w(4 * j))).collect::<Vec<_>>().join(" "));
+        }
+    }
+    format!(" census: {} bottoms (zero/compressed/rehydrated/other/unreadable {k:?}, by kind {kinds:?}){shown}", addrs.len())
+}
+
+pub(super) fn diag_tops() -> Vec<u64> {
+    TOPS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(super) fn diag_top(va: u64) -> bool {
+    TOPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&va)
+}
+
+pub(super) fn diag_where(va: u64) -> String {
+    where_is(va)
+}
+
+pub(super) fn diag_peek(va: u64, n: usize) -> String {
+    peek(va, n)
+}
+
 unsafe fn give_build(this: *mut c_void, b: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC) {
+    log_build("build", b);
+    if !super::sparse::lazy_asked() {
+        return;
+    }
     let pf = F_PREBUILD.load(Ordering::Acquire);
     if pf == 0 {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -199,8 +317,18 @@ unsafe extern "system-unwind" fn single(this: *mut c_void, list: *mut c_void, de
 }
 
 unsafe extern "system-unwind" fn copy(this: *mut c_void, list: *mut c_void, dest: u64, source: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
+    if diag() {
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+        let top = diag_top(source) || diag_top(dest);
+        if n < 400 || (top && n < 4000) {
+            crate::xlog_info!("XCL_BVH_LOG copy #{n}: mode {} dest {} source {} (source a top level: {}) source header: {}", mode.0, where_is(dest), where_is(source), diag_top(source), peek(source, 16));
+        }
+        if top {
+            TOPS.lock().unwrap_or_else(|e| e.into_inner()).push(dest);
+        }
+    }
     let writes = copy_writes(dest, source, mode, SIZES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new));
-    if let Some((va, len)) = writes {
+    if let Some((va, len)) = writes.filter(|_| super::sparse::lazy_asked()) {
         give(va, len);
     }
     let f: unsafe extern "system-unwind" fn(*mut c_void, *mut c_void, u64, u64, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) = std::mem::transmute(F_COPY.load(Ordering::Acquire));
