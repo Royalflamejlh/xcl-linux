@@ -850,6 +850,7 @@ fn enormous(stage: Stage, hlsl_len: usize) -> bool {
 fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, rt32_mask: u8) -> Result<(Compiled, bool), String> {
     // `XCL_DEBUG_CS_SUB` names this compute shader: the HLSL path, whatever its size
     let cs_subs = cs_subs(blob, stage);
+    let mut refused = None;
     // `XCL_DIRECT_DXIL=1`: compute shaders through the direct DXIL translator, the HLSL path
     // for what it cannot translate yet
     if stage == Stage::Compute && cs_subs.is_none() && crate::gpu::dxil::kernel::enabled() {
@@ -860,7 +861,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
                 note_compute_path(blob, "direct DXIL (XCL_DIRECT_DXIL)");
                 return Ok((c, false));
             }
-            Err(e) => direct_fallback("CS", &e),
+            Err(e) => refused = Some(direct_fallback("CS", &e)),
         }
     }
     // a huge compute program through the direct translator also with `XCL_DIRECT_DXIL=0`:
@@ -890,7 +891,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
                 crate::gpu::dxil::coverage::record_translated(if stage == Stage::Vertex { "VS" } else { "PS" });
                 return Ok((c, false));
             }
-            Err(e) => direct_fallback(if stage == Stage::Vertex { "VS" } else { "PS" }, &e),
+            Err(e) => refused = Some(direct_fallback(if stage == Stage::Vertex { "VS" } else { "PS" }, &e)),
         }
     }
     let (mut t, profile) = console_translation_with(blob, stage, sampler_base, windows, split_wave64, false, rt32_mask)?;
@@ -909,7 +910,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
                 note_compute_path(blob, "direct DXIL (its HLSL is enormous)");
                 return Ok((c, true));
             }
-            Err(e) => direct_fallback("CS", &e),
+            Err(e) => refused = Some(direct_fallback("CS", &e)),
         }
     }
     let mut edited = false;
@@ -944,11 +945,11 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
         t.hlsl = t.hlsl.replacen("    if (!xcl_live) discard;\n    return xo;\n}", &format!("    xo.t0 = {expr};\n    return xo;\n}}"), 1);
         edited = true;
     }
-    let dxil = if edited {
+    let dxil = to_dxc(blob, stage, t.hlsl.len(), refused, || if edited {
         dxc::compile_cached_in(&dxc::cache_dir(), &t.hlsl, "main", profile)
     } else {
         dxc::compile_cached(&t.hlsl, "main", profile)
-    }?.0;
+    })?;
     if stage == Stage::Compute {
         note_compute_path(blob, if cs_subs.is_some() { "HLSL, with XCL_DEBUG_CS_SUB" } else { "HLSL" });
     }
@@ -1335,10 +1336,42 @@ fn huge_direct_min_from(v: Option<&str>) -> Option<usize> {
 
 /// A direct DXIL translation that fell back to the HLSL path: one structured log line
 /// (`stage=… reason=…`, the reason with operands stripped) and the live summary counter
-/// (`XCL_DIRECT_DXIL_STATS=1`, `gpu::dxil::coverage`).
-fn direct_fallback(stage: &str, err: &str) {
+/// (`XCL_DIRECT_DXIL_STATS=1`, `gpu::dxil::coverage`). Returns the reason.
+fn direct_fallback(stage: &str, err: &str) -> String {
     let reason = crate::gpu::dxil::coverage::record_fallback(stage, err);
     crate::xlog_info!("[SHADER] direct DXIL fallback stage={stage} reason=\"{reason}\" detail=\"{}\" – HLSL path", err.lines().next().unwrap_or(""));
+    reason
+}
+
+/// DXC's compile of the HLSL made of `blob`'s program, logged under its record with `XCL_PSO_TRACE=1`.
+fn to_dxc(blob: &[u8], stage: Stage, hlsl: usize, refused: Option<String>, compile: impl FnOnce() -> Result<(Vec<u8>, bool), String>) -> Result<Vec<u8>, String> {
+    if !crate::hle::d3d12x::real::pso_trace() || dxc::in_cached_only() {
+        return compile().map(|(dxil, _)| dxil);
+    }
+    let (stage, record) = (format!("{stage:?}").to_lowercase(), crate::gpu::shader::fnv64(blob));
+    let refused = refused.map_or_else(String::new, |r| format!(", the direct translator refused it: {r}"));
+    crate::xlog_info!("[SHADER] {stage} {record:016x} to DXC: {hlsl} B HLSL{refused}");
+    let started = std::time::Instant::now();
+    let r = compile();
+    let ms = started.elapsed().as_millis();
+    match &r {
+        Ok((dxil, hit)) => crate::xlog_info!("[SHADER] {stage} {record:016x} translated: HLSL, {hlsl} B HLSL, {} B DXIL, DXC {ms} ms{}", dxil.len(), if *hit { ", from its cache" } else { "" }),
+        Err(_) => crate::xlog_info!("[SHADER] {stage} {record:016x}: DXC failed after {ms} ms"),
+    }
+    r.map(|(dxil, _)| dxil)
+}
+
+/// `XCL_PSO_TRACE=1`: what the direct translator made of `blob`'s program `code`.
+fn trace_direct(blob: &[u8], stage: Stage, wave64: bool, code: &[u8], threads: Option<[u32; 3]>, k: &crate::gpu::dxil::kernel::Kernel) {
+    if !crate::hle::d3d12x::real::pso_trace() {
+        return;
+    }
+    let threads = threads.map_or_else(String::new, |t| format!(", {t:?} threads a group"));
+    let chain = k.dispatch_chain.as_ref().map_or_else(String::new, |c| format!(", a chain of {} pieces: {:?} B", c.pieces.len(), c.pieces.iter().map(Vec::len).collect::<Vec<_>>()));
+    crate::xlog_info!(
+        "[SHADER] {} {:016x} translated: {}{}, {} B console code{threads}, {} B DXIL{chain}, the halves meet at {} places",
+        format!("{stage:?}").to_lowercase(), crate::gpu::shader::fnv64(blob), if wave64 { "wave64, " } else { "wave32, " }, k.form, code.len(), k.dxil.len(), k.exchange_sites
+    );
 }
 
 /// Whether the program takes an address in its code region for something else than a far jump
@@ -1373,8 +1406,10 @@ pub(crate) fn direct_compute(blob: &[u8], sampler_base: u32, windows: u32, split
     if super::lower_dxil::enabled() && !(!rodata.is_empty() && takes_code_address(code)) {
         match super::lower_dxil::compute_with(code, &cs, o) {
             Ok(k) => {
+                let k = crate::gpu::dxil::kernel::Kernel { form: "per lane", ..k };
                 crate::gpu::dxil::coverage::record_translated("CS per-lane");
                 dump_direct(blob, &k.dxil);
+                trace_direct(blob, Stage::Compute, wave64, code, Some(cs.threads), &k);
                 return Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None });
             }
             Err(e) => {
@@ -1385,13 +1420,7 @@ pub(crate) fn direct_compute(blob: &[u8], sampler_base: u32, windows: u32, split
     }
     let k = crate::gpu::dxil::kernel::translate_compute_rodata(code, o, &cs, &rodata)?;
     dump_direct(blob, &k.dxil);
-    if crate::hle::d3d12x::real::pso_trace() {
-        let chain = k.dispatch_chain.as_ref().map_or_else(String::new, |c| format!(", a chain of {} pieces: {:?} B", c.pieces.len(), c.pieces.iter().map(Vec::len).collect::<Vec<_>>()));
-        crate::xlog_info!(
-            "[SHADER] compute {:016x} translated: {}{}, {} B console code, {:?} threads a group, {} B DXIL{chain}, the halves meet at {} places",
-            crate::gpu::shader::fnv64(blob), if wave64 { "wave64, " } else { "wave32, " }, k.form, code.len(), cs.threads, k.dxil.len(), k.exchange_sites
-        );
-    }
+    trace_direct(blob, Stage::Compute, wave64, code, Some(cs.threads), &k);
     Ok(Compiled { dispatch_chain: k.dispatch_chain, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
 }
 
@@ -1429,6 +1458,7 @@ fn direct_graphics(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, s
     };
     let k = crate::gpu::dxil::kernel::translate_entry_rodata_rt32(code, o, entry, &f.rodata(p), if stage == Stage::Pixel { rt32_mask } else { 0 })?;
     dump_direct(blob, &k.dxil);
+    trace_direct(blob, stage, wave64, code, None, &k);
     Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
 }
 
@@ -1512,6 +1542,7 @@ fn compile_console_mesh(
     windows: u32,
     split_wave64: bool,
 ) -> Result<Compiled, String> {
+    let mut refused = None;
     // `XCL_DIRECT_DXIL=1`: the compute pass through the direct DXIL translator (HLSL fallback)
     if crate::gpu::dxil::kernel::enabled() {
         if dxc::defer() {
@@ -1527,9 +1558,10 @@ fn compile_console_mesh(
             Ok(k) => {
                 crate::gpu::dxil::coverage::record_translated("MS");
                 dump_direct(blob, &k.dxil);
+                trace_direct(blob, Stage::Mesh, wave64, code, None, &k);
                 return Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None });
             }
-            Err(e) => direct_fallback("MS", &e),
+            Err(e) => refused = Some(direct_fallback("MS", &e)),
         }
     }
     let t = translate(code, &Options { mode: Mode::Mesh(ms.clone()), wave64, split_wave64, mem_windows: windows, rodata, ..Default::default() })?;
@@ -1537,7 +1569,7 @@ fn compile_console_mesh(
         let missing: Vec<&String> = t.unsupported.keys().collect();
         return Err(format!("incomplete translation, missing: {missing:?}"));
     }
-    let dxil = dxc::compile_cached(&t.hlsl, "main", "cs_6_6")?.0;
+    let dxil = to_dxc(blob, Stage::Mesh, t.hlsl.len(), refused, || dxc::compile_cached(&t.hlsl, "main", "cs_6_6"))?;
     Ok(Compiled { dispatch_chain: None, dxil, samplers: t.static_samplers, dispatch_remap: None })
 }
 
@@ -1696,7 +1728,7 @@ fn compile_console_geometry(code: &[u8], g: super::GsInterface, split_wave64: bo
                 crate::gpu::dxil::coverage::record_translated("GS");
                 return Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None });
             }
-            Err(e) => direct_fallback("GS", &e),
+            Err(e) => { direct_fallback("GS", &e); }
         }
     }
     let t = super::translate_geometry(code, g, split_wave64, windows)?;
