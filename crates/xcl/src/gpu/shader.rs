@@ -215,6 +215,10 @@ pub fn readable(p: usize, len: usize) -> bool {
     if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(p, len)) {
         return true;
     }
+    if crate::hle::d3d12x::sparse::known_readable(p, end) {
+        return true;
+    }
+    let rev0 = crate::hle::d3d12x::sparse::source_regions_rev();
     if let Some(answer) = pages_readable(p, end) {
         return answer;
     }
@@ -225,7 +229,14 @@ pub fn readable(p: usize, len: usize) -> bool {
         if n == 0 || mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 || mbi.Protect == 0 {
             return false;
         }
-        cur = mbi.BaseAddress as usize + mbi.RegionSize;
+        let lo = mbi.BaseAddress as usize;
+        let hi = lo.saturating_add(mbi.RegionSize);
+        if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(lo) || u.is_view(lo) || u.contains(lo))
+            || crate::hle::kernelx::in_graphics_reservation(lo)
+        {
+            crate::hle::d3d12x::sparse::cache_readable_region(lo, hi, rev0);
+        }
+        cur = hi;
     }
     true
 }
