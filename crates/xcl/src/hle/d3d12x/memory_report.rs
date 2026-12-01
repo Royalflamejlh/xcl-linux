@@ -74,9 +74,24 @@ impl Snapshot {
     }
 }
 
-/// The process's commit (`kernelx::process_private_bytes`: Wine leaves PrivateUsage 0).
+/// The process's commit (`kernelx::process_private_bytes`: Wine leaves PrivateUsage 0, and
+/// there it is a walk of the whole address space, so the last 10 s's is used again).
 fn process_commit() -> Option<u64> {
-    Some(crate::hle::kernelx::process_private_bytes())
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+    Some(recent(&LAST, crate::util::under_wine(), crate::hle::kernelx::process_private_bytes))
+}
+
+/// `read()`, or with `reuse` what it gave in the last 10 s.
+fn recent(last: &std::sync::Mutex<Option<(std::time::Instant, u64)>>, reuse: bool, read: impl FnOnce() -> u64) -> u64 {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        Some((at, v)) if reuse && at.elapsed() < std::time::Duration::from_secs(10) => v,
+        _ => {
+            let v = read();
+            *last = Some((std::time::Instant::now(), v));
+            v
+        }
+    }
 }
 
 fn video_memory(raw: *mut std::ffi::c_void) -> (Option<Segment>, Option<Segment>) {
@@ -155,6 +170,22 @@ pub fn snapshot() -> Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_commit_is_read_again_after_ten_seconds_where_it_is_reused() {
+        let last = std::sync::Mutex::new(None);
+        let reads = std::cell::Cell::new(0u64);
+        let read = || {
+            reads.set(reads.get() + 1);
+            reads.get() << 20
+        };
+        assert_eq!(recent(&last, true, read), 1 << 20);
+        assert_eq!(recent(&last, true, read), 1 << 20);
+        assert_eq!(reads.get(), 1);
+        assert_eq!(recent(&last, false, read), 2 << 20);
+        *last.lock().unwrap() = Some((std::time::Instant::now() - std::time::Duration::from_secs(11), 7));
+        assert_eq!(recent(&last, true, read), 3 << 20);
+    }
 
     #[test]
     fn remainder_and_partial_query_failure_are_explicit() {
