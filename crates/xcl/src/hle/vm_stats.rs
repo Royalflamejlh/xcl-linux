@@ -6,6 +6,8 @@
 //! VirtualQuery calls kernelx passes on for the title count apart from XCL's own (`TitleQuery`).
 //! The same sums per call site of XCL (and role) go into a small table, and the ten that took the
 //! longest in the window are logged too, so a kind's time can be put on the code that spends it.
+//! The title's queries are also counted by the memory they were about, answered by XCL or asked of
+//! the system, and those asked by the title's code that made them (`title_query`).
 
 use std::cell::Cell;
 use std::panic::Location;
@@ -13,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
-pub enum Kind { WatchReset, Watch, ResetWatch, Alloc, Free, Protect, Query, WorkingSet, Copy, TitleQuery }
-const KINDS: [&str; 10] = ["GetWriteWatch(reset)", "GetWriteWatch", "ResetWriteWatch", "VirtualAlloc", "VirtualFree", "VirtualProtect", "VirtualQuery", "QueryWorkingSetEx", "Read/WriteProcessMemory", "VirtualQuery for the title"];
+pub enum Kind { WatchReset, Watch, ResetWatch, Alloc, Free, Protect, Query, WorkingSet, Copy, TitleQuery, PhysicalPages, CommitSum }
+const KINDS: [&str; 12] = ["GetWriteWatch(reset)", "GetWriteWatch", "ResetWriteWatch", "VirtualAlloc", "VirtualFree", "VirtualProtect", "VirtualQuery", "QueryWorkingSetEx", "Read/WriteProcessMemory", "VirtualQuery for the title", "physical page calls", "commit sums over the address space"];
 const ROLES: [&str; 6] = ["submitting thread", "xcl-watch-walk", "xcl-look-ahead", "DirectStorage", "other XCL threads", "title/driver threads"];
 
 /// [calls, ns, cycles, bytes, longest ns] of each kind on each role
@@ -163,8 +165,117 @@ pub fn done(t: Option<(Instant, u64)>, kind: Kind, bytes: usize) {
             SITES_LOST.fetch_add(1, Ordering::Relaxed);
         }
     }
+    log_soon();
+}
+
+fn log_soon() {
     static LOGGER: std::sync::Once = std::sync::Once::new();
     LOGGER.call_once(|| drop(std::thread::Builder::new().name("xcl-vm-stats".into()).spawn(log_loop)));
+}
+
+/// What one of the title's memory queries was about.
+const PLACES: [&str; 8] = ["the coherent window", "the sparse windows", "the view windows", "graphics reservations", "images", "mapped files", "stacks", "other memory"];
+const STATES: [&str; 3] = ["committed", "reserved", "free"];
+
+/// [answered by XCL, asked of the system, ns asked, longest ns asked, region bytes asked] of each
+/// place and state
+static TITLE: [[AtomicU64; 5]; PLACES.len() * STATES.len()] = [const { [const { AtomicU64::new(0) }; 5] }; PLACES.len() * STATES.len()];
+
+/// The callers of the title's queries the system answered: `key` the return address in the
+/// title's code, `sums` [calls, ns, 0, 0].
+static CALLERS: [Site; 256] = [const { Site { key: AtomicU64::new(0), sums: [const { AtomicU64::new(0) }; 4] } }; 256];
+
+fn place_of(p: usize, m: Option<&windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEM_MAPPED};
+    if let Some(u) = crate::gpu::uma::get() {
+        if u.is_committed(p) {
+            return 0;
+        }
+        if u.is_sparse(p) {
+            return 1;
+        }
+        if u.is_view(p) {
+            return 2;
+        }
+    }
+    if crate::hle::kernelx::in_graphics_reservation(p) {
+        return 3;
+    }
+    let (mut low, mut high) = (0usize, 0usize);
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+    match m.map(|m| m.Type) {
+        Some(MEM_IMAGE) => 4,
+        Some(MEM_MAPPED) => 5,
+        _ if (low..high).contains(&p) => 6,
+        _ => 7,
+    }
+}
+
+/// One of the title's memory queries (kernelx's VirtualQuery, VirtualQueryEx, XMemVirtualQuery)
+/// about `p`, begun at `t`: answered by XCL, or `asked` of the system; `m` the answer (None: it
+/// failed).
+pub fn title_query(t: Option<(Instant, u64)>, p: usize, asked: bool, m: Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+    let Some((t, _)) = t else { return };
+    let ns = t.elapsed().as_nanos() as u64;
+    let state = match m.map(|m| m.State) {
+        Some(MEM_COMMIT) => 0,
+        Some(MEM_RESERVE) => 1,
+        _ => 2,
+    };
+    let s = &TITLE[place_of(p, m.as_ref()) * STATES.len() + state];
+    log_soon();
+    if !asked {
+        s[0].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    s[1].fetch_add(1, Ordering::Relaxed);
+    s[2].fetch_add(ns, Ordering::Relaxed);
+    s[3].fetch_max(ns, Ordering::Relaxed);
+    s[4].fetch_add(m.map_or(0, |m| m.RegionSize as u64), Ordering::Relaxed);
+    match site_slot(&CALLERS, (caller() as u64).max(1)) {
+        Some(c) => {
+            c.sums[0].fetch_add(1, Ordering::Relaxed);
+            c.sums[1].fetch_add(ns, Ordering::Relaxed);
+        }
+        None => {
+            SITES_LOST.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The lines of the title's queries since the last call (their sums are taken): by place and
+/// state, then the callers of those asked of the system that took the longest.
+fn title_lines(secs: f64) -> Vec<String> {
+    let per_s = |n: u64| n as f64 / secs;
+    let parts: Vec<String> = TITLE
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let s: [u64; 5] = std::array::from_fn(|k| s[k].swap(0, Ordering::Relaxed));
+            (s[0] + s[1] > 0).then(|| {
+                let asked = s[1].max(1) as f64;
+                format!("{} {}: {:.0}/s answered by XCL, {:.0}/s asked in {:.2} ms/s ({:.0} µs each, longest {:.2} ms, regions of {} MB)", PLACES[i / STATES.len()], STATES[i % STATES.len()], per_s(s[0]), per_s(s[1]), per_s(s[2]) / 1e6, s[2] as f64 / asked / 1e3, s[3] as f64 / 1e6, (s[4] as f64 / asked) as u64 >> 20)
+            })
+        })
+        .collect();
+    let mut callers: Vec<(u64, u64, u64)> = CALLERS
+        .iter()
+        .filter_map(|c| {
+            let (calls, ns) = (c.sums[0].swap(0, Ordering::Relaxed), c.sums[1].swap(0, Ordering::Relaxed));
+            (calls > 0).then(|| (c.key.load(Ordering::Relaxed), calls, ns))
+        })
+        .collect();
+    callers.sort_by(|a, b| b.2.cmp(&a.2));
+    let callers: Vec<String> = callers.iter().take(5).map(|&(at, calls, ns)| format!("{} {:.0}/s {:.2} ms/s", crate::modules::describe_address(at as usize), per_s(calls), per_s(ns) / 1e6)).collect();
+    let mut lines = Vec::new();
+    if !parts.is_empty() {
+        lines.push(format!("the title's memory queries (10 s): {}", parts.join("; ")));
+    }
+    if !callers.is_empty() {
+        lines.push(format!("the title's memory queries asked of the system (10 s), by caller: {}", callers.join(", ")));
+    }
+    lines
 }
 
 fn page_faults() -> (u64, u64) {
@@ -205,6 +316,9 @@ fn log_loop() {
             let (at, role, kind) = site_of(key);
             let cpu = s[2] as f64 / per_ns.max(1e-9) * 100.0 / s[1].max(1) as f64;
             crate::xlog_info!("vm call site {} (10 s): {} at {}:{} on the {}: {:.0}/s {:.2} ms/s (cpu {cpu:.0} %, {:.0} µs each, {} MB/s)", n + 1, KINDS[kind], at.file(), at.line(), ROLES[role], s[0] as f64 / secs, s[1] as f64 / secs / 1e6, s[1] as f64 / s[0] as f64 / 1e3, (s[3] as f64 / secs) as u64 >> 20);
+        }
+        for line in title_lines(secs) {
+            crate::xlog_info!("{line}");
         }
         let lost = SITES_LOST.swap(0, Ordering::Relaxed);
         if lost > 0 {
@@ -252,6 +366,17 @@ pub mod os {
     timed!(windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory, WriteProcessMemory(h: HANDLE, a: *const c_void, from: *const c_void, n: usize, put: *mut usize) -> i32, |r| Kind::Copy, n);
 }
 
+/// The first return address on the stack in the title's code (its exe or a game DLL), or the
+/// wrapper's caller when none is (tests).
+#[inline(never)]
+fn caller() -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut::<std::ffi::c_void>(); 6];
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    let f: Vec<usize> = frames[..n].iter().map(|&p| p as usize).collect();
+    f.iter().copied().find(|&a| crate::modules::find_mapped_by_addr(a).is_some()).or_else(|| f.get(2).copied()).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +421,23 @@ mod tests {
         let top: Vec<(usize, u64)> = take_top(&t, 2).into_iter().map(|(k, s)| (site_of(k).1, s[1])).collect();
         assert_eq!(top, [(0, 30), (2, 20)]);
         assert!(take_top(&t, 10).is_empty());
+    }
+
+    #[test]
+    fn the_titles_queries_count_by_place_state_and_caller() {
+        use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+        let x = 0u64;
+        let p = &x as *const u64 as usize;
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        assert_ne!(unsafe { VirtualQuery(p as *const _, &mut m, std::mem::size_of_val(&m)) }, 0);
+        title_query(Some((Instant::now(), 0)), p, true, Some(m));
+        title_query(Some((Instant::now(), 0)), p, false, Some(m));
+        title_query(None, p, true, Some(m));
+        let lines = title_lines(1.0);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("stacks committed: 1/s answered by XCL, 1/s asked"), "{}", lines[0]);
+        assert!(lines[1].contains("by caller: ") && lines[1].contains(" 1/s "), "{}", lines[1]);
+        assert!(title_lines(1.0).is_empty());
     }
 
     /// Two `Location`s of one call site (copies in two codegen units) are one site in the top.
