@@ -29,9 +29,12 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
 
 ## Where it stands (RTX 4060 Ti 16 GB and RTX 4070 12 GB, Wine 11.21, NVIDIA 615.71, 2026-11-30)
 
-- It boots and gets into the title, about 1,800 to 2,100 frames in a 15 to 20 minute run, at 1 to 5 frames a second.
-  It is not playable. A black dome covers the middle of the picture since vertex and pixel shaders went to the
-  direct translator or the lone halves came in (not separated yet).
+- It boots and gets into the title, about 2,000 frames in a 12 minute run, at 1 to 5 frames a second. It is not
+  playable. A black ellipse over the middle of one night shot came from one pixel shader on the direct translator:
+  32-lane waves whose pixels all took one side of a branch drew the other side's values on NVIDIA (a synthetic
+  shader of the same shape shows it: `gpu_direct_ps_waves_that_skip_a_branch_keep_the_other_branch_values`). A pixel
+  shader now runs straight through such a skip when the skipped region samples with implicit derivatives and
+  nothing after it reads what it writes. Whether the fault is the driver's or vkd3d-proton's is not settled.
 - **How far it gets depends on the driver's shader cache more than on anything in this branch.** With
   `XCL_PSO_WAIT_MS` set, a pipeline that is not built when it is first used has its draws and dispatches left out,
   and on a cold cache that was tens of thousands of each in every run (XCL prints the two counts apart and at
@@ -77,8 +80,9 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   start without it (device removed at frames 1,400 and 1,460, 2 of 2 runs, with the folded form on and off) and
   ran its 10 minutes with it (1 of 1). So what the notes above say got the title past the world start (the spin
   limit, pixel shaders on the direct translator) was only ever seen with the GPU's work serialized.
-- **`VKD3D_CONFIG=...,single_queue` gets through the world start without the profile** (2026-12-01, 1 run: 520 s in
-  the world, frame 2,158, 1.5 frames a second after the world start against 0.4 to 1.0 in four runs with the profile
+- **`VKD3D_CONFIG=...,single_queue` gets through the world start without the profile** (2026-12-01, 2 of 2 runs:
+  658 s to frame 2,158 and 736 s to frame 2,030, no crash; in the first, 520 s in the world at 1.5 frames a second
+  after the world start against 0.4 to 1.0 in four runs with the profile
   on this and nearby builds). It puts every title queue on one Vulkan queue: work no longer overlaps across queues,
   and still does within a command list. Use it in place of `XCL_GPU_PROFILE=1`. Without either, the device was lost 16
   to 117 s into the world in 8 of 8 runs, also with each of these: a UAV barrier after every op of the compute lists,
