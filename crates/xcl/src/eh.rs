@@ -122,17 +122,9 @@ unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i
         // what happened lately at the title pages the registers point into
         if !ctx.is_null() {
             let c = &*ctx;
-            let mut seen: Vec<usize> = Vec::new();
-            for (n, v) in [("rax", c.Rax), ("rbx", c.Rbx), ("rcx", c.Rcx), ("rdx", c.Rdx), ("rsi", c.Rsi), ("rdi", c.Rdi), ("rbp", c.Rbp), ("r8", c.R8), ("r9", c.R9), ("r10", c.R10), ("r11", c.R11), ("r12", c.R12), ("r13", c.R13), ("r14", c.R14), ("r15", c.R15)] {
-                let p = v as usize;
-                if p < 0x1_0000 || seen.contains(&(p & !0xFFFF)) {
-                    continue;
-                }
-                seen.push(p & !0xFFFF);
-                let d = crate::hle::kernelx::pagelog::describe(p);
-                if !d.is_empty() {
-                    crate::xlog_error!("page of {n}={p:#x}: {d}");
-                }
+            let regs = [("rax", c.Rax), ("rbx", c.Rbx), ("rcx", c.Rcx), ("rdx", c.Rdx), ("rsi", c.Rsi), ("rdi", c.Rdi), ("rbp", c.Rbp), ("r8", c.R8), ("r9", c.R9), ("r10", c.R10), ("r11", c.R11), ("r12", c.R12), ("r13", c.R13), ("r14", c.R14), ("r15", c.R15)];
+            for line in register_lines(&regs, title_region, crate::hle::kernelx::pagelog::describe, crate::hle::d3d12x::window_stats::crash_part) {
+                crate::xlog_error!("{line}");
             }
             crate::xlog_error!("page events so far: {}", crate::hle::kernelx::pagelog::counts());
         }
@@ -143,6 +135,35 @@ unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         f => std::mem::transmute::<usize, unsafe extern "system" fn(*const EXCEPTION_POINTERS) -> i32>(f)(info),
     }
+}
+
+/// The title memory `p` lies in: a memory window, a view of a pair, a graphics reservation.
+fn title_region(p: usize) -> Option<String> {
+    if let Some((u, k)) = crate::gpu::uma::existing().and_then(|u| Some((u, u.window_of(p)?))) {
+        return Some(format!("window {k} ({})", crate::hle::d3d12x::window_stats::kind(u, k).unwrap_or("?")));
+    }
+    crate::hle::kernelx::crash_region(p)
+}
+
+/// One line per 64 KiB page the registers point into: for title memory (`region`) its kind, the
+/// page, its events and its counters; elsewhere only a page with events.
+fn register_lines(regs: &[(&str, u64)], region: impl Fn(usize) -> Option<String>, events: impl Fn(usize) -> String, counts: impl Fn(usize) -> String) -> Vec<String> {
+    let mut seen: Vec<usize> = Vec::new();
+    let mut out = Vec::new();
+    for &(n, v) in regs {
+        let p = v as usize;
+        if p < 0x1_0000 || seen.contains(&(p & !0xFFFF)) {
+            continue;
+        }
+        seen.push(p & !0xFFFF);
+        let d = events(p);
+        match region(p) {
+            Some(r) => out.push(format!("{n}={p:#x} in {r}, 64 KiB page {:#x}: {}{}", p & !0xFFFF, if d.is_empty() { "no page events" } else { &d }, counts(p))),
+            None if !d.is_empty() => out.push(format!("page of {n}={p:#x}: {d}")),
+            None => {}
+        }
+    }
+    out
 }
 
 static ORIG_NT_TERMINATE: AtomicUsize = AtomicUsize::new(0);
@@ -1296,6 +1317,34 @@ pub fn start_probes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registers_into_title_memory_get_a_line_each_page() {
+        let region = |p: usize| match p {
+            0x14_0000_0000..=0x14_ffff_ffff => Some("window 4 (coherent)".to_string()),
+            0x7ff0_0000_0000..=0x7ff5_ffff_ffff => Some("mirror CPU view 0x7ff000000000 (GPU view 0x7ff600000000, 0x600000000 bytes)".to_string()),
+            _ => None,
+        };
+        let events = |p: usize| if p & !0xFFFF == 0x7ff1_0002_0000 { "320 ms ago: release_at at 0x7ff100020000".to_string() } else if p == 0x5000_1234 { "5 ms ago: commit at 0x50000000".to_string() } else { String::new() };
+        let counts = |p: usize| if p >> 32 == 0x14 { "; GPU 900 reads, 100 writes (lane 0), CPU 2 pages written, 8 KB uploaded at the page".to_string() } else { String::new() };
+        let regs = [
+            ("rax", 0x3f80_0000_bf80_0000),
+            ("rbx", 7),
+            ("rcx", 0x14_0123_4000),
+            ("rdx", 0x14_0123_4010),
+            ("rsi", 0x1_4000_1000),
+            ("rdi", 0x7ff1_0002_0014),
+            ("r8", 0x5000_1234),
+        ];
+        assert_eq!(
+            register_lines(&regs, region, events, counts),
+            [
+                "rcx=0x1401234000 in window 4 (coherent), 64 KiB page 0x1401230000: no page events; GPU 900 reads, 100 writes (lane 0), CPU 2 pages written, 8 KB uploaded at the page",
+                "rdi=0x7ff100020014 in mirror CPU view 0x7ff000000000 (GPU view 0x7ff600000000, 0x600000000 bytes), 64 KiB page 0x7ff100020000: 320 ms ago: release_at at 0x7ff100020000",
+                "page of r8=0x50001234: 5 ms ago: commit at 0x50000000",
+            ]
+        );
+    }
 
     /// recursion whose frames hold return addresses and saved registers that change as it runs
     #[inline(never)]

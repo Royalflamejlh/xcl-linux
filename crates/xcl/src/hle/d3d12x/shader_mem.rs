@@ -186,6 +186,16 @@ pub(super) fn gpu_part(rw: [u64; 2]) -> String {
     format!("; GPU {} reads, {} writes (lane 0)", rw[0], rw[1])
 }
 
+/// The GPU's accesses and the CPU's writes and uploads at the window page of `va` so far, read
+/// live (empty: not counted).
+pub(super) fn page_part(u: &Uma, va: usize) -> String {
+    let at = AT.load(Ordering::Acquire) as *const u32;
+    let Some(p) = page_of(u, va).filter(|_| !at.is_null()) else { return String::new() };
+    let rw = [0, 1].map(|i| unsafe { at.add(STAT_FAULTS as usize + 2 * p + i).read_volatile() } as u64);
+    let c = cpu_counts();
+    format!("{}, CPU {} pages written, {} KB uploaded at the page", gpu_part(rw), c[2 * p].load(Ordering::Relaxed), c[2 * p + 1].load(Ordering::Relaxed) >> 10)
+}
+
 /// What to do with memory of window kind `kind` that the GPU accessed `gpu` times (lane 0) and
 /// the CPU wrote `written` pages of and uploaded `up` bytes into: the PCIe bytes it would cost
 /// in the other place against what it costs here, a counted access standing for `WAVE_BYTES`,

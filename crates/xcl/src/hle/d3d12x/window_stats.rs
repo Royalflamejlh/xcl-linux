@@ -99,6 +99,30 @@ pub(super) fn given(path: Path, va: u64, len: u64) {
     }
 }
 
+/// What the counters know of the window and the 64 KiB page of `va`, for a crash report
+/// (empty: nothing counted).
+pub fn crash_part(va: usize) -> String {
+    let Some(u) = crate::gpu::uma::existing() else { return String::new() };
+    let mut s = String::new();
+    if let Some(k) = u.window_of(va).filter(|_| enabled()) {
+        s = totals_part(std::array::from_fn(|i| COUNTS[k][i].load(Ordering::Relaxed)));
+    }
+    if super::shader_mem::enabled() {
+        s += &super::shader_mem::page_part(u, va);
+    }
+    s
+}
+
+fn totals_part(t: [u64; TRAFFIC]) -> String {
+    format!(
+        "; its window so far {} KB up, {} pages written, {} KB read back, {} tiles filled",
+        t[Traffic::Up as usize] >> 10,
+        t[Traffic::Written as usize],
+        t[Traffic::Back as usize] >> 10,
+        t[Traffic::Filled as usize]
+    )
+}
+
 /// What the title has at `va`, an address in no window.
 pub(super) fn region(va: usize) -> &'static str {
     if crate::hle::kernelx::mirrors::source(va).is_some() {
@@ -117,7 +141,7 @@ fn outside_address(path: Path, va: u64, len: u64, region: &str) -> String {
 }
 
 /// Window `k` of `u`: its kind, or None when the layout has no window there.
-pub(super) fn kind(u: &Uma, k: usize) -> Option<&'static str> {
+pub fn kind(u: &Uma, k: usize) -> Option<&'static str> {
     match () {
         _ if u.is_sparse_window(k) => Some("sparse"),
         _ if u.is_committed_window(k) => Some("coherent"),
@@ -262,5 +286,6 @@ mod tests {
             "D3D12.X: XCL_WINDOW_STATS: mesh stage views at 0x7f1234000000 (65536 bytes) lies in no memory window: a GPU view of the title's memory"
         );
         assert_eq!(delta(&[5, 0, 0, 0], &[2, 0, 0, 0]), [3, 0, 0, 0]);
+        assert_eq!(totals_part(t), "; its window so far 3072 KB up, 1200 pages written, 64 KB read back, 52 tiles filled");
     }
 }

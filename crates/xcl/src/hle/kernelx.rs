@@ -188,6 +188,17 @@ pub fn in_graphics_reservation(p: usize) -> bool {
     GRAPHICS_RESERVATIONS.lock().unwrap().range(..=p).next_back().is_some_and(|(&b, &s)| p < b + s)
 }
 
+/// The title's memory outside the windows that `p` lies in (a view of a pair, a graphics
+/// reservation), for a crash report; None also when a lock is held.
+pub fn crash_region(p: usize) -> Option<String> {
+    if let Some(v) = mirrors::view_of(p) {
+        return Some(v);
+    }
+    let g = GRAPHICS_RESERVATIONS.try_lock().ok()?;
+    let (&b, &s) = g.range(..=p).next_back().filter(|(&b, &s)| p < b + s)?;
+    Some(format!("graphics reservation {b:#x} ({s:#x} bytes)"))
+}
+
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
 /// GPU views of the title's CPU memory. A retail game reserves 24 GB of 64 KiB pages twice
@@ -318,6 +329,20 @@ pub mod mirrors {
         let s = STATE.lock().unwrap();
         let (&gpu, &(size, cpu)) = s.gpu.range(..=va).next_back()?;
         (va < gpu + size).then(|| cpu + (va - gpu))
+    }
+
+    /// Which view of a pair (or reservation of 64 KiB pages) `va` lies in, for a crash report;
+    /// None also when the lock is held.
+    pub fn view_of(va: usize) -> Option<String> {
+        let s = STATE.try_lock().ok()?;
+        if let Some((&gpu, &(size, cpu))) = s.gpu.range(..=va).next_back().filter(|(&g, &(n, _))| va < g + n) {
+            return Some(format!("mirror GPU view {gpu:#x} (CPU view {cpu:#x}, {size:#x} bytes)"));
+        }
+        let &(base, size) = s.cpu.iter().find(|&&(b, n)| va >= b && va < b + n)?;
+        Some(match s.gpu.iter().find(|(_, &(_, c))| c == base) {
+            Some((&gpu, _)) => format!("mirror CPU view {base:#x} (GPU view {gpu:#x}, {size:#x} bytes)"),
+            None => format!("64 KiB page reservation {base:#x} ({size:#x} bytes)"),
+        })
     }
 
     /// All GPU-view addresses paired with `cpu_va` (reverse of `source`).
