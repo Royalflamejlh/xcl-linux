@@ -462,10 +462,10 @@ fn run(insts: &[Decoded], succ: &[Vec<usize>], indirect: &[bool], z: &[u128], re
     Ok(())
 }
 
-/// The forward `s_cbranch_execz` skips over image samples with implicit derivatives that a pixel
-/// shader runs through with EXEC 0 instead: the region writes no EXEC, exports nothing, runs
-/// nothing EXEC does not mask, is left only at its end, and no SGPR or SCC it writes is read
-/// after it before being written again.
+/// The forward `s_cbranch_execz` skips that a pixel shader runs through with EXEC 0 instead: the
+/// region writes no EXEC, exports nothing, runs nothing EXEC does not mask, branches only forward
+/// and is left only at its end, and no SGPR or SCC it writes is read after it before being
+/// written again.
 pub fn flat_skips(insts: &[Decoded], wave64: bool) -> BTreeSet<u64> {
     let exec = exec_mask(wave64);
     let pcs: BTreeMap<u64, usize> = insts.iter().enumerate().map(|(i, d)| (d.pc, i)).collect();
@@ -478,21 +478,20 @@ pub fn flat_skips(insts: &[Decoded], wave64: bool) -> BTreeSet<u64> {
             continue;
         }
         let Some(t) = rdna2::branch_target(d).and_then(|t| pcs.get(&t).copied()).filter(|&t| t > b + 1) else { continue };
-        let (mut w, mut scc, mut derivatives) = (0u128, false, false);
+        let (mut w, mut scc) = (0u128, false);
         let ok = (b + 1..t).all(|k| {
             let dk = &insts[k];
             let nk = dk.inst.name;
             w |= writes(dk, wave64) | bits(rdna2::sgpr_uses(dk).1);
             scc |= writes_scc(nk);
-            derivatives |= (nk.starts_with("IMAGE_SAMPLE") || nk.starts_with("IMAGE_GATHER4") || nk == "IMAGE_GET_LOD") && !nk.contains("_L") && !nk.contains("_D");
             !indirect[k]
-                && succ[k].iter().all(|&s| s > b && s <= t)
+                && succ[k].iter().all(|&s| s > k && s <= t)
                 && writes(dk, wave64) & exec == 0
                 && !matches!(nk, "EXP" | "S_ENDPGM" | "V_WRITELANE_B32")
                 && !nk.starts_with("S_SENDMSG")
                 && !(dk.enc.name == "ENC_SMEM" && (nk.contains("STORE") || nk.contains("ATOMIC")))
         });
-        if !ok || !derivatives {
+        if !ok {
             continue;
         }
         // what the region writes, followed from its end until written again
@@ -662,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn execz_skips_over_derivative_samples_run_through_when_nothing_after_reads_what_they_skip() {
+    fn execz_skips_run_through_when_nothing_after_reads_what_they_skip() {
         let cmpx = ("V_CMPX_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 2)]);
         let skip = |words| branch("S_CBRANCH_EXECZ", words);
         let mov = ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 1), ("SRC0", V + 2)]);
@@ -682,8 +681,7 @@ mod tests {
         };
         // an SGPR and SCC the region writes, written again before anything reads them
         assert_eq!(flat_of(&with(&[set_s4.clone(), cmp_s4.clone(), sample.clone()], &[set_s4.clone(), cmp_s4.clone()])), [true]);
-        // no derivatives in it: kept
-        assert_eq!(flat_of(&with(&[set_s4.clone(), cmp_s4.clone(), sample_lz.clone(), mov], &[set_s4.clone(), cmp_s4.clone()])), [false]);
+        assert_eq!(flat_of(&with(&[set_s4.clone(), cmp_s4.clone(), sample_lz.clone(), mov], &[set_s4.clone(), cmp_s4.clone()])), [true]);
         // ... read after it
         assert_eq!(flat_of(&with(&[set_s4.clone(), sample.clone()], &[cmp_s4.clone()])), [false]);
         assert_eq!(flat_of(&with(&[cmp_s4.clone(), sample.clone()], &[branch("S_CBRANCH_SCC1", 0)])), [false]);
@@ -695,5 +693,20 @@ mod tests {
         let load = ("S_LOAD_DWORDX8", "ENC_SMEM", vec![("SDATA", 16), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]);
         assert_eq!(flat_of(&with(&[load, sample.clone()], &[sample_lz.clone()])), [false]);
         assert_eq!(flat_of(&with(&[sop1("S_MOV_B32", 24, 129), sample.clone()], &[sample_lz])), [false]);
+    }
+
+    #[test]
+    fn execz_skips_over_a_loop_keep_the_branch() {
+        let cmpx = ("V_CMPX_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 2)]);
+        let sample = ("IMAGE_SAMPLE", "ENC_MIMG", vec![("VDATA", 4), ("VADDR", 2), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)]);
+        let words = |p: &[I]| -> u64 { p.iter().map(|(n, e, f)| encode(n, e, f, None).unwrap().len() as u64 / 4).sum() };
+        let body: Vec<I> = vec![sample, ("V_CMP_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 4)])];
+        let back = branch("S_CBRANCH_VCCZ", (-(words(&body) as i64 + 1)) as u16 as u64);
+        let mut region = body;
+        region.push(back);
+        let mut prog = vec![sop1("S_MOV_B64", 20, 126), cmpx, branch("S_CBRANCH_EXECZ", words(&region))];
+        prog.extend(region);
+        prog.push(sop1("S_MOV_B64", 126, 20));
+        assert_eq!(flat_of(&prog), [false]);
     }
 }

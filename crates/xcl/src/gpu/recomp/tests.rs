@@ -5739,9 +5739,9 @@ fn gpu_direct_image_get_lod_static_sampler() {
 
 /// A wave64 pixel shader in the shape the console's compiler gives an if / else on a per-pixel
 /// test: pixels inside a disc point-sample a texture in the first block, the others sample it
-/// again in the second, and each block is skipped by `s_cbranch_execz` when none of the wave's
-/// pixels takes it. A wave whose pixels are all inside skips the second block.
-fn disc_branches_ps_code(size: f32, radius: f32) -> Vec<u8> {
+/// again in the second with `second`, and each block is skipped by `s_cbranch_execz` when none
+/// of the wave's pixels takes it. A wave whose pixels are all inside skips the second block.
+fn disc_branches_ps_code(size: f32, radius: f32, second: &'static str) -> Vec<u8> {
     let point = [2 | 2 << 3 | 2 << 6, 0x00FF_F000u32, 0, 0];
     let wrap = [0, 0x00FF_F000u32, 0, 0];
     let sampler = |base: u64, words: [u32; 4]| -> Vec<u8> {
@@ -5769,7 +5769,7 @@ fn disc_branches_ps_code(size: f32, radius: f32) -> Vec<u8> {
     let outside = [
         sampler(32, wrap),
         ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 128)], None),
-        ins("IMAGE_SAMPLE", "ENC_MIMG", &[("VDATA", 7), ("VADDR", 15), ("SRSRC", 4), ("SSAMP", 8), ("DMASK", 0xF), ("DIM", 1)], None),
+        ins(second, "ENC_MIMG", &[("VDATA", 7), ("VADDR", 15), ("SRSRC", 4), ("SSAMP", 8), ("DMASK", 0xF), ("DIM", 1)], None),
         ins("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)], None),
         ins("S_CSELECT_B64", "ENC_SOP2", &[("SDST", 6), ("SSRC0", 126), ("SSRC1", 128)], None),
         ins("S_ANDN2_B64", "ENC_SOP2", &[("SDST", 106), ("SSRC0", 126), ("SSRC1", 6)], None),
@@ -5810,14 +5810,19 @@ fn gpu_direct_ps_waves_that_skip_a_branch_keep_the_other_branch_values() {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_SAMPLE_DESC};
     let (size, radius) = (64usize, 20.0f32);
-    let code = disc_branches_ps_code(size as f32, radius);
-    let ps = crate::gpu::dxil::kernel::translate_pixel(
-        &code,
-        crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 },
-        &draw_psi(),
-    )
-    .unwrap();
-    crate::gpu::dxil::validate::validate(&ps.dxil).unwrap();
+    let forms: Vec<_> = ["IMAGE_SAMPLE", "IMAGE_SAMPLE_LZ"]
+        .into_iter()
+        .map(|second| {
+            let ps = crate::gpu::dxil::kernel::translate_pixel(
+                &disc_branches_ps_code(size as f32, radius, second),
+                crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 },
+                &draw_psi(),
+            )
+            .unwrap();
+            crate::gpu::dxil::validate::validate(&ps.dxil).unwrap();
+            (second, ps)
+        })
+        .collect();
     if !gpu_ready() {
         return;
     }
@@ -5842,7 +5847,6 @@ fn gpu_direct_ps_waves_that_skip_a_branch_keep_the_other_branch_values() {
     srv.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() };
     let texel = |x: usize, y: usize| [x as f32, y as f32, 0.25, 1.0];
     let data: Vec<u8> = (0..size * size).flat_map(|i| texel(i % size, i / size)).flat_map(f32::to_le_bytes).collect();
-    let texture = runner::ViewTexture { res, srv, data, row_bytes: size * 16 };
     let vertices: Vec<f32> = [[-1.0f32, -1.0], [-1.0, 3.0], [3.0, -1.0]].iter().flat_map(|p| [p[0], p[1], 0.0, 0.0, 0.0, 0.0]).collect();
     let layout = [
         runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 },
@@ -5851,20 +5855,23 @@ fn gpu_direct_ps_waves_that_skip_a_branch_keep_the_other_branch_values() {
     let mut sgprs = vec![0; 32];
     sgprs[0] = 1;
     sgprs[16..24].copy_from_slice(&tsharp(0, 77, 9));
-    let pixels = runner::draw_views_with_static_samplers(&vs, &ps.dxil, &layout, &vertices, 24, &sgprs, &[], &[texture], &[], &ps.static_samplers, size as u32, [-1.0; 4])
-        .unwrap();
     let c = size as f32 / 2.0;
-    let bad: Vec<(usize, usize, [f32; 4])> = (0..size * size)
-        .filter(|&i| {
-            let (x, y) = (i % size, i / size);
-            let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
-            let [r, g, b, _] = texel(x, y);
-            let want = if dx * dx + dy * dy < radius * radius { [r, g, b, 1.0] } else { [r + 2.0, g, b, 0.5] };
-            pixels[i] != want
-        })
-        .map(|i| (i % size, i / size, pixels[i]))
-        .collect();
-    assert!(bad.is_empty(), "{} pixels hold another branch's values, first {:?}", bad.len(), &bad[..bad.len().min(8)]);
+    for (second, ps) in &forms {
+        let texture = runner::ViewTexture { res, srv, data: data.clone(), row_bytes: size * 16 };
+        let pixels = runner::draw_views_with_static_samplers(&vs, &ps.dxil, &layout, &vertices, 24, &sgprs, &[], &[texture], &[], &ps.static_samplers, size as u32, [-1.0; 4])
+            .unwrap();
+        let bad: Vec<(usize, usize, [f32; 4])> = (0..size * size)
+            .filter(|&i| {
+                let (x, y) = (i % size, i / size);
+                let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
+                let [r, g, b, _] = texel(x, y);
+                let want = if dx * dx + dy * dy < radius * radius { [r, g, b, 1.0] } else { [r + 2.0, g, b, 0.5] };
+                pixels[i] != want
+            })
+            .map(|i| (i % size, i / size, pixels[i]))
+            .collect();
+        assert!(bad.is_empty(), "{second}: {} pixels hold another branch's values, first {:?}", bad.len(), &bad[..bad.len().min(8)]);
+    }
 }
 
 #[test]
