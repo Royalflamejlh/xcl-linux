@@ -1410,7 +1410,8 @@ unsafe fn scan_superseded_in_tables_with(
                 let bytes = n * 32;
                 let Some(addr) = start.checked_add(done).and_then(|s| s.checked_mul(32)).and_then(|b| table_base.checked_add(b)) else { break };
                 let buf = &mut chunk[..bytes];
-                if in_committed(addr, bytes) {
+                // (inside a registered view heap: its slots are committed while it is)
+                if rem.is_some() || in_committed(addr, bytes) {
                     std::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), bytes);
                 } else {
                     buf.fill(0);
@@ -5576,15 +5577,17 @@ mod tests {
     fn superseded_targets_are_found_in_every_declared_table_range() {
         use console_list::TableRange;
         const SLOTS: usize = 512;
-        let (uma_base, offset) = (0x1_0000_0000usize, 0x4000u32);
-        let table = uma_base + offset as usize;
         // T#s (type nibble 8 in byte 15) naming shared-heap indexes 10 + k, at slots 10, 300 and 400
         let mut mem = vec![0u8; SLOTS * 32];
         for k in [10usize, 300, 400] {
             mem[32 * k..32 * k + 4].copy_from_slice(&(10 + k as u32).to_le_bytes());
             mem[32 * k + 15] = 0x80;
         }
+        let offset = 0x4000u32;
+        let table = mem.as_ptr() as usize;
+        let uma_base = table - offset as usize;
         let args = offset.to_le_bytes().to_vec();
+        let asked = std::cell::Cell::new(0);
         let found = |ranges: Vec<TableRange>, heap_slots: Option<usize>| {
             let layout = Layout { table_ranges: vec![(0, ranges)], ..Default::default() };
             let mut used = Vec::new();
@@ -5595,7 +5598,10 @@ mod tests {
                     uma_base,
                     |at| heap_slots.map(|n| n - (at - table) / 32),
                     |_, _| false,
-                    |at, buf| buf.copy_from_slice(&mem[at - table..at - table + buf.len()]),
+                    |at, buf| {
+                        asked.set(asked.get() + 1);
+                        buf.copy_from_slice(&mem[at - table..at - table + buf.len()])
+                    },
                     |index| 0x7000 + index as usize,
                     |res| used.push(res),
                 );
@@ -5612,6 +5618,10 @@ mod tests {
         assert!(found(vec![TableRange { start: 0, count: None }], None).is_empty());
         // a bounded range is cut at the view heap's end
         assert_eq!(found(vec![TableRange { start: 300, count: Some(1000) }], Some(350)), vec![0x7000 + 310]);
+        assert_eq!(asked.get(), 0, "a view heap's slots are read where they are");
+        // a bounded range outside any view heap: read through `read_committed`
+        assert_eq!(found(vec![TableRange { start: 300, count: Some(8) }], None), vec![0x7000 + 310]);
+        assert_eq!(asked.get(), 1);
     }
 
     #[test]
