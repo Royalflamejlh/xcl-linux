@@ -75,6 +75,18 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   With all of it on and `XCL_GPU_PROFILE=1`, 1 run of 855 s reached frame 1,820 with no crash, no device removal
   and no work reported unfinished. GPU time of the folded form against the split form is not measured here; a port of the same idea
   upstream measured 1.27 times the split form's time (xcl-dev/xcl#3529).
+- **What holds the frame rate down is waiting on Wine's virtual-memory lock, not GPU work** (2026-12-01, the title
+  in its world with `single_queue`, 0.4 to 1.5 frames a second): the title's threads use about 4 cores in all and
+  the card stands at a median of 1 %. 16 % of all CPU samples are in Wine's `get_vprot_range_size` under
+  `NtQueryVirtualMemory` on the title's threads, and of 60 thread-seconds blocked on a mutex in 20 s, 42 were title
+  threads waiting for that lock in the same call (`linux/prof a` and `linux/prof a --off`). The title's
+  `VirtualQuery` is XCL's (`hle/kernelx.rs`), whose shortcut covers a committed coherent window only; XCL's own
+  `readable` checks and the title's physical-page calls (0.3 to 1.5 s of every 2 s late in a run) go the same way.
+  Upstream has open work on it: xcl-dev/xcl#3575, #3021, #647, issue #2389. Not fixed here yet.
+- **A run without a time limit ended at 1,030 s** (frame 2,150): the GPU stood at 100 % for over 30 s on work
+  that did not finish (XCL: "the queue has not reached fence value ... after 5000 ms", three times), nothing was
+  presented, and the title's own stall watchdog ended it. No device removal, no NVIDIA message; RAM peaked at
+  31 GB and video memory at 13.9 of 16 GB. Which program held the card is not known (the profile was off).
 - **Every long run here had `XCL_GPU_PROFILE=1`, and that switch is not passive**: its timestamp pairs make a queue
   run its draws and dispatches one after the other. On the same build (2026-12-01) the title died at the world
   start without it (device removed at frames 1,400 and 1,460, 2 of 2 runs, with the folded form on and off) and
