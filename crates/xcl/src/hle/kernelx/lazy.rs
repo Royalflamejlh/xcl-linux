@@ -31,6 +31,9 @@ const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// pages (64 KiB) mapped but not committed yet
 static LAZY: RwLock<BTreeSet<usize>> = RwLock::new(BTreeSet::new());
 
+/// the lazy pages a physical page moved on from: committed with what it holds (`commit_left`)
+static LEFT: RwLock<BTreeSet<usize>> = RwLock::new(BTreeSet::new());
+
 static FAILED_COMMITS: AtomicUsize = AtomicUsize::new(0);
 static LAST_FAILED_PAGE: AtomicUsize = AtomicUsize::new(0);
 static LAST_FAILED_ERR: AtomicU32 = AtomicU32::new(0);
@@ -43,7 +46,7 @@ fn install() {
 }
 
 /// Commit `page` if it is a lazy one (true: it was and is now committed).
-unsafe fn commit(page: usize) -> bool {
+pub(super) unsafe fn commit(page: usize) -> bool {
     let mut g = LAZY.write().unwrap_or_else(|e| e.into_inner());
     if !g.contains(&page) {
         return false;
@@ -55,7 +58,14 @@ unsafe fn commit(page: usize) -> bool {
         return false;
     }
     g.remove(&page);
+    LEFT.write().unwrap_or_else(|e| e.into_inner()).remove(&page);
     true
+}
+
+/// Commit `page` if it is a lazy one, with what the physical page that moved on from it holds.
+unsafe fn commit_any(page: usize) -> bool {
+    let left = LEFT.read().unwrap_or_else(|e| e.into_inner()).contains(&page);
+    left && super::commit_left(page) || commit(page)
 }
 
 /// Summary of failed lazy commits for crash reporting, or `None` if none failed.
@@ -82,7 +92,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     let page = r.ExceptionInformation[1] & !(PAGE - 1);
     let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner()).contains(&page);
-    if lazy && commit(page) || allows(r.ExceptionInformation[0], r.ExceptionInformation[1]) {
+    if lazy && commit_any(page) || allows(r.ExceptionInformation[0], r.ExceptionInformation[1]) {
         EXCEPTION_CONTINUE_EXECUTION
     } else {
         EXCEPTION_CONTINUE_SEARCH
@@ -109,8 +119,15 @@ pub fn mark(page: usize) {
     LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(page);
 }
 
+/// `page`, which a physical page moved on from, is lazy: when used it shows what that page holds.
+pub(super) fn mark_left(page: usize) {
+    mark(page);
+    LEFT.write().unwrap_or_else(|e| e.into_inner()).insert(page);
+}
+
 /// `page` is unmapped: true if it was never used (nothing to keep of it).
 pub(super) fn unmark(page: usize) -> bool {
+    LEFT.write().unwrap_or_else(|e| e.into_inner()).remove(&page);
     LAZY.write().unwrap_or_else(|e| e.into_inner()).remove(&page)
 }
 
@@ -132,7 +149,7 @@ pub fn ensure(p: usize, len: usize) {
         g.range(p & !(PAGE - 1)..p.saturating_add(len)).copied().collect()
     };
     for page in pages {
-        unsafe { commit(page) };
+        unsafe { commit_any(page) };
     }
 }
 

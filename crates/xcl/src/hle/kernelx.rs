@@ -2128,6 +2128,10 @@ struct Away {
     /// the page stays mapped there too, and that first address is the pool address the queue's
     /// page-mapping method names.
     title: std::collections::HashMap<usize, usize>,
+    /// address → the page that moved on from it (`move_away`): the title may still use the
+    /// address, as on the console, so it is lazy (`commit_left`) until the title maps something
+    /// else there or unmaps it
+    left: std::collections::HashMap<usize, usize>,
 }
 static AWAY: std::sync::Mutex<Option<Away>> = std::sync::Mutex::new(None);
 
@@ -2144,6 +2148,7 @@ fn forget_title_mappings(base: usize, len: usize) {
         } else {
             a.title.retain(|&at, _| at < base || at >= end);
         }
+        a.left.retain(|&at, _| at < base || at >= end);
     }
 }
 
@@ -2534,6 +2539,16 @@ thread_local! {
 /// in `committed` the caller has committed. True if memory was committed or decommitted (a page
 /// never used, or none mapped at `at`, leaves it as it was).
 unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usize>) -> bool {
+    if away.left.remove(&at).is_some() {
+        if lazy::unmark(at) {
+            return false;
+        }
+        pagelog::note("page unmapped (one a page moved on from)", at, 0, 0);
+        if !committed.contains(&at) {
+            release_at(at);
+        }
+        return true;
+    }
     if let Some(page) = away.at.remove(&at) {
         away.page.remove(&page);
         // never used where it was mapped: its home still holds the page (zeros)
@@ -2568,6 +2583,23 @@ unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usi
     }
 }
 
+/// The lazy page at `at` a page moved on from (`Away::left`), committed with what the page holds
+/// now (a copy: later writes through one address are not seen at the other). False: no page
+/// moved on from `at`.
+pub(super) unsafe fn commit_left(at: usize) -> bool {
+    let mut g = AWAY.lock().unwrap();
+    let Some(away) = g.as_mut() else { return false };
+    let Some(&page) = away.left.get(&at) else { return false };
+    let from = away.page.get(&page).copied().or_else(|| page_home(page)).filter(|&f| committed_page(f));
+    if !lazy::commit(at) {
+        return false;
+    }
+    if let Some(from) = from {
+        std::ptr::copy_nonoverlapping(from as *const u8, at as *mut u8, PHYS_PAGE);
+    }
+    true
+}
+
 /// The memory at `at`, which a page mapped away from home left, decommitted (UMA memory that is
 /// committed as a whole stays).
 unsafe fn release_at(at: usize) {
@@ -2584,18 +2616,21 @@ unsafe fn release_at(at: usize) {
 }
 
 /// A page mapped away from home (at `old`) that the title maps at `at`: what `old` holds copied
-/// to `at`, and `old` given up – its home is not used. By way of its home a move was four
-/// commits and decommits, each a tile mapping in a sparse window: a retail game moving pages one
-/// at a time after its first movie spent 20 s in them and its watchdog ended it. False: the page
-/// was never used at `old` (its home holds it, zeros) and is not mapped anywhere now.
+/// to `at`, and `old` left lazy, to show the page again if it is used (`Away::left`) – its home
+/// is not used. By way of its home a move was four commits and decommits, each a tile mapping in
+/// a sparse window: a retail game moving pages one at a time after its first movie spent 20 s in
+/// them and its watchdog ended it. False: the page was never used at `old` (its home holds it,
+/// zeros) and is mapped only at `old`, lazy, now.
 unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma: bool) -> Result<bool, ()> {
-    if lazy::unmark(old) {
+    if lazy::is_marked(old) {
         away.at.remove(&old);
         away.page.remove(&page);
+        lazy::mark_left(old);
+        away.left.insert(old, page);
         pagelog::note("page mapped elsewhere, was never used here", old, at, page);
         return Ok(false);
     }
-    pagelog::note("page moved here from its other mapping (that one is given up)", at, old, page);
+    pagelog::note("page moved here from its other mapping (that one is left lazy)", at, old, page);
     // (a destination that cannot be committed leaves the page where it was, mapped as before)
     if !in_uma && mem::VirtualAlloc(at as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null() {
         return Err(());
@@ -2608,7 +2643,9 @@ unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma:
     }
     std::ptr::copy_nonoverlapping(old as *const u8, at as *mut u8, PHYS_PAGE);
     page_placed(page, at, false, true);
+    lazy::mark_left(old);
     release_at(old);
+    away.left.insert(old, page);
     away.at.insert(at, page);
     away.page.insert(page, at);
     Ok(true)
@@ -2710,9 +2747,14 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
             crate::hle::d3d12x::sparse::remapped(&mirrors::page_freed(page));
         }
         // (page numbers are never handed out again: their entries go)
-        if !away.title.is_empty() {
+        if !away.title.is_empty() || !away.left.is_empty() {
             let freed: std::collections::HashSet<usize> = freed.iter().copied().collect();
             away.title.retain(|_, p| !freed.contains(p));
+            let left: Vec<usize> = away.left.iter().filter(|e| freed.contains(e.1)).map(|e| *e.0).collect();
+            for at in left {
+                away.left.remove(&at);
+                lazy::unmark(at);
+            }
         }
     }
     drop(away);
@@ -2822,7 +2864,7 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
                     away.title.insert(at, p);
                     continue;
                 }
-                // a lazy page is only unmarked: memory is as it was, the runs stay
+                // a lazy page stays lazy where it was: memory is as it was, the runs stay
                 Ok(false) => {}
                 Err(()) => {
                     sparse_run.flush();
@@ -4877,6 +4919,8 @@ mod tests {
                 let mut value = [(0u32, 0u32); PAGES];
                 let mut at: [Option<usize>; PAGES] = [None; PAGES];
                 let mut held: [Option<usize>; SLOTS] = [None; SLOTS];
+                // slots a page moved on from: still mapped, lazy
+                let mut left = [false; SLOTS];
                 let mut home: Option<usize> = None;
                 let read = |a: usize| ((a as *const u32).read_volatile(), ((a + PHYS_PAGE - 4) as *const u32).read_volatile());
                 for step in 0..600 {
@@ -4892,13 +4936,15 @@ mod tests {
                                 addrs.push(slot(s) as *mut c_void);
                                 ids.push(p.map_or(0, |p| pages[p] as u64));
                                 // model, in call order: what the slot held goes home; the page leaves
-                                // where it was
+                                // where it was, which stays mapped
+                                left[s] = false;
                                 if let Some(q) = held[s].take() {
                                     at[q] = None;
                                 }
                                 if let Some(p) = p {
                                     if let Some(old) = at[p].take() {
                                         held[old] = None;
+                                        left[old] = true;
                                     }
                                     at[p] = Some(s);
                                     held[s] = Some(p);
@@ -4931,6 +4977,7 @@ mod tests {
                     for s in 0..SLOTS {
                         match held[s] {
                             Some(p) => assert_eq!(read(slot(s)), value[p], "seed {seed} step {step}: page {p} at slot {s}"),
+                            None if left[s] => assert!(committed_page(slot(s)) || lazy::is_marked(slot(s)), "seed {seed} step {step}: slot {s} a page moved on from is not mapped"),
                             None => assert!(!committed_page(slot(s)), "seed {seed} step {step}: slot {s} has no page but is committed"),
                         }
                     }
@@ -5193,7 +5240,7 @@ mod tests {
     }
 
     /// A page mapped away that the title maps somewhere else goes there straight, with what it
-    /// holds, and not by way of its home; the address it left is given up.
+    /// holds, and not by way of its home; the address it left is lazy.
     #[test]
     fn a_page_away_moves_on_without_going_home() {
         unsafe {
@@ -5216,6 +5263,36 @@ mod tests {
             let mut zero = [0u64];
             assert_eq!(XMemMapPhysicalPagesScatter(&b, 1, zero.as_mut_ptr()), 1);
             assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages.as_mut_ptr()), 1);
+            mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn an_address_a_page_moved_on_from_stays_mapped_until_the_title_unmaps_it() {
+        unsafe {
+            let Some(_) = crate::gpu::uma::get() else { return };
+            let mut n = 2usize;
+            let mut pages = [0usize; 2];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let r = mem::VirtualAlloc(std::ptr::null(), 6 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+            let mapped = |a: usize| committed_page(a) || lazy::is_marked(a);
+            let at = |i: usize| (r + i * PHYS_PAGE) as *mut c_void;
+            let mut p = [pages[0]];
+            assert_eq!(MapTitlePhysicalPages(at(0), 1, 0, 4, p.as_mut_ptr()), at(0));
+            *(r as *mut u32) = 7;
+            assert_eq!(MapTitlePhysicalPages(at(1), 1, 0, 4, p.as_mut_ptr()), at(1));
+            assert_eq!(*(at(1) as *const u32), 7);
+            assert!(mapped(r), "the first address of a page mapped at two was given up");
+            *(at(1) as *mut u32) = 8;
+            assert_eq!(*(r as *const u32), 8, "the first address shows what the page holds when it is used");
+            let mut twice = [pages[1], 0, pages[1]];
+            assert_eq!(MapTitlePhysicalPages(at(3), 3, 0, 4, twice.as_mut_ptr()), at(3));
+            assert!(mapped(r + 3 * PHYS_PAGE) && mapped(r + 5 * PHYS_PAGE), "a page one call maps twice lost an address");
+            assert_eq!(MapTitlePhysicalPages(at(0), 1, 0, 4, std::ptr::null_mut()), at(0));
+            assert!(!mapped(r), "unmapped by the title, still mapped");
+            assert_eq!(MapTitlePhysicalPages(at(0), 6, 0, 4, std::ptr::null_mut()), at(0));
+            assert!((0..6).all(|i| !mapped(r + i * PHYS_PAGE)));
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr()), 1);
             mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
         }
     }
