@@ -809,9 +809,14 @@ mod translated {
             return translate().map(|(c, _)| c);
         }
         let rerouted = rerouted_identity(ident, direct);
+        let trace = crate::hle::d3d12x::real::pso_trace();
+        let record = || format!("{} {:016x}", format!("{stage:?}").to_lowercase(), crate::gpu::shader::fnv64(blob));
         for id in [ident, rerouted] {
             let path = file_for(dir, id, blob, stage, sampler_base, windows, split, rt32_mask);
             if let Some(c) = load_in(&path, id, blob) {
+                if trace {
+                    crate::xlog_info!("[SHADER] {} from the translated cache: {} B DXIL", record(), c.dxil.len());
+                }
                 super::dxc::note_memory_hit();
                 if stage == Stage::Compute {
                     load_form(&path, blob);
@@ -829,7 +834,21 @@ mod translated {
         }
         let err_path = file_for(dir, rerouted, blob, stage, sampler_base, windows, split, rt32_mask).with_extension("err");
         if let Some(reason) = load_err_in(&err_path, rerouted, blob) {
+            if trace {
+                crate::xlog_info!("[SHADER] {}: its translation failed before (a cached error)", record());
+            }
             return Err(reason);
+        }
+        if trace && !super::dxc::in_cached_only() {
+            let file = file_for(dir, ident, blob, stage, sampler_base, windows, split, rt32_mask);
+            let why = if [ident, rerouted].iter().any(|&id| file_for(dir, id, blob, stage, sampler_base, windows, split, rt32_mask).is_file()) {
+                "its entry does not match (another build's, or damaged)".to_string()
+            } else if !file.parent().is_some_and(Path::is_dir) {
+                format!("absent: nothing is cached under this build's identity {ident:016x}")
+            } else {
+                "absent".to_string()
+            };
+            crate::xlog_info!("[SHADER] {} not in the translated cache: {why}", record());
         }
         match translate() {
             Ok((c, direct)) => {

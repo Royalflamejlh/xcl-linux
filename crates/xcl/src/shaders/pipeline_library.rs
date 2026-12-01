@@ -1036,21 +1036,29 @@ fn from_previous<T>(name: &str, f: impl FnOnce(&NativeLibrary) -> windows::core:
 }
 
 pub(crate) fn load_compute(name: &str, desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC) -> Option<Loaded> {
-    from_previous(name, |library| library.load_compute(name, desc)).map(Loaded::Pipeline)
+    traced("compute", name, from_previous(name, |library| library.load_compute(name, desc)).map(Loaded::Pipeline)
         .or_else(|| with_name(name, super::pipeline_stats::Kind::Compute,
-            |library| library.load_compute(name, desc), |active| active.compute.as_ref()))
+            |library| library.load_compute(name, desc), |active| active.compute.as_ref())))
 }
 
 pub(crate) fn load_graphics(name: &str, desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Option<Loaded> {
-    from_previous(name, |library| library.load_graphics(name, desc)).map(Loaded::Pipeline)
+    traced("graphics", name, from_previous(name, |library| library.load_graphics(name, desc)).map(Loaded::Pipeline)
         .or_else(|| with_name(name, super::pipeline_stats::Kind::Graphics,
-            |library| library.load_graphics(name, desc), |active| active.graphics.as_ref()))
+            |library| library.load_graphics(name, desc), |active| active.graphics.as_ref())))
 }
 
 pub(crate) fn load_stream(name: &str, desc: &D3D12_PIPELINE_STATE_STREAM_DESC) -> Option<Loaded> {
-    from_previous(name, |library| library.load_stream(name, desc)).map(Loaded::Pipeline)
+    traced("graphics", name, from_previous(name, |library| library.load_stream(name, desc)).map(Loaded::Pipeline)
         .or_else(|| with_name(name, super::pipeline_stats::Kind::Stream,
-            |library| library.load_stream(name, desc), |active| active.graphics.as_ref()))
+            |library| library.load_stream(name, desc), |active| active.graphics.as_ref())))
+}
+
+/// `found`, with a line for it under `XCL_PSO_TRACE=1`.
+fn traced(kind: &str, name: &str, found: Option<Loaded>) -> Option<Loaded> {
+    if found.is_some() && crate::hle::d3d12x::real::pso_trace() {
+        crate::xlog_info!("pipeline library had {kind} PSO {name}");
+    }
+    found
 }
 
 pub(crate) fn building() -> bool { BUILD.lock().unwrap().is_some() }

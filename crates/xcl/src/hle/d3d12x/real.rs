@@ -8650,6 +8650,9 @@ fn keep_driver_blob_at<K: Copy + Eq + std::hash::Hash>(
     // Publish to disk before exposing the blob through RAM: a concurrent consumer cannot reject
     // this generation while its staging file is being renamed into place.
     let persisted = keep_turn.as_ref().is_some_and(|turn| turn.store(&blob));
+    if persisted && pso_trace() {
+        crate::xlog_info!("D3D12.X: driver blob written: {} B, {}", blob.len(), disk.and_then(std::path::Path::file_name).unwrap_or_default().to_string_lossy());
+    }
     // (a blob for the disk only still releases the key, and marks it persisted when written)
     cache.finish(key, memory.then(|| blob.clone()), limit, persisted);
     Some(blob)
