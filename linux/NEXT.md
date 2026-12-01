@@ -76,8 +76,21 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   run its draws and dispatches one after the other. On the same build (2026-12-01) the title died at the world
   start without it (device removed at frames 1,400 and 1,460, 2 of 2 runs, with the folded form on and off) and
   ran its 10 minutes with it (1 of 1). So what the notes above say got the title past the world start (the spin
-  limit, pixel shaders on the direct translator) was only ever seen with the GPU's work serialized, and which
-  overlapping work hangs is not known. Set `XCL_GPU_PROFILE=1` to get into the world for now.
+  limit, pixel shaders on the direct translator) was only ever seen with the GPU's work serialized.
+- **`VKD3D_CONFIG=...,single_queue` gets through the world start without the profile** (2026-12-01, 1 run: 520 s in
+  the world, frame 2,158, 1.5 frames a second after the world start against 0.4 to 1.0 in four runs with the profile
+  on this and nearby builds). It puts every title queue on one Vulkan queue: work no longer overlaps across queues,
+  and still does within a command list. Use it in place of `XCL_GPU_PROFILE=1`. Without either, the device was lost 16
+  to 117 s into the world in 8 of 8 runs, also with each of these: a UAV barrier after every op of the compute lists,
+  or of the direct lists; a barrier from all work to all work after every op of the compute lists; the console's
+  flushes as such barriers in place of UAV barriers; vkd3d-proton's `memory_allocator_skip_clear`. NVIDIA logged one
+  Xid 109 in those 8 runs (in a run that had paused 57 s just before); in the other 7 the GPU stood idle for about 16
+  s before the loss, and in the 4 that followed each queue's progress, every queue had work unfinished. XCL's wait
+  watchdog (`XCL_GPU_WAIT_TIMEOUT_MS=10000`, 1 run) found no cycle in what XCL waits for: the async compute queues
+  waited for the direct queue's signals of the frame, and the direct queue had stopped first, on none of XCL's waits
+  and on no title fence. What it waits on is not known. A guess, not tested: the first binding of a reserved resource,
+  which vkd3d-proton makes on a queue of its own that can share a Vulkan queue with a copy queue on NVIDIA, and then
+  makes every queue wait for; under `single_queue` that queue has a Vulkan queue to itself.
 - `XCL_PSO_TRACE=1` follows every shader through the log: its translation (stage, record, form, sizes), each cache
   decision, each pipeline handed to the driver by the title or a launch-pass worker and what came back.
   `linux/psotrace <log>` sums it up; `linux/README.md`, "Following a shader through the log". It found a folded
