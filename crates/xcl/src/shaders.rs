@@ -3166,11 +3166,11 @@ impl Pipelines {
                     return unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
                 }
                 let supplied = blob.map_or_else(|| "absent".to_string(), |b| format!("{} B supplied", b.len()));
-                eprintln!("xcl: Shader preparation: driver compile start: compute PSO {library_name}, {} B DXIL, driver blob {supplied}", dxil.len());
+                crate::xlog_info!("Shader preparation: driver compile start: compute PSO {library_name}, {} B DXIL, driver blob {supplied}", dxil.len());
                 let started = std::time::Instant::now();
                 let made = unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
                 let answer = made.as_ref().map_or_else(|e| format!("refused: {e}"), |_| "made".to_string());
-                eprintln!("xcl: Shader preparation: driver compile finish: compute PSO {library_name}, {} B DXIL, {} ms, {answer}", dxil.len(), started.elapsed().as_millis());
+                crate::xlog_info!("Shader preparation: driver compile finish: compute PSO {library_name}, {} B DXIL, {} ms, {answer}", dxil.len(), started.elapsed().as_millis());
                 made
             },
             |pso| {
@@ -3185,7 +3185,7 @@ impl Pipelines {
                 BlobBuild::Refused(_) => "nothing: refused".to_string(),
                 BlobBuild::Capped => "nothing: over the size cap, not compiled".to_string(),
             };
-            eprintln!("xcl: Shader preparation: driver gave back for compute PSO {library_name}: {got}");
+            crate::xlog_info!("Shader preparation: driver gave back for compute PSO {library_name}: {got}");
         }
         // A stale blob is not a usable cache hit: remove the file object that supplied it.
         if cached.is_some() && !matches!(build, BlobBuild::Made { reused: true, .. }) {
@@ -4165,6 +4165,7 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut 
         for (i, child) in children.iter_mut() {
             let Some(err) = child.stderr.take() else { continue };
             let (count, summary, worker) = (&counts[*i], &summaries[*i], *i);
+            let trace = crate::hle::d3d12x::real::pso_trace();
             s.spawn(move || {
                 // (a builder ends its progress lines with a line feed; others pass by)
                 let mut r = std::io::BufReader::new(err);
@@ -4173,8 +4174,8 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut 
                     for part in String::from_utf8_lossy(&buf).split(['\r', '\n']) {
                         if let Some(d) = progress_count(part) { count.store(d, Ordering::Relaxed); }
                         if graphics_summary(part).is_some() { *summary.lock().unwrap() = part.to_string(); }
-                        if let Some(line) = part.strip_prefix("xcl: Shader preparation: driver ") {
-                            crate::xlog_info!("Shader preparation: worker {worker}: driver {line}");
+                        if let Some(line) = part.strip_prefix("xcl: ").filter(|_| trace) {
+                            crate::xlog_info!("Shader preparation: worker {worker}: {}", line.strip_prefix("Shader preparation: ").unwrap_or(line));
                         }
                     }
                     buf.clear();
