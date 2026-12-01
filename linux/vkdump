@@ -1,0 +1,28 @@
+#!/bin/bash
+# Run a command with LunarG's API dump layer on, so every Vulkan call it makes (also through Wine and
+# vkd3d-proton) is written to a file with its arguments spelled out. For small things: a test program,
+# a slice of XCL's offline pass (XCL_PRECOMPILE_SLICE=0/64). A title run writes gigabytes.
+#
+#   vkdump OUT.txt [--addr] -- COMMAND...     --addr keeps pointer values (off: easier to compare two runs)
+#   vkdump --calls OUT.txt [PATTERN]          the calls of a dump matching PATTERN, each with its arguments
+#                                             (default: sampler, set layout, pipeline layout, pipeline creation)
+#   vkdump --diff A.txt B.txt [PATTERN]       the same calls of two dumps, compared
+#
+# The layer comes from linux/build-vkdump.sh (VKDUMP_DIR: where it was built; default .vkdump beside linux/).
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+DEFAULT='vkCreateSampler|vkCreateDescriptorSetLayout|vkCreatePipelineLayout|vkCreateComputePipelines|vkCreateGraphicsPipelines|vkCreatePipelineCache'
+calls() { awk -v pat="${2:-$DEFAULT}" '/^Thread [0-9]+, Frame [0-9]+:$/ {keep=0; next} /^vk[A-Za-z0-9]+\(/ {keep = ($0 ~ pat)} keep' "$1"; }
+case ${1:-} in
+    --calls) calls "$2" "${3:-}"; exit ;;
+    --diff) diff <(calls "$2" "${4:-}") <(calls "$3" "${4:-}") || true; exit ;;
+    ''|-h|--help) sed -n '2,12p' "$0"; exit ;;
+esac
+OUT=$(readlink -f "$1"); shift
+ADDR=true; [ "${1:-}" = --addr ] && { ADDR=false; shift; }
+[ "${1:-}" = -- ] && shift
+manifest=$(find "$(readlink -f "${VKDUMP_DIR:-$here/../.vkdump}")" -name VkLayer_api_dump.json 2>/dev/null | head -1)
+[ -n "$manifest" ] || { echo "vkdump: the layer is not built: run linux/build-vkdump.sh" >&2; exit 1; }
+rm -f "$OUT"
+VK_ADD_LAYER_PATH=$(dirname "$manifest") VK_INSTANCE_LAYERS=VK_LAYER_LUNARG_api_dump VK_APIDUMP_LOG_FILENAME=$OUT \
+    VK_APIDUMP_DETAILED=true VK_APIDUMP_NO_ADDR=$ADDR VK_APIDUMP_FLUSH=true "$@"
