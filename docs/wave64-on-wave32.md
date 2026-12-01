@@ -349,9 +349,9 @@ host wave is one console wave and nothing is exchanged: no counters, no spin, no
 before an LDS access. The program is rewritten before translation into a wave32 program:
 
 - VGPR v of console lane t + 32 is VGPR v + N of host lane t (N: the program's VGPR count,
-  at most 128). A run of vector instructions is written twice, under EXEC = E.lo on the
-  registers as they are and under EXEC = E.hi on the twins; E is a spare SGPR pair that
-  holds the console's EXEC.
+  at most 127, so that 2N fits the 255 registers of an NVIDIA thread). A run of vector
+  instructions is written twice, under EXEC = E.lo on the registers as they are and under
+  EXEC = E.hi on the twins; E is a spare SGPR pair that holds the console's EXEC.
 - A mask is the first copy's 32-bit ballot in its low dword and the second copy's in its
   high dword, so the console's scalar code on masks runs unchanged with EXEC renamed to E.
   `s_*_saveexec_b64`, `s_*_wrexec_b64` and the branches on EXEC or VCC being zero are spelled
@@ -363,7 +363,7 @@ before an LDS access. The program is rewritten before translation into a wave32 
   (`fold::init`) gives both lanes their thread ids and E the threads that exist and are inside
   the dispatch's thread limits.
 
-Not covered, and left to the split form above: more than 128 VGPRs, `ds_bpermute` /
+Not covered, and left to the split form above: more than 127 VGPRs, `ds_bpermute` /
 `ds_permute`, `ds_append` / `ds_consume` and the GDS, loads into LDS, scratch, `s_movrel*` /
 `v_movrel*`, calls and indirect jumps, `src_vccz` / `src_execz` / `lds_direct` as operands,
 EXEC or VCC as a memory instruction's operand, a vector instruction whose two copies

@@ -41,7 +41,8 @@ const EXEC_LO: u8 = 126;
 const EXEC_HI: u8 = 127;
 /// SCC among the register codes of [`Side`] (no SGPR has this code).
 const SCC: u8 = 253;
-const VGPRS: u32 = 256;
+/// Registers a thread of an NVIDIA GPU has: a host lane holds both console lanes' VGPRs.
+const HOST_REGISTERS: u32 = 255;
 
 /// Whether a wave64 compute program takes the folded form where the GPU has 32-lane waves
 /// only: yes unless `XCL_WAVE64_FOLD=0` (the translated cache keys on it).
@@ -1108,7 +1109,7 @@ pub fn fold(code: &[u8], cs: &CsInterface) -> Result<Folded, Why> {
     }
     rdna2::resolve_far_jumps(&mut list);
     let n = vgprs(&list).max(cs.tid_components);
-    if 2 * n > VGPRS {
+    if 2 * n > HOST_REGISTERS {
         return Err("too many VGPRs for two lanes per host lane");
     }
     let index: HashMap<u64, usize> = list.iter().enumerate().map(|(i, d)| (d.pc, i)).collect();

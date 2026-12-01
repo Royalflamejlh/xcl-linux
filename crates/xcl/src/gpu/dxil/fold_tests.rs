@@ -610,10 +610,10 @@ fn a_compare_into_the_sgpr_it_reads_runs_its_upper_half_first() {
 fn what_the_rewrite_does_not_cover_is_refused_with_its_reason() {
     let refused = |list: &[I]| fold(&asm(list), &cs64()).err();
     assert_eq!(refused(&[i("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 6), ("ADDR", 4), ("DATA0", 1)])]), Some("ds_(b)permute"));
-    assert_eq!(refused(&[i("V_MOV_B32", "ENC_VOP1", &[("VDST", 128), ("SRC0", 128)])]), Some("too many VGPRs for two lanes per host lane"));
+    assert_eq!(refused(&[i("V_MOV_B32", "ENC_VOP1", &[("VDST", 127), ("SRC0", 128)])]), Some("too many VGPRs for two lanes per host lane"));
     assert_eq!(refused(&[i("S_SETPC_B64", "ENC_SOP1", &[("SSRC0", 4)])]), Some("a call or an indirect jump"));
     assert_eq!(refused(&[i("S_MOV_B32", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 252)])]), Some("vccz, execz or lds_direct as an operand"));
-    assert!(refused(&[i("V_MOV_B32", "ENC_VOP1", &[("VDST", 127), ("SRC0", 128)])]).is_none());
+    assert!(refused(&[i("V_MOV_B32", "ENC_VOP1", &[("VDST", 126), ("SRC0", 128)])]).is_none());
 }
 
 /// A branch over more code than `s_branch` reaches becomes the compiler's far jump, and
