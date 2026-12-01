@@ -52,10 +52,6 @@ XCL is an independent project, not affiliated with or endorsed by Microsoft, AMD
 
 ## Games
 
-<p align="center">
-  <img src="assets/readme/status.svg" width="100%" alt="A newer retail game, about 60 % of the way to playable (estimate): ~4 s to its first frame, 30 fps in its menus, ~5 fps in its 3D world, 100 % of its shaders translate">
-</p>
-
 | Game | State | What works | Limits |
 |---|---|---|---|
 | **Minecraft Preview**<br><sub>`Microsoft.MinecraftBeta` 1.18.3064.0</sub> | ✅&nbsp;playable | fully playable | – |
