@@ -238,6 +238,9 @@ pub struct Lw {
     pub wave64: bool,
     /// wave64 program in two hardware wave32 halves
     pub split: bool,
+    /// … which never meet (`kernel::lone_halves`): each half holds its own lanes' bits of
+    /// every mask and 0 for the other half's, and reads no lane of it (`partner` is `Missing`)
+    pub lone: bool,
     /// console lane (0..63 / 0..31)
     pub lane: Value,
     pub lane31: Value,
@@ -1027,8 +1030,10 @@ impl Lw {
             return;
         }
         // split form: a mask only ever read lane by lane (or going nowhere, or 0 anyway)
-        // needs only this half's word (`recomp::x64_masks`, the HLSL `xcl_x_ballot_local`)
+        // needs only this half's word (`recomp::x64_masks`, the HLSL `xcl_x_ballot_local`);
+        // lone halves take `ballot`'s, which is that word with the lane's own bit known
         let local = self.split
+            && !self.lone
             && (self.local_masks
                 || self.s.m.const_u64(cond) == Some(0)
                 || match *dst {

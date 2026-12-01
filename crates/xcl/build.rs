@@ -145,6 +145,12 @@ fn main() {
     println!("cargo:rerun-if-changed=src/gpu/dxil");
     let mut sources = Vec::new();
     direct_sources(&root.join("src/gpu/dxil"), &mut sources);
+    // what decides which wave64 compute and mesh programs it runs as lone halves
+    // (`gpu::dxil::kernel::lone_halves`)
+    for relative in ["src/gpu/recomp/cfg.rs", "src/gpu/recomp/partition.rs"] {
+        println!("cargo:rerun-if-changed={relative}");
+        sources.push(root.join(relative));
+    }
     sources.sort();
     let mut d = 0xcbf2_9ce4_8422_2325u64;
     for path in &sources {

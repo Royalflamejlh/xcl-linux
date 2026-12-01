@@ -17,6 +17,17 @@
 //! A forward data-flow pass over the program's blocks (`cfg`) carries those as taint bits per
 //! register; values every lane has are followed too, since reading one from another lane is
 //! exact.
+//!
+//! A wave64 compute or mesh program is classified the same way ([`classify_group`]): the direct
+//! translator runs one that is exact as lone halves on a GPU with 32-lane waves only – each half
+//! a hardware wave that keeps its lane numbers and meets the other half nowhere
+//! (`gpu::dxil::kernel`, `docs/wave64-on-wave32.md`). A half then holds 0 for the other half's
+//! lanes in every ballot and in EXEC, which adds what a group can do and a VS / PS cannot:
+//! - a vote counts only the half's own lanes when the other half's bits of its mask are 0: a
+//!   complement or a constant in EXEC or in a voted mask sets them;
+//! - the halves are not in step: LDS one lane writes and another reads with no `s_barrier`
+//!   between, an `s_barrier` only some waves reach, and a scalar load of memory the dispatch
+//!   writes (GLC / DLC), which a console wave makes once.
 
 use std::collections::BTreeSet;
 
@@ -82,14 +93,22 @@ struct State {
     launch: Vec<bool>,
     /// the SGPR holds a word of a set of lanes: a mask, or all / none (0 / -1, a scalar condition)
     lanes: Vec<bool>,
+    /// the SGPR holds a word of a mask with no bit of the other half's lanes in a lone half: a
+    /// ballot, EXEC, what `and` / `or` / `xor` / `andn` make of those (not a complement, not a
+    /// constant but 0)
+    own: Vec<bool>,
+    /// a compute or mesh program ([`classify_group`])
+    group: bool,
 }
 
 impl State {
-    fn entry() -> State {
+    fn entry(group: bool) -> State {
         let mut mask = vec![false; 128];
         mask[EXEC] = true;
         mask[EXEC + 1] = true;
         State {
+            own: mask.clone(),
+            group,
             s: vec![0; 128],
             scc: 0,
             scc_vote: SccVote::No,
@@ -118,6 +137,8 @@ impl State {
             exec_launch: self.exec_launch && o.exec_launch,
             launch: and(&self.launch, &o.launch),
             lanes: and(&self.lanes, &o.lanes),
+            own: and(&self.own, &o.own),
+            group: self.group,
         }
     }
 
@@ -220,7 +241,21 @@ fn uses(d: &Decoded) -> Uses {
             }
         }
     }
+    // an SDWA compare with SD = 1 writes its SDST instead of VCC (v_cmpx: EXEC only)
+    if d.variant == rdna2::Variant::Sdwa && d.enc.name == "ENC_VOPC" && !n.starts_with("V_CMPX") {
+        if let Some(e) = super::emit::ext_encoding(d).filter(|e| rdna2::field_value(e, &d.words, "SD") == Some(1)) {
+            writes.retain(|w| !matches!(w, Reg::S(s) if *s == VCC || *s == VCC + 1));
+            if let Some(s @ (0..=124 | 126)) = rdna2::field_value(e, &d.words, "SDST") {
+                writes.extend([Reg::S(s as usize), Reg::S(s as usize + 1)]);
+            }
+        }
+    }
     writes.extend(super::upper_lanes::vgpr_writes(d).iter().map(|&v| Reg::V(v as usize)));
+    // an accumulator's sum keeps its old value (`rdna2::vgpr_uses` knows the f32 ones)
+    if matches!(n, "V_FMAC_F16" | "V_PK_FMAC_F16" | "V_DOT2C_F32_F16" | "V_DOT4C_I32_I8") {
+        let kept: Vec<Reg> = writes.iter().filter(|w| matches!(w, Reg::V(_)) && !reads.contains(w)).copied().collect();
+        reads.extend(kept);
+    }
     Uses { reads, explicit, lane_mask, writes }
 }
 
@@ -230,6 +265,12 @@ fn is_valu(d: &Decoded) -> bool {
 
 fn is_vcmp(d: &Decoded) -> bool {
     d.inst.name.starts_with("V_CMP")
+}
+
+/// A vector instruction's carry-out: a lane mask in its SDST (`v_add_co_u32`, …, and the 64-bit
+/// multiply-adds).
+fn is_carry_out(d: &Decoded) -> bool {
+    is_valu(d) && (d.inst.name.contains("_CO_") || matches!(d.inst.name, "V_MAD_U64_U32" | "V_MAD_I64_I32"))
 }
 
 /// Reads a lane mask as a mask (bit by bit, or as a whole): not as a number.
@@ -295,6 +336,10 @@ fn source_taint(d: &Decoded, st: &State, u: &Uses) -> u8 {
     if (n == "V_READFIRSTLANE_B32" && reads.iter().any(|r| matches!(r, Reg::V(v) if !st.uniform[*v]))) || n == "V_READLANE_B32" {
         t |= CROSS_LANE;
     }
+    // any lane of the wave by its index (DPP, `ds_swizzle` and permlane stay inside a half)
+    if matches!(n, "DS_BPERMUTE_B32" | "DS_PERMUTE_B32") {
+        t |= CROSS_LANE;
+    }
     if reads_mask && !mask_op(n) && !is_vcmp(d) {
         t |= MASK_DATA;
     }
@@ -353,6 +398,46 @@ fn is_store(n: &str) -> bool {
     n == "EXP" || n.contains("STORE") || n.contains("ATOMIC") || (n.starts_with("DS_") && !ds_read) || n.starts_with("S_SENDMSG")
 }
 
+/// A load or store of memory the dispatch may write meanwhile (GLC / DLC).
+fn coherent(d: &Decoded) -> bool {
+    ["GLC", "DLC"].iter().any(|f| rdna2::field_value(d.enc, &d.words, f) == Some(1))
+}
+
+/// Whether the mask `d` writes has no bit of the other half's lanes in a lone half (`State::own`):
+/// for its destination, and for EXEC when it writes that beside it (saveexec). Whole masks only:
+/// a word moved on its own is not followed.
+fn own_lanes(d: &Decoded, st: &State) -> (bool, bool) {
+    let n = d.inst.name;
+    let f = |name: &str| rdna2::field_value(d.enc, &d.words, name);
+    let own = |a: Option<u64>| match a {
+        Some(125 | 128) => true,
+        Some(s @ 0..=126) => st.own[s as usize] && st.own[s as usize + 1],
+        _ => false,
+    };
+    let (a, b, e) = (own(f("SSRC0")), own(f("SSRC1")), st.own[EXEC] && st.own[EXEC + 1]);
+    let one = |x: bool| (x, x);
+    match n {
+        // a ballot (a carry-out is one too)
+        _ if is_vcmp(d) || is_carry_out(d) => one(true),
+        "S_MOV_B64" | "S_WQM_B64" => one(a),
+        "S_AND_B64" => one(a || b),
+        "S_OR_B64" | "S_XOR_B64" | "S_CSELECT_B64" => one(a && b),
+        // s0 & ~s1; ~s0 & s1
+        "S_ANDN2_B64" => one(a),
+        "S_ANDN1_B64" => one(b),
+        "S_CMOV_B64" => one(a && own(f("SDST"))),
+        // saveexec: the destination is the old EXEC
+        "S_AND_SAVEEXEC_B64" => (e, a || e),
+        "S_OR_SAVEEXEC_B64" | "S_XOR_SAVEEXEC_B64" => (e, a && e),
+        // EXEC = s0 & ~EXEC; EXEC = ~s0 & EXEC (wrexec: the destination is the new EXEC)
+        "S_ANDN2_SAVEEXEC_B64" => (e, a),
+        "S_ANDN1_SAVEEXEC_B64" => (e, e),
+        "S_ANDN2_WREXEC_B64" => one(a),
+        "S_ANDN1_WREXEC_B64" => one(e),
+        _ => one(false),
+    }
+}
+
 /// One instruction: the state after it; what it leaves behind that depends on the cut goes to
 /// `out`.
 fn step(d: &Decoded, st: &mut State, out: &mut BTreeSet<&'static str>) {
@@ -397,7 +482,7 @@ fn step(d: &Decoded, st: &mut State, out: &mut BTreeSet<&'static str>) {
         t |= MASK_DATA;
     }
     // a non-lane value written to EXEC: lane k of each half is a different console lane
-    if writes_exec && !is_vcmp(d) && !(is_valu(d) && n.contains("_CO_")) && !lanes_made {
+    if writes_exec && !is_vcmp(d) && !is_carry_out(d) && !lanes_made {
         t |= MASK_DATA;
     }
     if writes_exec && t != 0 {
@@ -438,14 +523,19 @@ fn step(d: &Decoded, st: &mut State, out: &mut BTreeSet<&'static str>) {
     let from_launch = matches!(n, "S_MOV_B64" | "S_WQM_B64") && !sgpr_reads.is_empty() && sgpr_reads.iter().all(|&s| is_launch(s));
     let or_launch = n == "S_OR_B64" && sgpr_reads.iter().any(|&s| is_launch(s));
     let saved_exec = n.contains("SAVEEXEC") && st.exec_launch;
+    let (own_dst, own_exec) = own_lanes(d, st);
     let mut new_scc = None;
     for w in writes {
         match *w {
             Reg::S(s) => {
                 st.s[s] = t;
+                st.own[s] = if s == EXEC || s == EXEC + 1 { own_exec } else { own_dst };
                 // (a carry-out is a mask too)
-                st.mask[s] = s == EXEC || s == EXEC + 1 || is_vcmp(d) || (is_valu(d) && n.contains("_CO_")) || (mask_result(n) && reads_mask_or_exec);
-                st.uniform_mask[s] = vcmp_uniform || (st.mask[s] && mask_uniform);
+                st.mask[s] = s == EXEC || s == EXEC + 1 || is_vcmp(d) || is_carry_out(d) || (mask_result(n) && reads_mask_or_exec);
+                // (a group: of the launch lanes only. All or none of a narrowed EXEC's lanes is
+                // the vote of the halves that have some of them; once the others are back on, a
+                // half with none votes for its running lanes as the wave does not)
+                st.uniform_mask[s] = (vcmp_uniform || (st.mask[s] && mask_uniform)) && (!st.group || st.exec_launch);
                 st.lanes[s] = st.mask[s] || lanes_made;
                 st.launch[s] = s != EXEC && s != EXEC + 1 && (from_launch || (saved_exec && Some(&Reg::S(s)) != writes.iter().find(|w| **w == Reg::S(EXEC))));
             }
@@ -454,7 +544,8 @@ fn step(d: &Decoded, st: &mut State, out: &mut BTreeSet<&'static str>) {
                 // a value every lane has: written under the launch EXEC (a narrowed one leaves the
                 // other lanes their old value) by a plain VALU op of such values (not DPP / SDWA,
                 // which read other lanes or parts), or a load from an address every lane has
-                let load = matches!(d.enc.name, "ENC_MUBUF" | "ENC_MTBUF" | "ENC_MIMG") && !n.contains("ATOMIC");
+                // (a group: not of memory the dispatch writes, which the halves load at their own times)
+                let load = matches!(d.enc.name, "ENC_MUBUF" | "ENC_MTBUF" | "ENC_MIMG") && !n.contains("ATOMIC") && !(st.group && coherent(d));
                 let plain = d.enc.name.starts_with("ENC_VOP") && d.variant == rdna2::Variant::Plain && !n.starts_with("V_PERMLANE");
                 st.uniform[v] = st.exec_launch && all_uniform && t & (RANK | LANE_ID | CROSS_LANE) == 0 && n != "V_WRITELANE_B32" && (plain || load);
             }
@@ -486,6 +577,10 @@ fn step(d: &Decoded, st: &mut State, out: &mut BTreeSet<&'static str>) {
         };
     }
     if writes_exec {
+        // a lone half's votes on EXEC count its own lanes only while EXEC has no other bit
+        if st.group && !(st.own[EXEC] && st.own[EXEC + 1]) {
+            out.insert("partner-bits");
+        }
         // EXEC back at the launch mask: its whole-quad form, a copy of it, or OR-ed with one
         st.exec_launch = from_launch || or_launch;
         // whole-quad mode turns on helper lanes, which got none of the values written before it
@@ -717,6 +812,17 @@ fn narrows_before_lane_work(insts: &[Decoded], sw: &[u128], g: &Cfg, b: usize, a
 
 /// Classify a wave64 VS / PS (instructions in address order, far jumps resolved).
 pub fn classify(insts: &[Decoded]) -> Partition {
+    classify_as(insts, None)
+}
+
+/// Classify a wave64 compute or mesh program of `threads` threads a group: whether each
+/// 32-lane half of its waves can run as a hardware wave of its own that never meets the other
+/// half (the direct translator's lone halves).
+pub fn classify_group(insts: &[Decoded], threads: u32) -> Partition {
+    classify_as(insts, Some(threads))
+}
+
+fn classify_as(insts: &[Decoded], group: Option<u32>) -> Partition {
     let mut reasons = BTreeSet::new();
     let Some(g) = Cfg::new(insts) else {
         reasons.insert("no-graph");
@@ -731,9 +837,12 @@ pub fn classify(insts: &[Decoded]) -> Partition {
     // first without stale scalars, to find the votes; then with the scalars each vote's
     // dependent blocks write marked stale where its sides join
     let none = vec![Vec::new(); nb];
-    let at = fixed_point(insts, &g, &none);
+    let entry = State::entry(group.is_some());
+    let at = fixed_point(insts, &g, &none, &entry);
     let stale = stale_at_joins(insts, &sw, &g, &ipdom, &at);
-    let at = fixed_point(insts, &g, &stale);
+    let at = fixed_point(insts, &g, &stale, &entry);
+    // a group's branches on a mask's lanes (a half with none of them may take the other side)
+    let mut mask_branches = Vec::new();
     // the sinks, and the votes, from the fixed point
     for b in 0..nb {
         let Some(mut st) = at[b].clone() else { continue };
@@ -743,12 +852,134 @@ pub fn classify(insts: &[Decoded]) -> Partition {
         for i in range {
             if i == last {
                 vote(insts, &sw, &g, &ipdom, b, &insts[i], &st, &mut reasons);
+                if group.is_some() && g.succ[b].len() == 2 {
+                    let d = &insts[i];
+                    let on_mask = match d.inst.name {
+                        "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => st.scc_vote != SccVote::No,
+                        n => matches!(n, "S_CBRANCH_VCCZ" | "S_CBRANCH_VCCNZ" | "S_CBRANCH_EXECZ" | "S_CBRANCH_EXECNZ"),
+                    };
+                    if on_mask {
+                        mask_branches.push(b);
+                    }
+                    // a vote on another mask than EXEC (whose every write is looked at)
+                    let voted = match d.inst.name {
+                        "S_CBRANCH_VCCZ" | "S_CBRANCH_VCCNZ" => Some(VCC),
+                        "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => match st.scc_vote {
+                            SccVote::Mask(Some(m)) => Some(m),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if voted.is_some_and(|m| is_vote(d, &st) && !(m < 127 && st.own[m] && st.own[m + 1])) {
+                        reasons.insert("partner-bits");
+                    }
+                }
             }
             step(&insts[i], &mut st, &mut reasons);
         }
     }
+    if let Some(threads) = group {
+        group_order(insts, &g, &ipdom, &mask_branches, threads, &mut reasons);
+    }
     let tier = if reasons.is_empty() { Tier::Exact } else { Tier::MayDiffer };
     Partition { tier, reasons }
+}
+
+/// An access of the group's LDS (not the cross-lane operations and the GDS the DS encoding also
+/// holds): Some(a read that writes nothing).
+fn lds_access(d: &Decoded) -> Option<bool> {
+    let n = d.inst.name;
+    let lds = d.enc.name == "ENC_DS" && rdna2::field_value(d.enc, &d.words, "GDS") != Some(1) && !matches!(n, "DS_SWIZZLE_B32" | "DS_BPERMUTE_B32" | "DS_PERMUTE_B32" | "DS_NOP");
+    lds.then(|| n.starts_with("DS_READ"))
+}
+
+/// What only a group can do, and lone halves do not do as the console wave does:
+/// - a console wave makes a scalar load once, the halves each at its own time: of memory the
+///   dispatch writes (GLC / DLC) they may get two values;
+/// - a console wave runs an instruction in all its lanes before the next one, so a lane reads
+///   the LDS another lane wrote an instruction earlier with no `s_barrier` (a group of one wave
+///   has none: the console's compiler leaves it out). Two halves have no such order: an LDS
+///   write and another access of it with no `s_barrier` between (in a group of several waves,
+///   which are in no order on the console either, a write and a read: two writes are each
+///   lane's own words);
+/// - every hardware wave of the group has to reach an `s_barrier`: one in a block a branch on a
+///   mask's lanes decides is not reached by a half that has none of those lanes. Nor is an
+///   `s_sendmsg` there (a mesh program's vertex and primitive counts, which the wave's first
+///   lane leaves behind whatever EXEC is).
+fn group_order(insts: &[Decoded], g: &Cfg, ipdom: &[PostDom], mask_branches: &[usize], threads: u32, out: &mut BTreeSet<&'static str>) {
+    let barrier = |d: &Decoded| matches!(d.inst.name, "S_BARRIER" | "DS_GWS_BARRIER");
+    // LDS read (1) / written (2) since the last barrier, on some path: to a fixed point
+    const READ: u8 = 1;
+    const WRITTEN: u8 = 2;
+    let one_wave = threads <= 64;
+    let nb = g.start.len();
+    let mut at: Vec<Option<u8>> = vec![None; nb];
+    at[0] = Some(0);
+    let mut work = BTreeSet::from([0usize]);
+    while let Some(b) = work.pop_first() {
+        let mut s = at[b].expect("queued with a state");
+        for d in &insts[g.range(b)] {
+            if barrier(d) {
+                s = 0;
+            }
+            match lds_access(d) {
+                Some(true) => {
+                    if s & WRITTEN != 0 {
+                        out.insert("lds-order");
+                    }
+                    s |= READ;
+                }
+                Some(false) => {
+                    // a plain write after a write: in a group of one wave only (an atomic or an
+                    // exchange reads too)
+                    let plain = d.inst.name.starts_with("DS_WRITE");
+                    if s & READ != 0 || (s & WRITTEN != 0 && (one_wave || !plain)) {
+                        out.insert("lds-order");
+                    }
+                    s |= if plain { WRITTEN } else { READ | WRITTEN };
+                }
+                None => {}
+            }
+        }
+        for &n in &g.succ[b] {
+            let new = at[n].unwrap_or(0) | s;
+            if at[n] != Some(new) {
+                at[n] = Some(new);
+                work.insert(n);
+            }
+        }
+    }
+    // (the blocks the program reaches: constant data after it decodes as instructions too)
+    if (0..nb).any(|b| at[b].is_some() && insts[g.range(b)].iter().any(|d| d.enc.name == "ENC_SMEM" && coherent(d))) {
+        out.insert("coherent-load");
+    }
+    // a register by its index in M0 (`s_movreld`, `v_movrels`, …): which one it reads or
+    // writes is not followed
+    if (0..nb).any(|b| at[b].is_some() && insts[g.range(b)].iter().any(|d| d.inst.name.contains("MOVREL"))) {
+        out.insert("relative-register");
+    }
+    // the blocks a branch on a mask decides, nested branches' blocks included
+    let cd = g.control_dependence(ipdom);
+    let mut decided = vec![false; nb];
+    let mut todo: Vec<usize> = mask_branches.to_vec();
+    let mut seen = BTreeSet::new();
+    while let Some(c) = todo.pop() {
+        if !seen.insert(c) {
+            continue;
+        }
+        for (x, on) in cd.iter().enumerate() {
+            if on.contains(&c) {
+                decided[x] = true;
+                todo.push(x);
+            }
+        }
+    }
+    if (0..nb).any(|b| decided[b] && insts[g.range(b)].iter().any(barrier)) {
+        out.insert("barrier-under-vote");
+    }
+    if (0..nb).any(|b| decided[b] && insts[g.range(b)].iter().any(|d| d.inst.name.starts_with("S_SENDMSG"))) {
+        out.insert("sendmsg-under-vote");
+    }
 }
 
 /// Marks scalar registers (and SCC) stale.
@@ -764,10 +995,10 @@ fn mark_stale(st: &mut State, regs: &[Reg]) {
 
 /// Block-entry states to a fixed point (the bits only grow, the flags only fall), with the
 /// registers of `stale[b]` marked stale on entering block `b`.
-fn fixed_point(insts: &[Decoded], g: &Cfg, stale: &[Vec<Reg>]) -> Vec<Option<State>> {
+fn fixed_point(insts: &[Decoded], g: &Cfg, stale: &[Vec<Reg>], entry: &State) -> Vec<Option<State>> {
     let nb = g.start.len();
     let mut at: Vec<Option<State>> = vec![None; nb];
-    at[0] = Some(State::entry());
+    at[0] = Some(entry.clone());
     let mut work = BTreeSet::from([0usize]);
     let mut scratch = BTreeSet::new();
     while let Some(b) = work.pop_first() {
@@ -1661,5 +1892,326 @@ mod tests {
             EXP,
         ];
         assert_eq!(reasons(ok), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn lane_mask_taint_and_non_lane_selectors_are_caught() {
+        // VOP2 v_cndmask reads implicit VCC as lane_mask: lane-id taint must propagate
+        let vop2_taint: &[I] = &[
+            ("V_MBCNT_LO_U32_B32", "ENC_VOP3", &[("VDST", 5), ("SRC0", 193), ("SRC1", 128)], None),
+            ("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 5)], None),
+            ("V_CNDMASK_B32", "ENC_VOP2", &[("VDST", 0), ("SRC0", 128), ("VSRC1", 1)], None),
+            EXP,
+        ];
+        assert!(reasons(vop2_taint).contains(&"lane-id"), "VOP2 v_cndmask dropped VCC taint: {:?}", reasons(vop2_taint));
+
+        // VOP3 v_cndmask with non-lane constant SRC2=1 (129) or non-lane SGPR s[0:1]=1
+        let const_sel: &[I] = &[
+            ("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 128), ("SRC1", V + 1), ("SRC2", 129)], None),
+            EXP,
+        ];
+        assert!(reasons(const_sel).contains(&"mask-data"), "VOP3 SRC2=1: {:?}", reasons(const_sel));
+
+        let sgpr_sel: &[I] = &[
+            ("S_MOV_B64", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 129)], None),
+            ("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 128), ("SRC1", V + 1), ("SRC2", 0)], None),
+            EXP,
+        ];
+        assert!(reasons(sgpr_sel).contains(&"mask-data"), "VOP3 SRC2=s[0:1](1): {:?}", reasons(sgpr_sel));
+
+        // VOP3 v_cndmask with SRC2=EXEC (126) reads EXEC, not an unrelated tainted VCC
+        let clean_exec_sel: &[I] = &[
+            ("V_MBCNT_LO_U32_B32", "ENC_VOP3", &[("VDST", 5), ("SRC0", 193), ("SRC1", 128)], None),
+            ("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 5)], None),
+            ("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 128), ("SRC1", V + 1), ("SRC2", EXEC as u64)], None),
+            EXP,
+        ];
+        assert_eq!(reasons(clean_exec_sel), Vec::<&str>::new());
+
+        // Valid constant 0 / -1 / null selectors stay Exact
+        for fields in [
+            &[("VDST", 0), ("SRC0", 128), ("SRC1", V + 1), ("SRC2", 125)][..],
+            &[("VDST", 0), ("SRC0", 128), ("SRC1", V + 1), ("SRC2", 128)],
+            &[("VDST", 0), ("SRC0", 128), ("SRC1", V + 1), ("SRC2", 193)],
+        ] {
+            let ok: &[I] = &[("V_CNDMASK_B32", "ENC_VOP3", fields, None), EXP];
+            assert_eq!(reasons(ok), Vec::<&str>::new(), "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn wrexec_with_non_lane_operand_is_mask_data() {
+        let imm1: &[I] = &[("S_ANDN1_WREXEC_B64", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 129)], None), BODY, EXP];
+        assert!(reasons(imm1).contains(&"mask-data"), "S_ANDN1_WREXEC_B64 1: {:?}", reasons(imm1));
+
+        let sgpr1: &[I] = &[
+            ("S_MOV_B64", "ENC_SOP1", &[("SDST", 2), ("SSRC0", 129)], None),
+            ("S_ANDN2_WREXEC_B64", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 2)], None),
+            BODY,
+            EXP,
+        ];
+        assert!(reasons(sgpr1).contains(&"mask-data"), "S_ANDN2_WREXEC_B64 s[2:3](1): {:?}", reasons(sgpr1));
+
+        // Valid lane-set operands (0 / null) stay Exact
+        for fields in [&[("SDST", 0), ("SSRC0", 125)][..], &[("SDST", 0), ("SSRC0", 128)]] {
+            let ok: &[I] = &[("S_ANDN1_WREXEC_B64", "ENC_SOP1", fields, None), BODY, EXP];
+            assert_eq!(reasons(ok), Vec::<&str>::new(), "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn non_lane_exec_writes_are_mask_data() {
+        let via_sgpr: &[I] = &[
+            ("S_MOV_B64", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 129)], None),
+            ("S_MOV_B64", "ENC_SOP1", &[("SDST", EXEC as u64), ("SSRC0", 0)], None),
+            BODY,
+            EXP,
+        ];
+        assert!(reasons(via_sgpr).contains(&"mask-data"), "S_MOV_B64 exec, s[0:1](1): {:?}", reasons(via_sgpr));
+
+        let cselect: &[I] = &[
+            ("S_CSELECT_B64", "ENC_SOP2", &[("SDST", EXEC as u64), ("SSRC0", 129), ("SSRC1", 128)], None),
+            BODY,
+            EXP,
+        ];
+        assert!(reasons(cselect).contains(&"mask-data"), "S_CSELECT_B64 exec, 1, 0: {:?}", reasons(cselect));
+
+        let cmov: &[I] = &[("S_CMOV_B64", "ENC_SOP1", &[("SDST", EXEC as u64), ("SSRC0", 129)], None), BODY, EXP];
+        assert!(reasons(cmov).contains(&"mask-data"), "S_CMOV_B64 exec, 1: {:?}", reasons(cmov));
+
+        let not1: &[I] = &[("S_NOT_B64", "ENC_SOP1", &[("SDST", EXEC as u64), ("SSRC0", 129)], None), BODY, EXP];
+        assert!(reasons(not1).contains(&"mask-data"), "S_NOT_B64 exec, 1: {:?}", reasons(not1));
+
+        // Positive control: restoring saved EXEC stays Exact
+        let ok: &[I] = &[SAVE20, EXEC_S20, BODY, EXP];
+        assert_eq!(reasons(ok), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn complement_saveexec_and_andn2_with_non_mask_are_not_uniform() {
+        const UV7: I = ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 3)], None);
+        const UCMP: I = ("V_CMP_GT_U32", "ENC_VOPC", &[("SRC0", 2), ("VSRC1", 7)], None);
+        // Complement SAVEEXEC flips inactive lanes on -> halves can vote oppositely
+        let nor_save: &[I] = &[
+            UV7,
+            UCMP,
+            ("S_NOR_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", VCC as u64)], None),
+            ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 2)], None),
+            BODY,
+            ("S_BRANCH", "ENC_SOPP", &[("SIMM16", 1)], None),
+            BODY1,
+            RESTORE,
+            EXP,
+        ];
+        assert!(reasons(nor_save).contains(&"unsafe-execz-branch"), "S_NOR_SAVEEXEC_B64: {:?}", reasons(nor_save));
+
+        // S_ANDN2_B64 vcc, -1, exec computes ~exec -> flips inactive lanes on
+        let andn2_neg1: &[I] = &[
+            ("S_ANDN2_B64", "ENC_SOP2", &[("SDST", VCC as u64), ("SSRC0", 193), ("SSRC1", EXEC as u64)], None),
+            ("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 1)], None),
+            BODY,
+            EXP,
+        ];
+        assert!(reasons(andn2_neg1).contains(&"vote-branch"), "S_ANDN2_B64 -1, exec: {:?}", reasons(andn2_neg1));
+
+        // Non-mask SGPR holding -1 / 0 in S_ANDN2_B64 SSRC0 also computes ~exec
+        let andn2_nonmask: &[I] = &[
+            ("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 2), ("SSRC1", 3)], None),
+            ("S_CSELECT_B64", "ENC_SOP2", &[("SDST", 20), ("SSRC0", 193), ("SSRC1", 128)], None),
+            ("S_ANDN2_B64", "ENC_SOP2", &[("SDST", VCC as u64), ("SSRC0", 20), ("SSRC1", EXEC as u64)], None),
+            ("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 1)], None),
+            BODY,
+            EXP,
+        ];
+        assert!(reasons(andn2_nonmask).contains(&"vote-branch"), "S_ANDN2_B64 non-mask, exec: {:?}", reasons(andn2_nonmask));
+
+        // Positive control: S_ANDN2_B64 on tracked launch mask and uniform compare stays Exact
+        let ok: &[I] = &[
+            SAVE20,
+            UV7,
+            UCMP,
+            ("S_ANDN2_B64", "ENC_SOP2", &[("SDST", VCC as u64), ("SSRC0", 20), ("SSRC1", VCC as u64)], None),
+            ("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 1)], None),
+            BODY,
+            EXP,
+        ];
+        assert_eq!(reasons(ok), Vec::<&str>::new());
+    }
+
+    // ----- compute and mesh groups (`classify_group`: lone halves)
+
+    fn group_reasons(lines: &[I], threads: u32) -> Vec<&'static str> {
+        let p = classify_group(&program(lines), threads);
+        assert_eq!(p.tier == Tier::Exact, p.reasons.is_empty());
+        p.reasons.into_iter().collect()
+    }
+
+    // store v0 at the address in v7 (a thread's result)
+    const STORE: I = ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 7), ("DATA", 0), ("SADDR", 0x7D)], None);
+    const LDS_WRITE: I = ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 4), ("DATA0", 0)], None);
+    const LDS_READ: I = ("DS_READ_B32", "ENC_DS", &[("ADDR", 4), ("VDST", 0)], None);
+    const BARRIER: I = ("S_BARRIER", "ENC_SOPP", &[], None);
+
+    #[test]
+    fn a_groups_per_thread_code_and_its_narrowing_ifs_are_exact() {
+        for threads in [64, 256] {
+            assert_eq!(group_reasons(&[BODY, STORE], threads), Vec::<&str>::new());
+            // 0 cmp, 1 saveexec, 2 execz → 4; 3 body; 4 restore, 5 store
+            let p: &[I] = &[CMP, NARROW, ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 1)], None), BODY, RESTORE, STORE];
+            assert_eq!(group_reasons(p, threads), Vec::<&str>::new());
+            // 0 cmp, 1 vccz → 5; 2 saveexec vcc, 3 body, 4 restore; 5 store
+            let q: &[I] = &[CMP, ("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 3)], None), NARROW, BODY, RESTORE, STORE];
+            assert_eq!(group_reasons(q, threads), Vec::<&str>::new());
+        }
+    }
+
+    #[test]
+    fn a_group_that_counts_its_lanes_or_reads_any_lane_may_differ() {
+        // s0 = popcount(exec); v0 = s0; store
+        let count: &[I] = &[("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 0), ("SSRC0", EXEC as u64)], None), ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 0)], None), STORE];
+        assert_eq!(group_reasons(count, 64), vec!["lane-count"]);
+        // v0 = v1 of the lane v3 names (any lane of the wave); store
+        let permute: &[I] = &[("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 0), ("ADDR", 3), ("DATA0", 1)], None), STORE];
+        assert_eq!(group_reasons(permute, 64), vec!["cross-lane"]);
+        assert_eq!(reasons(&[permute[0], EXP]), vec!["cross-lane"]);
+    }
+
+    #[test]
+    fn a_constant_in_exec_leaves_the_other_halfs_bits_in_a_lone_half() {
+        // exec = -1: a lone half's `exec &= ~done` loop would never see it empty
+        let p: &[I] = &[("S_MOV_B64", "ENC_SOP1", &[("SDST", EXEC as u64), ("SSRC0", 193)], None), BODY, STORE];
+        assert_eq!(group_reasons(p, 64), vec!["partner-bits"]);
+        // a VS / PS half is a wave of its own: all of its lanes
+        assert_eq!(reasons(&[p[0], BODY, EXP]), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_vote_on_a_complement_counts_the_other_halfs_bits() {
+        const NOT: I = ("S_NOT_B64", "ENC_SOP1", &[("SDST", VCC as u64), ("SSRC0", VCC as u64)], None);
+        // 0 cmp, 1 vcc = ~vcc, 2 vccz → 6; 3 saveexec vcc, 4 body, 5 restore; 6 store
+        let voted: &[I] = &[CMP, NOT, ("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 3)], None), NARROW, BODY, RESTORE, STORE];
+        assert_eq!(group_reasons(voted, 64), vec!["partner-bits"]);
+        // read lane by lane only (through EXEC, which the `and` keeps to the half's lanes): exact
+        // 0 cmp, 1 vcc = ~vcc, 2 saveexec vcc, 3 execz → 5; 4 body; 5 restore, 6 store
+        let masked: &[I] = &[CMP, NOT, NARROW, ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 1)], None), BODY, RESTORE, STORE];
+        assert_eq!(group_reasons(masked, 64), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn lds_another_lane_may_have_written_needs_a_barrier_between() {
+        // one console wave a group: its lanes run each instruction together, two halves do not
+        assert_eq!(group_reasons(&[LDS_WRITE, LDS_READ, STORE], 64), vec!["lds-order"]);
+        assert_eq!(group_reasons(&[LDS_READ, LDS_WRITE, STORE], 64), vec!["lds-order"]);
+        assert_eq!(group_reasons(&[LDS_WRITE, LDS_WRITE, STORE], 64), vec!["lds-order"]);
+        assert_eq!(group_reasons(&[LDS_READ, LDS_READ, STORE], 64), Vec::<&str>::new());
+        assert_eq!(group_reasons(&[LDS_WRITE, BARRIER, LDS_READ, STORE], 64), Vec::<&str>::new());
+        // several waves a group (in no order on the console either): each lane's own writes
+        assert_eq!(group_reasons(&[LDS_WRITE, LDS_WRITE, BARRIER, LDS_READ, LDS_READ, STORE], 256), Vec::<&str>::new());
+        assert_eq!(group_reasons(&[LDS_WRITE, LDS_READ, STORE], 256), vec!["lds-order"]);
+        assert_eq!(group_reasons(&[LDS_READ, LDS_WRITE, STORE], 256), vec!["lds-order"]);
+        // an atomic reads what it writes over
+        let add: I = ("DS_ADD_U32", "ENC_DS", &[("ADDR", 4), ("DATA0", 0)], None);
+        assert_eq!(group_reasons(&[LDS_WRITE, add, STORE], 256), vec!["lds-order"]);
+        // a loop: the write of the next pass follows the read of this one
+        // 0 write, 1 barrier, 2 read, 3 scc = s0 != s1, 4 scc1 → 0 (7 words back); 5 store
+        let pass: &[I] = &[LDS_WRITE, BARRIER, LDS_READ, ("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 1)], None), ("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0xFFF9)], None), STORE];
+        assert_eq!(group_reasons(pass, 256), vec!["lds-order"]);
+    }
+
+    #[test]
+    fn a_barrier_a_vote_decides_is_not_reached_by_every_half() {
+        // 0 cmp, 1 saveexec, 2 execz → 5; 3 body, 4 barrier; 5 restore, 6 store
+        let p: &[I] = &[CMP, NARROW, ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 2)], None), BODY, BARRIER, RESTORE, STORE];
+        assert_eq!(group_reasons(p, 256), vec!["barrier-under-vote"]);
+        // after the join: every half reaches it
+        let q: &[I] = &[CMP, NARROW, ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 1)], None), BODY, RESTORE, BARRIER, STORE];
+        assert_eq!(group_reasons(q, 256), Vec::<&str>::new());
+        // a scalar branch every half takes alike
+        // 0 scc = s0 != s1, 1 scc1 → 3; 2 barrier; 3 store
+        let r: &[I] = &[("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 1)], None), ("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 1)], None), BARRIER, STORE];
+        assert_eq!(group_reasons(r, 256), Vec::<&str>::new());
+        // a mesh program's GS_ALLOC_REQ is the wave's first lane's to leave, whatever EXEC is
+        const ALLOC: I = ("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None);
+        let s: &[I] = &[CMP, NARROW, ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 2)], None), BODY, ALLOC, RESTORE, STORE];
+        assert_eq!(group_reasons(s, 128), vec!["sendmsg-under-vote"]);
+        assert_eq!(group_reasons(&[ALLOC, CMP, NARROW, ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 1)], None), BODY, RESTORE, STORE], 128), Vec::<&str>::new());
+        // its counts (M0) are a number: the wave's lane count is a half's own there
+        let count: I = ("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 124), ("SSRC0", EXEC as u64)], None);
+        assert_eq!(group_reasons(&[count, ALLOC], 128), vec!["lane-count"]);
+        assert_eq!(group_reasons(&[count], 128), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_mask_of_a_narrowed_execs_lanes_is_a_vote_once_the_others_are_back_on() {
+        // All or none of the lanes of the EXEC it was made under: after the restore a half with
+        // none of those lanes has running lanes, and votes for them as the wave does not.
+        const COPY: I = ("S_MOV_B64", "ENC_SOP1", &[("SDST", VCC as u64), ("SSRC0", EXEC as u64)], None);
+        const SKIP: I = ("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 2)], None);
+        // 0 cmp, 1 saveexec, 2 vcc = exec, 3 restore, 4 vccz → the end; 5 store (every lane)
+        let copied: &[I] = &[CMP, NARROW, COPY, RESTORE, SKIP, STORE];
+        assert_eq!(group_reasons(copied, 64), vec!["vote-branch"]);
+        // a compare of values every lane has, under the narrowed EXEC
+        const UV7: I = ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 3)], None);
+        const UCMP: I = ("V_CMP_GT_U32", "ENC_VOPC", &[("SRC0", 2), ("VSRC1", 7)], None);
+        let compared: &[I] = &[UV7, CMP, NARROW, UCMP, RESTORE, SKIP, STORE];
+        assert_eq!(group_reasons(compared, 64), vec!["vote-branch"]);
+        // … and a value selected by such a mask is not every lane's: s0 = the first lane's v1
+        const SELECT: I = ("V_CNDMASK_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 128), ("VSRC1", 7)], None);
+        const FIRST: [I; 2] = [("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", V + 1)], None), ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 0)], None)];
+        let selected: &[I] = &[UV7, CMP, NARROW, COPY, RESTORE, SELECT, FIRST[0], FIRST[1], STORE];
+        assert_eq!(group_reasons(selected, 64), vec!["cross-lane"]);
+        // under the launch EXEC each half votes as the wave does
+        assert_eq!(group_reasons(&[UV7, UCMP, SKIP, STORE], 64), Vec::<&str>::new());
+        assert_eq!(group_reasons(&[UV7, UCMP, SELECT, FIRST[0], FIRST[1], STORE], 64), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_vector_instructions_scalar_destination_is_followed() {
+        // v_cmp_eq_u32 (SDWA, SD = 1): s[22:23] = v0 == v0, and VCC keeps what it held
+        const SDWA: I = ("V_CMP_EQ_U32", "VOPC_VOP_SDWA_SDST_ENC", &[("SRC0", 0xF9), ("VSRC0", 0), ("VSRC1", 0), ("SRC0_SEL", 6), ("SRC1_SEL", 6), ("SD", 1), ("SDST", 22)], None);
+        let w = uses(&program(&[SDWA])[0]).writes;
+        assert!(w.contains(&Reg::S(22)) && w.contains(&Reg::S(23)) && !w.contains(&Reg::S(VCC)) && !w.contains(&Reg::S(VCC + 1)));
+        // … here a complement: a vote on it counts the other half's bits
+        const NOT: I = ("S_NOT_B64", "ENC_SOP1", &[("SDST", VCC as u64), ("SSRC0", VCC as u64)], None);
+        // 0 cmp, 1 vcc = ~vcc, 2 s[22:23] = …, 3 vccz → 7; 4 saveexec vcc, 5 body, 6 restore; 7 store
+        let voted: &[I] = &[CMP, NOT, SDWA, ("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 3)], None), NARROW, BODY, RESTORE, STORE];
+        assert_eq!(group_reasons(voted, 64), vec!["partner-bits"]);
+        // v[0:1] = v2 · v3 + v[4:5], s[8:9] = the lanes that carried; v0 = s8 (a number of them)
+        const MAD: I = ("V_MAD_U64_U32", "VOP3_SDST_ENC", &[("VDST", 0), ("SDST", 8), ("SRC0", V + 2), ("SRC1", V + 3), ("SRC2", V + 4)], None);
+        const NUMBER: I = ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 8)], None);
+        assert_eq!(group_reasons(&[MAD, NUMBER, STORE], 64), vec!["mask-data"]);
+        assert_eq!(reasons(&[MAD, NUMBER, EXP]), vec!["mask-data"]);
+    }
+
+    #[test]
+    fn a_register_by_its_index_is_not_followed() {
+        // s[8 + m0] = s[10:11]: the lane count it may hold is written where nothing looks
+        let p: &[I] = &[("S_MOVRELD_B64", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 10)], None), BODY, STORE];
+        assert!(group_reasons(p, 64).contains(&"relative-register"), "{:?}", group_reasons(p, 64));
+        assert_eq!(group_reasons(&[BODY, STORE], 64), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn an_accumulators_sum_keeps_what_it_held() {
+        // v0 = the wave's lane count; v0 += v1 · v1 (f16); store v0
+        let count: [I; 2] = [("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 0), ("SSRC0", EXEC as u64)], None), ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 0)], None)];
+        let mac: I = ("V_FMAC_F16", "ENC_VOP2", &[("VDST", 0), ("SRC0", V + 1), ("VSRC1", 1)], None);
+        assert_eq!(group_reasons(&[count[0], count[1], mac, STORE], 64), vec!["lane-count"]);
+        assert_eq!(reasons(&[count[0], count[1], mac, EXP]), vec!["lane-count"]);
+    }
+
+    #[test]
+    fn memory_the_dispatch_writes_is_loaded_by_each_half_at_its_own_time() {
+        // s8 = [s[2:3]] (GLC): a console wave loads it once
+        let glc: &[I] = &[("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 1), ("OFFSET", 0), ("SOFFSET", 125), ("GLC", 1)], None), BODY, STORE];
+        assert_eq!(group_reasons(glc, 64), vec!["coherent-load"]);
+        let plain: &[I] = &[("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 1), ("OFFSET", 0), ("SOFFSET", 125)], None), BODY, STORE];
+        assert_eq!(group_reasons(plain, 64), Vec::<&str>::new());
+        // v7 = buffer[s[4:7]] at offset 0 in every lane; s0 = the first lane's; v0 = s0; store
+        let first: [I; 2] = [("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", V + 7)], None), ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 0)], None)];
+        let load: I = ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 7), ("SRSRC", 1), ("SOFFSET", 128)], None);
+        assert_eq!(group_reasons(&[load, first[0], first[1], STORE], 64), Vec::<&str>::new());
+        let load_glc: I = ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 7), ("SRSRC", 1), ("SOFFSET", 128), ("GLC", 1)], None);
+        assert_eq!(group_reasons(&[load_glc, first[0], first[1], STORE], 64), vec!["cross-lane"]);
     }
 }

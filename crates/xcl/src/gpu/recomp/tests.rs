@@ -10511,6 +10511,102 @@ fn retail_wave64_graphics_lane_census() {
     std::fs::write(out, v.into_iter().map(|(_, s)| s).collect::<String>()).unwrap();
 }
 
+/// Census of the pack's wave64 compute and mesh programs with an upper half (more than 32
+/// threads a group): which run as lone halves where the GPU has 32-lane waves only (the direct
+/// translator's `kernel::split_reasons`: `partition::classify_group`, and a compute program's
+/// group barrier), and what keeps the others in the split form: `XCL_SAMPLE_RPF`;
+/// `XCL_CENSUS_OUT=<file>` lists every program with its verdict. Prints programs, distinct code
+/// and code bytes per verdict, and per reason the programs it keeps out (and those it alone
+/// keeps out); of the lone halves, those with LDS, which are not cut into a dispatch chain. A
+/// program that does not decode to its end is counted apart: the translator refuses it.
+#[test]
+#[ignore]
+fn retail_wave64_group_cut_census() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let Ok(path) = std::env::var("XCL_SAMPLE_RPF") else { return };
+    let data = std::fs::read(path).unwrap();
+    let records = crate::gpu::pack::scan(&data, 0x40);
+    // (stage, verdict) → (programs, distinct programs by code hash, code bytes)
+    let stats: Mutex<BTreeMap<(&'static str, String), (usize, BTreeSet<u64>, usize)>> = Mutex::new(BTreeMap::new());
+    let text: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(r) = records.get(i) else { break };
+                let Some(blob) = crate::gpu::pack::inflate(&data, r) else { continue };
+                let Some(sh) = crate::gpu::xbox::parse(&blob) else { continue };
+                for (fi, f) in sh.fssm.iter().enumerate() {
+                    let (stage, threads) = match super::interface(&blob, &sh, f) {
+                        Some(Mode::Compute(cs)) => ("CS", cs.threads.iter().product::<u32>()),
+                        Some(Mode::Mesh(ms)) => ("MS", ms.threads),
+                        _ => continue,
+                    };
+                    for p in &f.programs {
+                        let code = &f.data[p.offset..p.offset + p.len];
+                        if !super::detect_wave64(code) {
+                            continue;
+                        }
+                        let mut insts = Vec::new();
+                        let mut off = 0;
+                        let mut decodes = true;
+                        while off + 4 <= code.len() {
+                            let Ok(d) = crate::gpu::rdna2::decode(&code[off..], off as u64) else {
+                                decodes = false;
+                                break;
+                            };
+                            off += d.len;
+                            insts.push(d);
+                        }
+                        crate::gpu::rdna2::resolve_far_jumps(&mut insts);
+                        let hash = crate::gpu::shader::fnv64(code);
+                        let mut verdicts = Vec::new();
+                        if threads <= 32 {
+                            verdicts.push("no upper half (32 threads or fewer)".to_string());
+                        } else if !decodes {
+                            verdicts.push("not decoded".to_string());
+                        } else {
+                            let reasons = crate::gpu::dxil::kernel::split_reasons(&insts, threads, stage == "CS");
+                            if reasons.is_empty() {
+                                verdicts.push("lone halves".to_string());
+                                if insts.iter().any(crate::gpu::dxil::kernel::real_lds_access) {
+                                    verdicts.push("  with LDS (no dispatch chain)".to_string());
+                                }
+                            } else {
+                                verdicts.push("split form".to_string());
+                                if reasons.len() == 1 {
+                                    verdicts.push(format!("  only {}", reasons.iter().next().unwrap()));
+                                }
+                                verdicts.extend(reasons.iter().map(|r| format!("  {r}")));
+                            }
+                        }
+                        text.lock().unwrap().push(format!("{} FSSM#{fi} {stage} {threads} threads {} B {hash:016x}: {}\n", r.name, code.len(), verdicts.iter().map(|v| v.trim()).collect::<Vec<_>>().join(", ")));
+                        let mut st = stats.lock().unwrap();
+                        for v in verdicts {
+                            let e = st.entry((stage, v)).or_default();
+                            e.0 += 1;
+                            e.1.insert(hash);
+                            e.2 += code.len();
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut v = text.into_inner().unwrap();
+    v.sort();
+    println!("{} wave64 compute and mesh programs", v.len());
+    for ((stage, verdict), (programs, distinct, bytes)) in stats.into_inner().unwrap() {
+        println!("  {stage} {verdict:<40} {programs:>6} programs {:>6} distinct {:>8} KiB", distinct.len(), bytes / 1024);
+    }
+    if let Ok(out) = std::env::var("XCL_CENSUS_OUT") {
+        std::fs::write(out, v.concat()).unwrap();
+    }
+}
+
 /// The 32-lane form of the pack's wave64 VS / PS (`upper_lanes`): every program whose
 /// translation it changes is compiled with DXC. Digests of every program's translation in the
 /// native form (`split_wave64` off – the form a GPU with 64-lane waves gets) and of the other

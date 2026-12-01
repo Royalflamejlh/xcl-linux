@@ -3,6 +3,8 @@
 Status: implemented for compute / kernel mode, the mesh (NGG) first pass and ES+GS
 (`gpu/recomp/emit.rs`, `PRELUDE_X64`); wave64 VS / PS, which cannot be paired, get the values
 of the lanes ≥ 32 they read instead (`upper_lanes.rs`, "Vertex and pixel shaders" below).
+A compute or mesh program whose result does not depend on the cut runs without the exchange
+in the direct translator ("Lone halves" below).
 The native path is untouched: the form below is only
 generated when the adapter cannot run 64-lane waves (`D3D12_FEATURE_DATA_D3D12_OPTIONS1`
 `WaveLaneCountMax < 64`, e.g. NVIDIA, whose D3D12 range is 32..32). On such an adapter a
@@ -199,6 +201,67 @@ one costs, not how often real shaders gain.
 What is left is readlane / readfirstlane, `ds_bpermute`, coherent scalar loads and masks
 read whole. Not measured on real compute shaders (none on that machine); Minecraft's 273
 wave64 programs, translated as compute, have 38 mask writes, all only read lane by lane.
+
+## Lone halves
+
+A compute or mesh program whose result does not depend on how its waves are cut needs none of
+the above. The direct translator (`gpu/dxil/kernel.rs`, `lone_halves`) runs such a program
+with an upper half (more than 32 threads a group) as lone halves: each half is a hardware wave
+that keeps the split form's thread counter, so its lanes are the console's (`xcl_x_thread`,
+lanes 0..31 or 32..63 of console wave `tid / 64`), and never meets the other half:
+
+* a ballot gives the half's own word and 0 for the other half's lanes, and so does EXEC at
+  the entry. Which half a wave is comes from its first console thread (`WaveReadLaneFirst`),
+  so the masks and the branches on them are values of the wave to the GPU's compiler, as in
+  a native wave32 program, not a lane's;
+* `v_readfirstlane` of a value every lane has reads the half's own lane;
+* no slot words, no arrival counters, no wait, no meeting before an LDS access: only the
+  counter and the barrier at the start, and a mesh program's own `s_barrier`s (the bounded
+  ones of a group of several waves, as in the split form);
+* a `[64, 1, 1]` program without LDS can be cut into a dispatch chain again
+  (`Shader::split_compute`), which the counters of the split form rule out.
+
+It is the form the per-lane code of a program already had; what it removes is the 64-bit
+exchange at every mask read whole, which is where the split form's cost is (see "Cost").
+
+`recomp/partition.rs` decides (`classify_group`, through `kernel::split_reasons`): the
+cut-independence proof of wave64 VS / PS (#336) – no lane count, rank, first lane, lane index
+or mask read as a number that reaches a store, a branch or EXEC; no other lane's value unless
+every lane has it; votes whose sides narrow EXEC to the vote's mask and leave no scalar
+behind – and what only a group can do. There a mask counts as every half's vote (all or none
+of the lanes) only if it was made under the launch EXEC: all or none of a narrowed EXEC's
+lanes is not the vote of a half that has none of them once the others are back on.
+
+| reason | what the program does | why a lone half differs |
+|---|---|---|
+| `partner-bits` | a complement or a constant in EXEC, or in a mask a branch votes on | the other half's bits of it are set and never cleared: an `exec &= ~done` loop would not end |
+| `coherent-load` | a scalar load of memory the dispatch writes (GLC / DLC) | a console wave loads it once, the halves each at its own time |
+| `lds-order` | an LDS write and another LDS access with no `s_barrier` between (a group of several waves: a write and a read) | a console wave runs an instruction in all its lanes before the next one (hazard 6) |
+| `barrier-under-vote` | an `s_barrier` in a block a branch on a mask decides | a half with none of the mask's lanes does not reach it |
+| `sendmsg-under-vote` | an `s_sendmsg` there (a mesh program's counts) | the wave's first lane leaves them whatever EXEC is |
+| `cross-lane` | `ds_bpermute` | any lane of the wave by its index |
+| `relative-register` | `s_movrel*` / `v_movrel*` | which register it reads or writes is not followed |
+| `barrier` | a compute program's `s_barrier` (`kernel::split_reasons`) | the lanes outside a dispatch's thread limits stay in such a program to reach it, so a half can run without a lane: it votes for none where the wave has the other half's lanes, also on a compare of values every lane has |
+
+Every other program keeps the split form, and so does every program with
+`XCL_NATIVE_WAVE32=0` (part of the translated cache's identity, as the classifier's sources
+are). The HLSL path has no lone halves: a program the direct translator refuses is split.
+
+Tests: `partition.rs` (the rules), `dxil/lone_tests.rs` (`gpu_lone_halves_leave_what_the_split_form_leaves`:
+groups of 48 to 256 threads and `[8, 8, 4]` against the split form and the expected values;
+`gpu_a_lane_count_is_a_halfs_own_in_lone_halves`: what the classifier keeps out is not exact as
+lone halves; `a_compute_program_with_a_group_barrier_keeps_the_split_form`), `kernel.rs`
+(`gpu_lone_halves_are_cut_into_a_dispatch_chain`).
+`retail_wave64_group_cut_census` (ignored, `XCL_SAMPLE_RPF`) counts a pack's programs by verdict
+and reason.
+
+### What is not exact
+
+* Global memory one half writes and the other reads with no `s_barrier` between is in no
+  order, as in the split form between two exchanges (only LDS is ordered there).
+* The classifier is conservative: a program that uses its lane index only as a number, or a
+  mask's number only lane by lane, would be exact as lone halves (its lanes are the console's)
+  and stays split.
 
 ## Vertex and pixel shaders
 
