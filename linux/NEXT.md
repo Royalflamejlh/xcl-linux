@@ -29,6 +29,14 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
 
 ## Where it stands (RTX 4060 Ti 16 GB and RTX 4070 12 GB, Wine 11.21, NVIDIA 615.71, 2026-11-30)
 
+- **The world is lit with `XCL_ALIAS_COPY=1 XCL_PAIR_PAGES=1` (2026-12-01, 1 run each, RTX 4060 Ti).** Without them
+  everything past the intro was black but for lit windows: the title packs light as R9G9B9E5 into R32_UINT textures
+  it writes and samples the same memory as R9G9B9E5, and here the sampled texture was never written (#505).
+  #3094's copy and #3282's shared pages (with #3281) are both needed: with either alone the world stayed dark.
+  With both, a dot grid covered part of the lit picture until #3209 (the console's pixel-shader export patches:
+  a 32-bit target got its values as FP16) and #3188 were merged; the run with them showed none. #3209 is on by
+  default and changes pixel shaders' translation, so the first launch after it translates them again.
+  #3340 / #3491 (`XCL_CAST_LIST=1`, one texture with both formats instead of the copy) are being tried.
 - It boots and gets into the title, about 4,300 frames in a 15 minute run, at 3 to 5 frames a second in the world. It is not
   playable. A black ellipse over the middle of one night shot came from one pixel shader on the direct translator:
   32-lane waves whose pixels all took one side of a branch drew the other side's values on NVIDIA (a synthetic
