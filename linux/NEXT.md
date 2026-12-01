@@ -44,6 +44,14 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   alias copy, pair pages and #3209) everything drew, with visible glitches still to name; that run reached frame
   1,520 and ended at 884 s on a breakpoint in the title (`+0x3bf4`, its own assertion), no NVIDIA messages.
   `XCL_HEAP_WINDOWS` changes how every shader is translated: the first launch with it translates them again.
+- **Ray tracing builds now (2026-12-01, 1 run).** The title's acceleration structures came out empty: their
+  descriptors held a BVH image layout where its shaders read a plain address, and bottom levels unpacked in GPU
+  views lost their unpacked bytes. Four changes from Jockerino/xcl-fork fix those: one top level now has 194,385
+  nodes and 217 bottom levels (before: about 1,000 at most). Interiors still look mostly dark; `XCL_BVH_LOG=1` logs
+  the structures after their builds (node counts, bottom levels by window, CPU-cast ray hits) to settle it.
+- **The same run reached frame 2,390 and ended at 802 s on the title writing to its own memory** (an access
+  violation in the range whose GPU view the view windows serve; upstream #2140 reports a failfast a few bytes away,
+  on Linux). Being looked into.
 - It boots and gets into the title, about 4,300 frames in a 15 minute run, at 3 to 5 frames a second in the world. It is not
   playable. A black ellipse over the middle of one night shot came from one pixel shader on the direct translator:
   32-lane waves whose pixels all took one side of a branch drew the other side's values on NVIDIA (a synthetic
