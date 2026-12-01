@@ -1356,8 +1356,7 @@ unsafe fn scan_superseded_in_tables_with(
                 let bytes = n * 32;
                 let Some(addr) = start.checked_add(done).and_then(|s| s.checked_mul(32)).and_then(|b| table_base.checked_add(b)) else { break };
                 let buf = &mut chunk[..bytes];
-                // (inside a registered view heap: its slots are committed while it is)
-                if rem.is_some() || in_committed(addr, bytes) {
+                if in_committed(addr, bytes) {
                     std::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), bytes);
                 } else if rem.is_none() || !copy_in_heap(addr, buf) {
                     buf.fill(0);
