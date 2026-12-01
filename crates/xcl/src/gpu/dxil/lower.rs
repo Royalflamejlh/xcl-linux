@@ -316,6 +316,7 @@ pub struct Lw {
     pub xc: Option<(super::ops::GroupShared, u32)>,
     /// `kernel::exchange_counts`: halves that met, polls before the partner came, halves that failed
     pub xcount: Option<RawUav>,
+    pub exchange_sites: u32,
     /// hardware waves of a compute or mesh thread group (None: another kind of entry), as the
     /// HLSL emitter's `compute_or_mesh_hw_waves`
     pub barrier_waves: Option<u32>,
@@ -350,6 +351,8 @@ pub struct Lw {
     /// split form: SGPRs whole-live after each instruction (`recomp::x64_masks::by_pc`)
     pub whole_live: std::collections::BTreeMap<u64, u128>,
     pub(super) mask_batch_end: std::collections::BTreeMap<u64, bool>,
+    /// split form: `v_readfirstlane`s of a value every lane of EXEC holds (`idioms`)
+    pub(super) uniform_reads: std::collections::BTreeSet<u64>,
     pub(super) spill: super::lane_spill::Plan,
     pub(super) spill_vars: HashMap<super::lane_spill::Slot, u32>,
     pub(super) waterfall_ssamp: std::collections::BTreeMap<u64, u64>,

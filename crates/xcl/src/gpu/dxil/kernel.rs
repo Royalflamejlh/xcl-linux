@@ -87,6 +87,8 @@ pub struct Kernel {
     pub dxil: Vec<u8>,
     pub static_samplers: Vec<([u32; 4], bool)>,
     pub dispatch_chain: Option<std::sync::Arc<DispatchChain>>,
+    /// places where the halves of a split wave64 program meet
+    pub exchange_sites: u32,
 }
 
 pub use super::module::split::DispatchChain;
@@ -151,13 +153,14 @@ fn the_spin_limit_is_twenty_unless_set_between_eight_and_twenty_four() {
 
 /// Non-default `XCL_DIRECT_COMPACT_NEST` cache tag for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
-    // (with a table limit other than the default too, `compact::table_words_tag`, `XCL_SPILL_FORWARD=0`, `XCL_EXCHANGE_COUNTS=1` and `XCL_WAVE64_SPIN_LOG2`)
+    // (with a table limit other than the default too, `compact::table_words_tag`, `XCL_SPILL_FORWARD=0`, `XCL_EXCHANGE_COUNTS=1`, `XCL_WAVE64_IDIOMS=0` and `XCL_WAVE64_SPIN_LOG2`)
     let tags = [
         super::compact::nest_mode().cache_tag(),
         super::compact::table_words_tag(),
         (!super::lane_spill::enabled()).then(|| "xcl-spill-forward-0".to_string()),
         exchange_counts().then(|| "xcl-exchange-counts".to_string()),
         (!super::fold::enabled()).then(|| "xcl-wave64-fold-0".to_string()),
+        (!super::idioms::enabled()).then(|| "xcl-wave64-idioms-0".to_string()),
         (spin_log2() != 20).then(|| format!("xcl-wave64-spin-{}", spin_log2())),
         super::lane_loop::cache_tag(),
     ];
@@ -412,6 +415,8 @@ fn translate_entry_with(
     #[cfg(test)]
     let exchange_counts = EXCHANGE_COUNTS_IN_TEST.with(|c| c.get());
     #[cfg(test)]
+    let idioms = super::idioms::IDIOMS_IN_TEST.with(|c| c.get());
+    #[cfg(test)]
     let lone_halves = LONE_HALVES.with(|c| c.get());
     std::thread::Builder::new()
         .name("xcl-dxil-translate".into())
@@ -425,6 +430,8 @@ fn translate_entry_with(
             super::lanes::QUAD_OP_IN_TEST.with(|c| c.set(quad_op));
             #[cfg(test)]
             EXCHANGE_COUNTS_IN_TEST.with(|c| c.set(exchange_counts));
+            #[cfg(test)]
+            super::idioms::IDIOMS_IN_TEST.with(|c| c.set(idioms));
             #[cfg(test)]
             LONE_HALVES.with(|c| c.set(lone_halves));
             translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask, fold)
@@ -508,6 +515,7 @@ fn translate_on_this_thread(
     let mut lw = Lw::new_with_slot(&cfg.insts, &leaders, o, &entry, masks.words, lone);
     lw.whole_live.extend(masks.demand);
     lw.mask_batch_end = masks.batch_end;
+    lw.uniform_reads = masks.uniform_reads;
     lw.waterfall_ssamp = waterfall_ssamp;
     // In non-kernel entries, constant data after the program is only reachable via `s_getpc_b64`
     // (which supplies `CODE_ADDRESS_HI`). Without `s_getpc_b64`, probing every loaded dword against
@@ -934,6 +942,7 @@ impl Lw {
             xw: None,
             xc: None,
             xcount,
+            exchange_sites: 0,
             barrier_waves: None,
             safe_bar: None,
             waves: 1,
@@ -952,6 +961,7 @@ impl Lw {
             whole_live: Default::default(),
             ps_masks: Default::default(),
             mask_batch_end: Default::default(),
+            uniform_reads: Default::default(),
             spill: Default::default(),
             spill_vars: HashMap::new(),
             waterfall_ssamp: Default::default(),
@@ -1048,6 +1058,9 @@ impl Lw {
         if let Some(e) = self.exchange_error.take() {
             return Err(e);
         }
+        if self.split && exchange_counts() {
+            crate::xlog_info!("[SHADER] split wave64: the halves meet at {} places", self.exchange_sites);
+        }
         let stage = self.s.stage;
         let mut dispatch_chain = None;
         let total = numthreads.iter().try_fold(1u32, |a, &b| a.checked_mul(b)).unwrap_or(0);
@@ -1085,7 +1098,7 @@ impl Lw {
                 return Err(format!("direct DXIL failed validation: {e}\n--- disassembly ---\n{dis}"));
             }
         }
-        Ok(Kernel { dxil: c, static_samplers: self.static_used.iter().map(|&(w, c, _)| (w, c)).collect(), dispatch_chain })
+        Ok(Kernel { dxil: c, static_samplers: self.static_used.iter().map(|&(w, c, _)| (w, c)).collect(), dispatch_chain, exchange_sites: self.exchange_sites })
     }
 }
 

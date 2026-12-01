@@ -452,6 +452,7 @@ impl Lw {
             Partner::Spin => return self.exchange_spin(vals),
             Partner::Missing => return vals.iter().map(|_| self.c(0)).collect(),
         }
+        self.exchange_sites += 1;
         let (xs, base) = self.xs_storage();
         let slot = self.xslot;
         assert!(vals.len() as u32 <= slot, "exchange of {} words, slot {slot}", vals.len());
@@ -495,6 +496,7 @@ impl Lw {
     /// pairs (per lane allowed), then reads the partner's slot at `loads`.
     fn spin_exchange(&mut self, stores: &[(Value, Value)], loads: &[Value]) -> Vec<Value> {
         use super::lower::{VAR_XDEAD, VAR_XK};
+        self.exchange_sites += 1;
         let (xs, base) = self.xs.expect("spin slots");
         let (xc, cbase) = self.xc.expect("spin counters");
         let slot = self.xslot;
@@ -822,6 +824,7 @@ impl Lw {
             let z = self.c(0);
             return self.sel(same, own, z);
         }
+        self.exchange_sites += 1;
         let (xs, base) = self.xs_storage();
         let h = self.half;
         let mine = self.shlc(h, 5);

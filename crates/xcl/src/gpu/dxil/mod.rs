@@ -24,6 +24,7 @@ pub mod kernel;
 pub(crate) mod lane_loop;
 mod lane_spill;
 mod lanes;
+mod idioms;
 mod mask_exchange;
 pub mod lower;
 mod lower_geom;

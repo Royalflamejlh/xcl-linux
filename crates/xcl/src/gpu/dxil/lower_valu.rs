@@ -1051,8 +1051,12 @@ impl Lw {
             }
             "v_readfirstlane_b32" => {
                 let (el, eh) = self.exec_mask();
-                let l = self.first_lane(el, eh);
-                let t = self.read_lane_uniform(a, l);
+                let t = if self.uniform_reads.contains(&d.pc) {
+                    self.read_first_lane_uniform(a, el, eh)?
+                } else {
+                    let l = self.first_lane(el, eh);
+                    self.read_lane_uniform(a, l)
+                };
                 self.write32(&dst, t);
                 return Ok(());
             }
