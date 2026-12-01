@@ -4352,6 +4352,7 @@ unsafe fn write_changed_pages(at: usize, old: &[u8], new: &[u8]) -> bool {
             let chunk_end = run_end.min(region_end.saturating_sub(at));
             let len = chunk_end - offset;
             let mut written = 0;
+            crate::hle::write_log::record("texture download (GPU texels into the title's copy)", address, len);
             if WriteProcessMemory(proc, address as *const c_void, new[offset..chunk_end].as_ptr() as *const c_void, len, &mut written) == 0
                 || written != len
             {

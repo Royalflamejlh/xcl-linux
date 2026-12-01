@@ -4720,6 +4720,9 @@ impl State {
                     let page = std::slice::from_raw_parts_mut((here + (pg - t)) as *mut u8, PAGE);
                     let source = std::slice::from_raw_parts(p.add(src_off), step);
                     let wrote = land_page(&mut entry.sent[idx], page, at - pg, source, gpu_written);
+                    if wrote {
+                        crate::hle::write_log::record("sparse: GPU-written bytes copied back", here + (at - t), step);
+                    }
                     if wrote && self.own_pages.len() < OWN_PAGES_MAX && super::look_stats::deep() {
                         self.own_pages.push(here + (pg - t));
                     }
@@ -4740,6 +4743,7 @@ impl State {
         // (a chunk the title's CPU wrote since it was last sent keeps its state: it goes up with the
         // next look, with this value in it)
         let clean = self.chunk_clean(va);
+        crate::hle::write_log::record("sparse: GPU immediate written back", cpu, (bytes & 0x7f) as usize);
         match bytes & 0x7f {
             4 => (*(cpu as *const std::sync::atomic::AtomicU32)).store(value as u32, Ordering::Release),
             8 if bytes & IMM_KEEP_MAX != 0 => {
