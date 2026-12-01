@@ -33,7 +33,14 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   build that had skipped under 0.1 % in the morning skipped 23 % and 29 % in the afternoon, unchanged: of the large
   pipelines the title builds as it runs, the driver had 90 % ready in the morning and 38 % in the afternoon, after
   about ten different builds had shared one cache folder (`__GL_SHADER_DISK_CACHE_PATH`) up to its size limit.
-  Give each build its own folder. The ways a run ends below were all seen on a cold cache.
+  Give each build its own folder.
+- **Only what the title's own process compiled in an earlier run is ready the next time** (NVIDIA 615.71, 6 runs): of
+  the large compute pipelines an earlier title run had compiled, 731 of 763 took under 0.3 s; of those met for the
+  first time, 57 of 297, also right after the launch pass or the offline pass (`xcl shaders --precompile`) had
+  built every one of them. So a build needs several runs before nothing is skipped: 30 % of dispatches skipped in
+  the first of four runs, 0.0 % in the fourth.
+- **With nothing skipped, a run ends in a GPU hang** (NVIDIA Xid 109, then device removal) at frames 1,430 to 1,730,
+  3 of 3 runs. That is the open problem.
 - Runs end in one of three ways, none solved (the notes are in `linux/README.md`, "Finding a GPU hang"):
   - indirect compute dispatches whose group counts grow every frame (one from 248 to 274,608 groups in 36 s, 2.7 ms
     to over 2 s), until XCL's queue watchdog ends the run. This is the default. `XCL_INDIRECT_MAX_GROUPS=32768`
