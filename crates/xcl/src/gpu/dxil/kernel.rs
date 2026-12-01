@@ -757,6 +757,7 @@ impl Lw {
             gfx_half: None,
             whole_live: Default::default(),
             ps_masks: Default::default(),
+            flat_skips: Default::default(),
             mask_batch_end: Default::default(),
             waterfall_ssamp: Default::default(),
             pending_masks: Vec::new(),
@@ -815,6 +816,7 @@ impl Lw {
         }
         if matches!(entry, Entry::Pixel(_)) && !split {
             lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts, o.wave64);
+            lw.flat_skips = crate::gpu::recomp::ps_masks::flat_skips(insts, o.wave64);
         }
         // (before the storage: the spin exchange has its own slots and counters)
         if let (Some(t), true) = (group_threads, split) {
