@@ -5401,6 +5401,10 @@ unsafe fn bind_abi_with_root_resolved(
     if let Some((at, n)) = (!gfx).then(|| super::bvh_want::rehydration(pso, &args)).flatten() {
         super::list_x::note_dispatch_writes(this as usize, at, n);
     }
+    // (and the vertex and index buffers its triangles come from, named only in its records)
+    if !gfx {
+        super::bvh_want::rehydration_inputs(pso, &args);
+    }
     super::texture_release::bound(u, layout.as_deref(), &args);
     if super::placements::any_superseded() {
         note_superseded_in_tables(u, layout.as_deref(), &args);
