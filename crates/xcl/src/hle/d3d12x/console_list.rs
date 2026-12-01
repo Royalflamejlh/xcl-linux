@@ -1084,8 +1084,9 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                         let user_sgprs = super::real::pso_user_sgprs_exact(real);
                         // (the list is submitted after this: its root views in a GPU view get their tiles there)
                         super::bind::want_root_views(layout.as_deref(), &table, super::view_want::Path::RootView);
-                        // (a bottom level rehydrated in a GPU view: all of it, `bvh_want::rehydration`)
-                        super::bvh_want::rehydration(real, &table);
+                        // (a bottom level rehydrated in a GPU view: all of it, `bvh_want::rehydration`;
+                        // a console list's dispatch writes are not read back)
+                        let _ = super::bvh_want::rehydration(real, &table);
                         if let Some(u) = crate::gpu::uma::get() {
                             super::texture_release::bound(u, layout.as_deref(), &table);
                         }
