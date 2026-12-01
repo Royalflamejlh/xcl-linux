@@ -1043,7 +1043,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
         // submission (`d3d12x::sparse`). In the coherent window the GPU reads them over the bus,
         // uncached, and on NVIDIA its writes that do not fill whole lines run at ~0.1 GB/s
         // (#505). Costs a second copy in video memory and the write-watch scan of it.
-        if sparse_heaps_min().is_some_and(|min| size >= min) {
+        if heap_in_sparse(sparse_heaps(), size, p) {
             let rounded = size.max(1).div_ceil(align) * align;
             if let Some((q, _)) = crate::hle::d3d12x::sparse::alloc_as(rounded, align, true) {
                 crate::xlog_info!("kernelx: a GPU heap of {} MB in the sparse windows (XCL_COHERENT_HEAPS)", size >> 20);
@@ -1095,11 +1095,19 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
     q
 }
 
-/// `XCL_COHERENT_HEAPS=sparse` (every GPU heap) or `sparse:N` (heaps of at least N MB): the
-/// smallest heap the sparse windows take instead of the coherent window. Read once.
-fn sparse_heaps_min() -> Option<usize> {
-    static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| std::env::var("XCL_COHERENT_HEAPS").ok().and_then(|v| parse_sparse_heaps(&v)))
+/// `XCL_COHERENT_HEAPS=sparse` (every GPU heap), `sparse:N` (heaps of at least N MB),
+/// `sparse-wc[:N]` (of those, the write-combined ones): the heaps the sparse windows take
+/// instead of the coherent window. Read once.
+fn sparse_heaps() -> Option<(usize, bool)> {
+    static RULE: std::sync::OnceLock<Option<(usize, bool)>> = std::sync::OnceLock::new();
+    *RULE.get_or_init(|| std::env::var("XCL_COHERENT_HEAPS").ok().and_then(|v| parse_sparse_heaps(&v)))
+}
+
+/// Whether a GPU heap of `size` bytes committed with protection `p` goes to the sparse windows
+/// under `rule` (`sparse_heaps`). Write-combined memory the CPU does not read: what shaders write
+/// there needs no copy back.
+fn heap_in_sparse(rule: Option<(usize, bool)>, size: usize, p: u32) -> bool {
+    rule.is_some_and(|(min, wc)| size >= min && (!wc || p & PAGE_WRITECOMBINE != 0))
 }
 
 /// Which of the title's GPU heaps go to the coherent window, as the window's size is kept for
@@ -1115,19 +1123,24 @@ fn heaps_route(v: Option<&str>) -> String {
     match v {
         Some("0") => "off".into(),
         Some(v) => match parse_sparse_heaps(v) {
-            Some(0) => "sparse".into(),
-            Some(min) => format!("sparse:{}", min >> 20),
+            Some((0, false)) => "sparse".into(),
+            Some((min, false)) => format!("sparse:{}", min >> 20),
+            Some((0, true)) => "sparse-wc".into(),
+            Some((min, true)) => format!("sparse-wc:{}", min >> 20),
             None => crate::gpu::uma::ALL_HEAPS.into(),
         },
         None => crate::gpu::uma::ALL_HEAPS.into(),
     }
 }
 
-/// `sparse` -> 0, `sparse:N` -> N MB in bytes; anything else -> None
-fn parse_sparse_heaps(v: &str) -> Option<usize> {
-    match v.trim().strip_prefix("sparse")? {
-        "" => Some(0),
-        rest => rest.strip_prefix(':')?.trim().parse::<usize>().ok().and_then(|mb| mb.checked_mul(1 << 20)),
+/// `sparse` -> (0, false), `sparse:N` -> (N MB in bytes, false), `sparse-wc[:N]` the same with
+/// true; anything else -> None
+fn parse_sparse_heaps(v: &str) -> Option<(usize, bool)> {
+    let rest = v.trim().strip_prefix("sparse")?;
+    let (rest, wc) = rest.strip_prefix("-wc").map_or((rest, false), |r| (r, true));
+    match rest {
+        "" => Some((0, wc)),
+        rest => rest.strip_prefix(':')?.trim().parse::<usize>().ok().and_then(|mb| mb.checked_mul(1 << 20)).map(|min| (min, wc)),
     }
 }
 
@@ -1154,6 +1167,7 @@ unsafe fn reserve_watched(size: usize, t: u32, p: u32) -> *mut c_void {
 /// GPU-accessible console page protections: PAGE_GRAPHICS_READONLY (0x1000) through
 /// PAGE_GRAPHICS_NOCACHE (0x40000), excluding PAGE_GRAPHICS_NOACCESS (0x800).
 const PAGE_GRAPHICS_GPU_ACCESS: u32 = 0x7_F000;
+const PAGE_WRITECOMBINE: u32 = 0x400;
 
 /// `XCL_TRACE_MEM=1`: the title's allocations of 64 KiB or more (the first 60; `XCL_TRACE_MEM=n`:
 /// the first n when n > 1)
@@ -3688,15 +3702,27 @@ mod tests {
     /// `XCL_COHERENT_HEAPS=sparse[:N]`: which heaps go to the sparse windows
     #[test]
     fn sparse_heaps_setting() {
-        assert_eq!(parse_sparse_heaps("sparse"), Some(0), "every heap");
-        assert_eq!(parse_sparse_heaps("sparse:1024"), Some(1024 << 20));
-        assert_eq!(parse_sparse_heaps(" sparse: 512 "), Some(512 << 20));
+        assert_eq!(parse_sparse_heaps("sparse"), Some((0, false)), "every heap");
+        assert_eq!(parse_sparse_heaps("sparse:1024"), Some((1024 << 20, false)));
+        assert_eq!(parse_sparse_heaps(" sparse: 512 "), Some((512 << 20, false)));
+        assert_eq!(parse_sparse_heaps("sparse-wc"), Some((0, true)));
+        assert_eq!(parse_sparse_heaps("sparse-wc:256"), Some((256 << 20, true)));
         assert_eq!(parse_sparse_heaps("0"), None, "heaps off the coherent window altogether: not this");
         assert_eq!(parse_sparse_heaps("1"), None);
         assert_eq!(parse_sparse_heaps("sparse:"), None);
         assert_eq!(parse_sparse_heaps("sparse:big"), None);
         assert_eq!(parse_sparse_heaps("sparsex"), None);
         assert_eq!(parse_sparse_heaps(&format!("sparse:{}", usize::MAX)), None, "no overflow");
+    }
+
+    #[test]
+    fn write_combined_heaps_alone_go_to_the_sparse_windows_with_sparse_wc() {
+        let (wc, cached) = (0x2000 | 0x404, 0x2000 | 0x04);
+        assert!(heap_in_sparse(Some((0, true)), 1 << 30, wc));
+        assert!(!heap_in_sparse(Some((0, true)), 1 << 30, cached));
+        assert!(!heap_in_sparse(Some((512 << 20, true)), 256 << 20, wc), "under N MB");
+        assert!(heap_in_sparse(Some((0, false)), 1 << 30, cached), "`sparse`: every heap");
+        assert!(!heap_in_sparse(None, 1 << 30, wc));
     }
 
     /// The setting the coherent window's size is kept for: what goes there
@@ -3709,6 +3735,8 @@ mod tests {
         assert_eq!(heaps_route(Some("sparse")), "sparse");
         assert_eq!(heaps_route(Some("sparse:0")), "sparse", "the same heaps as `sparse`");
         assert_eq!(heaps_route(Some(" sparse: 16 ")), "sparse:16");
+        assert_eq!(heaps_route(Some("sparse-wc")), "sparse-wc");
+        assert_eq!(heaps_route(Some("sparse-wc:16")), "sparse-wc:16");
     }
 
     /// Neighbouring sparse pages a mapping call maps are committed as one run; a gap starts
