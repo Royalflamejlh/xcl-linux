@@ -2204,6 +2204,13 @@ fn note_write(list: usize, producer: WriteProducer, va: u64, size: u64) {
     LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list).or_default().note_write(producer, va, size);
 }
 
+/// A dispatch of the list being recorded writes `[va, va + size)` where the CPU reads what it
+/// holds (a GPU view: the bytes come back to its CPU view after the submit, as a memory
+/// operation's do – chunk by chunk, but where the CPU wrote since; `bvh_want::rehydration`).
+pub(super) fn note_dispatch_writes(list: usize, va: u64, size: u64) {
+    note_write(list, WriteProducer::InSegmentGpu, va, size);
+}
+
 fn note_texture_write(list: usize, res: usize, subresource: u32) {
     let Some(write) = super::title_textures::capture_gpu_write(res, subresource) else { return };
     LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list).or_default().texture_writes.push(write);
