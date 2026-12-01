@@ -1311,6 +1311,7 @@ unsafe fn note_superseded_in_tables(u: &crate::gpu::uma::Uma, layout: Option<&La
         args,
         u.base(),
         super::console_heap::view_heap_remaining_slots,
+        super::console_heap::copy_view_heap_slots,
         |addr, len| u.in_committed_window(addr, len),
         |addr, buf| super::title_textures::read_committed_into(addr, buf),
         super::console_heap::named_by_index,
@@ -1323,6 +1324,7 @@ unsafe fn scan_superseded_in_tables_with(
     args: &[u8],
     uma_base: usize,
     mut heap_remaining: impl FnMut(usize) -> Option<usize>,
+    mut copy_in_heap: impl FnMut(usize, &mut [u8]) -> bool,
     mut in_committed: impl FnMut(usize, usize) -> bool,
     mut read_committed: impl FnMut(usize, &mut [u8]),
     mut named_by_index: impl FnMut(u32) -> usize,
@@ -1356,7 +1358,7 @@ unsafe fn scan_superseded_in_tables_with(
                 let buf = &mut chunk[..bytes];
                 if in_committed(addr, bytes) {
                     std::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), bytes);
-                } else {
+                } else if rem.is_none() || !copy_in_heap(addr, buf) {
                     buf.fill(0);
                     read_committed(addr, buf);
                 }
@@ -5375,15 +5377,18 @@ mod tests {
     fn superseded_targets_are_found_in_every_declared_table_range() {
         use console_list::TableRange;
         const SLOTS: usize = 512;
-        let (uma_base, offset) = (0x1_0000_0000usize, 0x4000u32);
-        let table = uma_base + offset as usize;
         // T#s (type nibble 8 in byte 15) naming shared-heap indexes 10 + k, at slots 10, 300 and 400
         let mut mem = vec![0u8; SLOTS * 32];
         for k in [10usize, 300, 400] {
             mem[32 * k..32 * k + 4].copy_from_slice(&(10 + k as u32).to_le_bytes());
             mem[32 * k + 15] = 0x80;
         }
+        let offset = 0x4000u32;
+        let table = mem.as_ptr() as usize;
+        let uma_base = table - offset as usize;
         let args = offset.to_le_bytes().to_vec();
+        let asked = std::cell::Cell::new(0);
+        let unregistered = std::cell::Cell::new(false);
         let found = |ranges: Vec<TableRange>, heap_slots: Option<usize>| {
             let layout = Layout { table_ranges: vec![(0, ranges)], ..Default::default() };
             let mut used = Vec::new();
@@ -5393,8 +5398,19 @@ mod tests {
                     &args,
                     uma_base,
                     |at| heap_slots.map(|n| n - (at - table) / 32),
+                    |at, buf| {
+                        if !unregistered.get() {
+                            buf.copy_from_slice(&mem[at - table..at - table + buf.len()]);
+                        }
+                        !unregistered.get()
+                    },
                     |_, _| false,
-                    |at, buf| buf.copy_from_slice(&mem[at - table..at - table + buf.len()]),
+                    |at, buf| {
+                        asked.set(asked.get() + 1);
+                        if !unregistered.get() {
+                            buf.copy_from_slice(&mem[at - table..at - table + buf.len()]);
+                        }
+                    },
                     |index| 0x7000 + index as usize,
                     |res| used.push(res),
                 );
@@ -5411,6 +5427,14 @@ mod tests {
         assert!(found(vec![TableRange { start: 0, count: None }], None).is_empty());
         // a bounded range is cut at the view heap's end
         assert_eq!(found(vec![TableRange { start: 300, count: Some(1000) }], Some(350)), vec![0x7000 + 310]);
+        assert_eq!(asked.get(), 0, "a view heap's slots are read where they are");
+        // a bounded range outside any view heap: read through `read_committed`
+        assert_eq!(found(vec![TableRange { start: 300, count: Some(8) }], None), vec![0x7000 + 310]);
+        assert_eq!(asked.get(), 1);
+        // the view heap unregistered and decommitted after its lookup: read through `read_committed`
+        unregistered.set(true);
+        assert!(found(vec![TableRange { start: 300, count: Some(8) }], Some(SLOTS)).is_empty());
+        assert_eq!(asked.get(), 2);
     }
 
     #[test]
