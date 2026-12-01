@@ -308,6 +308,8 @@ pub struct Lw {
     pub mem_stats: bool,
     pub stat_at: Option<(u64, Value, Value, Value, bool)>,
     pub stats_uav: Option<RawUav>,
+    /// `lower_window::program_id` of the console code (`MEM_STATS`: its stores are noted)
+    pub program: u32,
     pub res: Option<RawUav>,
     /// the buffer format table (`FMT_INFO`), created on first use
     pub fmt_table: Option<Value>,

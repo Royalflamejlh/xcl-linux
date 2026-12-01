@@ -5,9 +5,10 @@
 //! every window, the first `FIRST` logged where they lie. With each line, and at exit,
 //! `placement_<n>.tsv` in the logs folder: per allocation of the title's (`XCL_TRACE_MEM`'s
 //! routes), and per window for the pages none holds, the GPU accesses counted, the pages the CPU
-//! wrote, the bytes uploaded and a suggestion (`suggest`). Nothing is moved.
+//! wrote, the bytes uploaded and a suggestion (`suggest`). Nothing is moved. Each page also keeps
+//! its last `STAT_SLOTS` writing programs, for `writers`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -15,7 +16,7 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-use crate::gpu::dxil::lower_window::{STAT_DWORDS, STAT_FAULTS, STAT_PAGES};
+use crate::gpu::dxil::lower_window::{STAT_DWORDS, STAT_FAULTS, STAT_PAGES, STAT_SLOTS, STAT_WRITERS};
 use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS, WINDOW};
 
 /// pages outside every window logged in a run
@@ -113,14 +114,40 @@ pub fn allocated(route: &'static str, at: usize, bytes: usize) {
     }
 }
 
+/// `program_id` → the shader (`[SHADER]` hash) of its code.
+static NAMES: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+
+/// The program `id` (`program_id`) is one of the shader `[SHADER]` `hash` names.
+pub fn named(id: u32, hash: u64) {
+    NAMES.lock().unwrap().insert(id, hash);
+}
+
 /// What the counts were at the line before and the totals since the start, per window page
-/// (reads, writes) and last the pair outside every window; the pages outside seen so far.
+/// (reads, writes) and last the pair outside every window; the pages outside seen so far; per
+/// page written, its writers with the frame of the last line that saw them write it.
 #[derive(Default)]
 struct Seen {
     before: Vec<u32>,
     total: Vec<u64>,
     pages: HashSet<u32>,
     lines: u32,
+    writers: HashMap<u32, [(u32, u64); STAT_SLOTS as usize]>,
+}
+
+/// A page's writers now (`slots`, newest first) with the frame each was last seen writing: the
+/// newest and those not there `before` at `frame`, the others when `before` says.
+fn seen_writers(before: Option<&[(u32, u64); STAT_SLOTS as usize]>, slots: [u32; STAT_SLOTS as usize], frame: u64) -> [(u32, u64); STAT_SLOTS as usize] {
+    let mut out = [(0, 0); STAT_SLOTS as usize];
+    for (k, &id) in slots.iter().enumerate() {
+        let old = before.and_then(|b| b.iter().find(|w| w.0 == id && id != 0));
+        out[k] = (id, if k == 0 { frame } else { old.map_or(frame, |w| w.1) });
+    }
+    out
+}
+
+/// The live writer slots of window page `p`.
+unsafe fn slots(at: *const u32, p: usize) -> [u32; STAT_SLOTS as usize] {
+    std::array::from_fn(|k| at.add(STAT_WRITERS as usize + STAT_SLOTS as usize * p + k).read_volatile())
 }
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
@@ -162,6 +189,10 @@ pub(super) fn take(u: &Uma) -> Option<Taken> {
         *b = now;
         *total += d;
         let page = i / 2;
+        if d != 0 && i % 2 == 1 && page < STAT_PAGES as usize {
+            let w = seen_writers(s.writers.get(&(page as u32)), unsafe { slots(at, page) }, super::present::presents());
+            s.writers.insert(page as u32, w);
+        }
         match page.checked_div(1 << 16).filter(|&k| k < MAX_HEAP_WINDOWS) {
             Some(k) => t.windows[k][i % 2] += d,
             None => t.outside[i % 2] += d,
@@ -175,6 +206,35 @@ pub(super) fn take(u: &Uma) -> Option<Taken> {
     s.lines += 1;
     write_table(u, &s.total, s.lines);
     Some(t)
+}
+
+/// The programs that stored last in the 64 KiB pages of `[va, va + len)` (at most 16 pages), newest
+/// first, a line each; nothing without `XCL_SHADER_MEM_STATS`. Each wave's store is seen in its
+/// console lane 0 only.
+pub fn writers(va: usize, len: usize) -> Vec<String> {
+    let at = AT.load(Ordering::Acquire) as *const u32;
+    let Some(u) = crate::gpu::uma::get().filter(|_| !at.is_null()) else { return Vec::new() };
+    // (from the crash report: a lock held by the thread that faulted is left alone)
+    let names = NAMES.try_lock().ok();
+    let seen = SEEN.try_lock().ok();
+    let mut out = Vec::new();
+    for page in (va >> 16..=(va + len.max(1) - 1) >> 16).take(16) {
+        let Some(p) = page_of(u, page << 16) else { continue };
+        let live = unsafe { slots(at, p) };
+        let known = seen.as_ref().and_then(|s| s.as_ref()).and_then(|s| s.writers.get(&(p as u32)));
+        for (k, &id) in live.iter().enumerate().filter(|w| *w.1 != 0) {
+            let shader = names.as_ref().and_then(|n| n.get(&id).copied());
+            let frame = known.and_then(|w| w.iter().find(|w| w.0 == id)).map(|w| w.1);
+            out.push(writer_line(page << 16, k, id, shader, frame));
+        }
+    }
+    out
+}
+
+fn writer_line(page: usize, k: usize, id: u32, shader: Option<u64>, frame: Option<u64>) -> String {
+    let shader = shader.map_or_else(|| "shader not named".into(), |h| format!("shader {h:016x}"));
+    let when = frame.map_or_else(|| "not yet seen by an XCL_WINDOW_STATS line".into(), |f| format!("last seen writing at frame {f}"));
+    format!("GPU program {id:08x} ({shader}) stored in the 64 KiB page at {page:#x} (writer {} of {STAT_SLOTS}, newest first), {when}", k + 1)
 }
 
 fn fault_line(va: usize, region: &str) -> String {
@@ -284,6 +344,24 @@ mod tests {
         let c = cpu_counts();
         let p = 7 << 16;
         assert_eq!([0, 1, 2, 3].map(|i| c[2 * (p + i) + 1].load(Ordering::Relaxed)), [0x1000, 0x1_0000, 0x1_0000, 0x1000]);
+    }
+
+    #[test]
+    fn a_page_keeps_when_its_writers_were_seen() {
+        let a = seen_writers(None, [7, 0, 0, 0], 10);
+        assert_eq!(a, [(7, 10), (0, 10), (0, 10), (0, 10)]);
+        let b = seen_writers(Some(&a), [9, 7, 0, 0], 20);
+        assert_eq!(b, [(9, 20), (7, 10), (0, 20), (0, 20)]);
+        let c = seen_writers(Some(&b), [7, 9, 0, 0], 30);
+        assert_eq!(c[..2], [(7, 30), (9, 20)]);
+        assert_eq!(
+            writer_line(0x14_36de_0000, 0, 0x1a2b_3c4d, Some(0x0123_4567_89ab_cdef), Some(30)),
+            "GPU program 1a2b3c4d (shader 0123456789abcdef) stored in the 64 KiB page at 0x1436de0000 (writer 1 of 4, newest first), last seen writing at frame 30"
+        );
+        assert_eq!(
+            writer_line(0x10_0000, 1, 5, None, None),
+            "GPU program 00000005 (shader not named) stored in the 64 KiB page at 0x100000 (writer 2 of 4, newest first), not yet seen by an XCL_WINDOW_STATS line"
+        );
     }
 
     #[test]

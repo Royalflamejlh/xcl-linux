@@ -67,6 +67,8 @@ pub struct Twins {
     /// VGPR v of console lane t + 32 is VGPR v + `base` of host lane t
     pub base: u32,
     pub cs: CsInterface,
+    /// `lower_window::program_id` of the console program
+    pub program: u32,
 }
 
 pub struct Folded {
@@ -1149,7 +1151,7 @@ pub fn fold(code: &[u8], cs: &CsInterface) -> Result<Folded, Why> {
     Ok(Folded {
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         cs: CsInterface { threads: [total.div_ceil(64) * 32, 1, 1], tid_components: 1, ..cs.clone() },
-        twins: Twins { base: n, cs: cs.clone() },
+        twins: Twins { base: n, cs: cs.clone(), program: super::lower_window::program_id(code) },
     })
 }
 

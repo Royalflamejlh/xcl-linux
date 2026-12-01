@@ -566,6 +566,9 @@ fn translate_on_this_thread(
         super::mask_exchange::plan(&cfg)
     } else { Default::default() };
     let mut lw = Lw::new_with_slot(&cfg.insts, &leaders, o, &entry, masks.words, lone);
+    if lw.mem_stats {
+        lw.program = fold.as_ref().map_or_else(|| super::lower_window::program_id(code), |t| t.program);
+    }
     lw.whole_live.extend(masks.demand);
     lw.mask_batch_end = masks.batch_end;
     lw.uniform_reads = masks.uniform_reads;
@@ -974,6 +977,7 @@ impl Lw {
             mem_stats: heap_mem.is_some() && o.mem_windows & crate::gpu::recomp::MEM_STATS != 0,
             stat_at: None,
             stats_uav: None,
+            program: 0,
             res,
             fmt_table: None,
             rodata: Vec::new(),

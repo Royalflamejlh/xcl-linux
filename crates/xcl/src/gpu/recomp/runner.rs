@@ -1520,7 +1520,8 @@ pub fn run_in_arena(dxil: &[u8], state: &KernelState, arena: &crate::gpu::uma::U
     r
 }
 
-/// `run_in_arena` with the shader memory statistics buffer (`MEM_STATS_SLOT`) in `stats`.
+/// `run_in_arena` with the shader memory statistics buffer (`MEM_STATS_SLOT`) in `stats` (its
+/// contents before the dispatch, when not empty).
 pub fn run_in_arena_counted(dxil: &[u8], state: &KernelState, arena: &crate::gpu::uma::Uma, stats: &mut Vec<u32>) -> Result<KernelResult, String> {
     let arena = Arena { windows: (0..arena.windows()).map(|k| (arena.window(k).0 as *mut u8, arena.window(k).1)).collect() };
     let r = run_in_region(dxil, state, &arena, Some(stats));
@@ -1630,6 +1631,21 @@ fn run_in_region(dxil: &[u8], state: &KernelState, arena: &Arena, stats: Option<
         let counted = match stats {
             Some(_) => Some((buffer(dev, stat_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true)?, buffer(dev, stat_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false)?)),
             None => None,
+        };
+        // (a statistics buffer given with contents starts with them)
+        let _seed = match (&counted, stats.as_deref().filter(|s| !s.is_empty())) {
+            (Some((c, _)), Some(s)) => {
+                let up = buffer(dev, stat_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false)?;
+                let mut p = std::ptr::null_mut();
+                up.Map(0, None, Some(&mut p)).map_err(e)?;
+                std::ptr::copy_nonoverlapping(s.as_ptr(), p as *mut u32, s.len().min(stat_bytes as usize / 4));
+                up.Unmap(0, None);
+                list.ResourceBarrier(&[transition(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyBufferRegion(c, 0, &up, 0, stat_bytes);
+                list.ResourceBarrier(&[transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                Some(up)
+            }
+            _ => None,
         };
         let mut h = dh.GetCPUDescriptorHandleForHeapStart();
         h.ptr += super::MEM_STATS_SLOT as usize * inc;
