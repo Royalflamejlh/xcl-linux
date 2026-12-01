@@ -724,7 +724,7 @@ fn get_resource_tiling_matches_host_driver_and_d3d12_contract() {
         rt_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         let iid = sys_iid_resource();
         let mut placed_raw = std::ptr::null_mut();
-        if let Some(hr) = unsafe { vram::place(dev.as_raw(), 0x1_0000_0000, &rt_desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), Some(256 * 256 * 4), &iid, &mut placed_raw) } {
+        if let Some(hr) = unsafe { vram::place(dev.as_raw(), 0x1_0000_0000, &rt_desc, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), Some(256 * 256 * 4), None, &iid, &mut placed_raw) } {
             assert!(hr >= 0 && !placed_raw.is_null(), "vram::place failed: {hr:#x}");
             let placed = unsafe { ID3D12Resource::from_raw(placed_raw) };
             let xcl_p = query_tiling_xcl(&dev, &placed, 1, 0);

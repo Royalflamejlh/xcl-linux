@@ -701,20 +701,15 @@ pub(super) fn is_placed_texture(resource: usize) -> bool {
     PLACED_TEXTURES.lock().unwrap().as_ref().is_some_and(|textures| textures.contains(&resource))
 }
 
-/// The console bytes a placed texture owns pages for when `XCL_PAIR_PAGES=1` capped them below
-/// its own size (`pair_bytes`, kept in its `Target`): `title_textures` keeps the same extent.
+/// The console bytes a placed sampled texture owns pages for when `XCL_PAIR_PAGES=1` capped them
+/// below its own size (`pair_bytes`, kept in its `Target`): `title_textures` keeps the same
+/// extent. A texture the GPU writes is never capped (`pair_partners`).
 pub(super) fn pair_capped_bytes(resource: usize) -> Option<u64> {
     if !pair_pages() {
         return None;
     }
     let g = PAGES.lock().unwrap();
     g.values().flatten().find_map(|pages| pages.targets.get(&resource)).and_then(|t| t.console_bytes)
-}
-
-/// `bytes` of memory a placed texture takes on the console, less what `XCL_PAIR_PAGES=1` capped
-/// its pages to: the range its failed registration retires.
-pub(super) fn owned_extent(resource: usize, bytes: u64) -> u64 {
-    pair_capped_bytes(resource).map_or(bytes, |c| c.min(bytes))
 }
 
 #[cfg(test)]
@@ -1161,6 +1156,12 @@ struct Target {
     /// virtual, resident, and SRV-sampled texel accounting for sampled placed textures (`None` for GPU-owned targets)
     texels: Option<TexelMeta>,
     recycle: Option<ReservedKey>,
+    /// `XCL_PAIR_PAGES=1`, a texture the GPU writes (`gpu_owned`) whose size on the console is
+    /// known (`console_bytes`, the one `CreatePlacedResourceX` passes: XG's, or for a 3-D texture
+    /// XG cannot lay out the bytes of its texels; not `least_texture_bytes`): that size, the one a
+    /// sampled texture placed in its memory is capped to (`pair_bytes`). None: no texture is
+    /// capped to this one's pages
+    pair: Option<u64>,
 }
 
 /// The tiles of a texture whose levels get video memory when an upload first has texels for
@@ -2488,21 +2489,38 @@ fn pair_pages() -> bool {
     std::env::var("XCL_PAIR_PAGES").is_ok_and(|v| v.trim() == "1")
 }
 
-/// The console size a texture at `va` with `total` tiles gets pages for when `targets` hold
-/// mapped textures with the same address and tile count: the smallest of theirs and its own
-/// `console_bytes`. Two descriptions of the memory at one address (a sampled alias of a texture
-/// the title writes) then share exactly the written texture's pages, and the larger one's last
-/// tiles are not the pages of what the title put after it. This is what the PC's alias shows,
-/// not the byte layout of the console: the two layouts do not put a texel at the same offset.
-fn pair_bytes(targets: &std::collections::HashMap<usize, Target>, va: usize, total: u32, console_bytes: Option<u64>) -> Option<u64> {
+/// The textures of `targets` a sampled one placed at `va` with `total` tiles can be paired with
+/// (`pair_bytes`), each with its size on the console: the mapped ones at the same address and
+/// tile count that the GPU writes and whose size is known (`Target::pair`). A sampled texture is
+/// not one, capped or not, nor is a texture whose size is `least_texture_bytes`' lower bound.
+/// A texture the GPU writes (`writer`) has none: on the console it has all of its own size, and
+/// its readback into the title's memory goes by that (`title_textures::publish_download`).
+fn pair_partners(targets: &std::collections::HashMap<usize, Target>, va: usize, total: u32, writer: bool) -> Vec<(usize, u64)> {
+    if writer {
+        return Vec::new();
+    }
+    targets.iter().filter(|(_, t)| t.mapped && t.va == va && t.total == total).filter_map(|(&res, t)| Some((res, t.pair?))).collect()
+}
+
+/// The console size a sampled texture gets pages for when `partners` (`pair_partners`) are in
+/// its memory: the smallest of its own `console_bytes` and of the `current` ones' (the title
+/// holds them and no newer placement supersedes them, `placements::current`: a superseded
+/// target stays mapped until the queues are past it, `late_release::hold_unmap`). Two
+/// descriptions of the memory at one address (a sampled alias of a texture the title writes)
+/// then share exactly the written texture's pages, and the larger one's last tiles are not the
+/// pages of what the title put after it. This is what the PC's alias shows, not the byte layout
+/// of the console: the two layouts do not put a texel at the same offset.
+fn pair_bytes(partners: &[(usize, u64)], current: impl Fn(usize) -> bool, console_bytes: Option<u64>) -> Option<u64> {
     let own = console_bytes?;
-    let least = targets.values().filter(|t| t.mapped && t.va == va && t.total == total).filter_map(|t| t.console_bytes).min();
+    let least = partners.iter().filter(|&&(res, _)| current(res)).map(|&(_, bytes)| bytes).min();
     Some(least.map_or(own, |l| l.min(own)))
 }
 
 /// A texture at `va` as a reserved resource on the title's shared 64 KiB pages
 /// (`console_bytes`: its size on the console; tiles past the owned page boundaries are shared by
 /// `(va, tile_index)` so repeated placements at the same address do not leak). None: it cannot be.
+/// `pair`: `XCL_PAIR_PAGES=1` – a sampled texture is capped to a written one in its memory
+/// (`pair_bytes`); for a texture the GPU writes, also that `console_bytes` is its known size.
 #[allow(clippy::too_many_arguments)]
 unsafe fn place_on_pages(
     dev: &ID3D12Device,
@@ -2601,25 +2619,27 @@ unsafe fn place_on_pages(
     };
     // (the size kept in the `Target` is the capped one: lazy levels, `unmap_levels` and the
     // range handed to `placements` go by the same pages as `bind`)
+    let writer = gpu_owned(desc.Flags.0 as u32);
     let console_bytes = if pair {
-        let g = PAGES.lock().unwrap();
-        match g.get(&dev_key) {
-            Some(Some(pages)) => {
-                let capped = pair_bytes(&pages.targets, va, total, console_bytes);
-                if capped != console_bytes {
-                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if n <= 2 || n.is_power_of_two() {
-                        crate::xlog_info!("D3D12.X: pair pages: texture at {va:#x} ({total} tiles) owns {:#x} bytes of pages, not {:#x}: a live texture is in the same memory ({n} so far)", capped.unwrap_or(0), console_bytes.unwrap_or(0));
-                    }
-                }
-                capped
+        let partners = match PAGES.lock().unwrap().get(&dev_key) {
+            Some(Some(pages)) => pair_partners(&pages.targets, va, total, writer),
+            _ => Vec::new(),
+        };
+        // (asked with `PAGES` released: the registry's lock is the outer one of the two,
+        // `placements::unmap_if_superseded`)
+        let capped = pair_bytes(&partners, super::placements::current, console_bytes);
+        if capped != console_bytes {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 2 || n.is_power_of_two() {
+                crate::xlog_info!("D3D12.X: pair pages: texture at {va:#x} ({total} tiles) owns {:#x} bytes of pages, not {:#x}: a live texture is in the same memory ({n} so far)", capped.unwrap_or(0), console_bytes.unwrap_or(0));
             }
-            _ => console_bytes,
         }
+        capped
     } else {
         console_bytes
     };
+    let pair = if pair && writer { console_bytes } else { None };
     let texels = (!require_aligned && super::memory_report::enabled()).then(|| TexelMeta::from_desc(desc, levels.is_none()));
     let bound = {
         let mut g = PAGES.lock().unwrap();
@@ -2629,12 +2649,12 @@ unsafe fn place_on_pages(
                 LEVEL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 LEVEL_STATS[1].fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
                 record_texel_insert(&texels);
-                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels, recycle: recycle_key });
+                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels, recycle: recycle_key, pair });
                 true
             } else if let Some((used, used_extra)) = pages.bind(dev, res, va, console_bytes, total) {
                 pages.keep_pools(dev, pages_role(desc.Flags.0 as u32), &used, &used_extra);
                 record_texel_insert(&texels);
-                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels, recycle: recycle_key });
+                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels, recycle: recycle_key, pair });
                 true
             } else {
                 false
@@ -3586,11 +3606,32 @@ fn note_unknown_size(desc: &D3D12_RESOURCE_DESC, least: Option<u64>) {
     }
 }
 
+/// Whether a GPU-owned texture at `va` may go on the shared pages when `va` is not 64 KiB-aligned
+/// (`XCL_PAIR_PAGES=1`): its console size is known and `va` holds the alignment XG gives its layout
+/// (`console_align`). Measured with the GDK's XG library, `console_align` is `Texture::alignment()`
+/// (XCL's model of it, pinned by a test in `xg`): R32_UINT 1280x720 layout 0x102 0x100, R9G9B9E5
+/// 1280x720 layout 0 0x1000 and layout 2 0x10000. The title describes the same memory with a
+/// sampled view at that address: both then map tile k to the same page (`owned_pages`), which a
+/// committed resource of its own never shared with the view. Only a texture the GPU writes and the
+/// CPU does not fill: UAV flag, no depth or stencil, single-sample (the Defect B texture is an
+/// R32_UINT UAV); any other one at such an address keeps the committed resource and `register`.
+/// At a 64 KiB-aligned `va` this is false: that placement is what it was without the rule.
+fn unaligned_on_pages(va: usize, desc: &D3D12_RESOURCE_DESC, console_bytes: Option<u64>, console_align: Option<u64>, pair: bool) -> bool {
+    let gpu_written = desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 == 0 && desc.SampleDesc.Count == 1;
+    pair && gpu_written && va % PAGE != 0 && console_bytes.is_some() && console_align.is_some_and(|a| a != 0 && va as u64 % a == 0)
+}
+
 /// A GPU-owned texture of the title at `va` (`desc`: the PC description, `console_bytes` its
-/// size on the console): on the title's pages there, else in the arena for that address (None:
-/// neither – the caller makes a resource of its own).
+/// size on the console, `console_align` the alignment of its layout there): on the title's pages
+/// there, else in the arena for that address (None: neither – the caller makes a resource of its
+/// own).
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, state: u32, clear: *const c_void, console_bytes: Option<u64>, riid: *const windows_sys::core::GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
+pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, state: u32, clear: *const c_void, console_bytes: Option<u64>, console_align: Option<u64>, riid: *const windows_sys::core::GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
+    place_with(this, va, desc, state, clear, console_bytes, console_align, pair_pages(), riid, ppv)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn place_with(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, state: u32, clear: *const c_void, console_bytes: Option<u64>, console_align: Option<u64>, pair: bool, riid: *const windows_sys::core::GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
     let va = canonical_va(va);
     let dev = ID3D12Device::from_raw_borrowed(&this)?;
     if !tier2(dev) {
@@ -3599,13 +3640,15 @@ pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, st
     // (a 3D render target's size on the console is not modelled: without one, every PC tile of
     // it went on the title's pages from `va` on – more of them than the console's texture takes,
     // so the last ones were the first pages of the title's next texture)
+    let known = console_bytes;
     let console_bytes = console_bytes.or_else(|| {
         let least = least_texture_bytes(desc);
         note_unknown_size(desc, least);
         least
     });
     if std::env::var_os("XCL_VRAM_ARENAS").is_none() {
-        if let Some(hr) = place_on_pages(dev, this, va, desc, state, clear, console_bytes, true, false, pair_pages(), riid, ppv) {
+        // (an unaligned one needs the size the console gives it, not `least_texture_bytes`)
+        if let Some(hr) = place_on_pages(dev, this, va, desc, state, clear, console_bytes, !unaligned_on_pages(va, desc, known, console_align, pair), false, pair && known.is_some(), riid, ppv) {
             return Some(hr);
         }
     }
@@ -4591,6 +4634,7 @@ mod tests {
             levels: Some(levels),
             texels: None,
             recycle: None,
+            pair: None,
         };
 
         assert_eq!(target_page_keys(&target), (vec![0x1000], vec![(0x2000, 1)]));
@@ -4604,6 +4648,7 @@ mod tests {
         let mut target = Target {
             va: 0x1000,
             console_bytes: None,
+            pair: None,
             total: 3,
             mapped: true,
             used: Vec::new(),
@@ -5297,8 +5342,14 @@ mod tests {
         }
     }
 
-    fn pair_target(va: usize, total: u32, console_bytes: Option<u64>, mapped: bool) -> Target {
-        Target { va, console_bytes, total, mapped, used: Vec::new(), used_extra: Vec::new(), levels: None, texels: None, recycle: None }
+    /// A placed texture as `place_on_pages` keeps it; `pair`: its known size if the GPU writes it.
+    fn pair_target(va: usize, total: u32, console_bytes: Option<u64>, mapped: bool, pair: Option<u64>) -> Target {
+        Target { va, console_bytes, total, mapped, used: Vec::new(), used_extra: Vec::new(), levels: None, texels: None, recycle: None, pair }
+    }
+
+    /// `pair_bytes` of a sampled texture, every partner in `targets` a current placement.
+    fn paired(targets: &std::collections::HashMap<usize, Target>, va: usize, total: u32, console_bytes: Option<u64>) -> Option<u64> {
+        pair_bytes(&pair_partners(targets, va, total, false), |_| true, console_bytes)
     }
 
     /// A texture in the memory of a live one (the title's view of a texture it writes, with the
@@ -5309,16 +5360,58 @@ mod tests {
     fn a_texture_in_the_memory_of_a_live_one_owns_its_pages() {
         let va = 0x12_3a00_0000usize;
         let mut targets = std::collections::HashMap::new();
-        targets.insert(1usize, pair_target(va, 60, Some(0x38_4000), true));
+        targets.insert(1usize, pair_target(va, 60, Some(0x38_4000), true, Some(0x38_4000)));
         assert_eq!(owned_pages(va, Some(0x3c_0000), 60), Some((va, 60)), "as it was");
-        let capped = pair_bytes(&targets, va, 60, Some(0x3c_0000));
+        let capped = paired(&targets, va, 60, Some(0x3c_0000));
         assert_eq!(capped, Some(0x38_4000));
         assert_eq!(owned_pages(va, capped, 60), Some((va, 57)));
         // another address or tile count, no size, a smaller one: unchanged
-        assert_eq!(pair_bytes(&targets, va + 0x10_0000, 60, Some(0x3c_0000)), Some(0x3c_0000));
-        assert_eq!(pair_bytes(&targets, va, 59, Some(0x3c_0000)), Some(0x3c_0000));
-        assert_eq!(pair_bytes(&targets, va, 60, None), None);
-        assert_eq!(pair_bytes(&targets, va, 60, Some(0x10_0000)), Some(0x10_0000));
+        assert_eq!(paired(&targets, va + 0x10_0000, 60, Some(0x3c_0000)), Some(0x3c_0000));
+        assert_eq!(paired(&targets, va, 59, Some(0x3c_0000)), Some(0x3c_0000));
+        assert_eq!(paired(&targets, va, 60, None), None);
+        assert_eq!(paired(&targets, va, 60, Some(0x10_0000)), Some(0x10_0000));
+    }
+
+    /// Only a texture the GPU writes caps one placed in its memory, and only a sampled one is
+    /// capped. A written texture made after a smaller sampled one keeps its own size (its readback
+    /// into the title's memory goes by its whole layout), and so does a sampled one made after a
+    /// smaller sampled one, or after a written one whose size is only `least_texture_bytes`'.
+    #[test]
+    fn a_sampled_texture_caps_nothing_and_a_written_one_is_not_capped() {
+        let va = 0x12_3a00_0000usize;
+        let mut targets = std::collections::HashMap::new();
+        targets.insert(1usize, pair_target(va, 60, Some(0x38_4000), true, None));
+        // the written one made second
+        assert!(pair_partners(&targets, va, 60, true).is_empty());
+        assert_eq!(pair_bytes(&pair_partners(&targets, va, 60, true), |_| true, Some(0x3c_0000)), Some(0x3c_0000));
+        // a sampled one made second
+        assert_eq!(paired(&targets, va, 60, Some(0x3c_0000)), Some(0x3c_0000));
+        // a written one of unknown size (kept with a lower bound) is not a partner
+        targets.insert(2usize, pair_target(va, 60, Some(0x30_0000), true, None));
+        assert_eq!(paired(&targets, va, 60, Some(0x3c_0000)), Some(0x3c_0000));
+        // one of known size is, to a sampled texture; a written one is still not capped
+        targets.insert(3usize, pair_target(va, 60, Some(0x39_0000), true, Some(0x39_0000)));
+        assert_eq!(pair_partners(&targets, va, 60, false), [(3, 0x39_0000)]);
+        assert_eq!(paired(&targets, va, 60, Some(0x3c_0000)), Some(0x39_0000));
+        assert!(pair_partners(&targets, va, 60, true).is_empty());
+    }
+
+    /// A written texture a newer placement superseded is not a partner: not from that placement on
+    /// (`placements::current`), while its unmap waits for the queues and it is still mapped here
+    /// (`late_release::hold_unmap`), and not once it is unmapped.
+    #[test]
+    fn a_superseded_written_texture_is_not_a_partner() {
+        let va = 0x12_3a00_0000usize;
+        let mut targets = std::collections::HashMap::new();
+        targets.insert(1usize, pair_target(va, 60, Some(0x38_4000), true, Some(0x38_4000)));
+        let partners = pair_partners(&targets, va, 60, false);
+        assert_eq!(pair_bytes(&partners, |res| res == 1, Some(0x3c_0000)), Some(0x38_4000), "current");
+        assert_eq!(pair_bytes(&partners, |res| res != 1, Some(0x3c_0000)), Some(0x3c_0000), "superseded, its unmap held");
+        targets.get_mut(&1).unwrap().mapped = false;
+        assert_eq!(paired(&targets, va, 60, Some(0x3c_0000)), Some(0x3c_0000), "unmapped");
+        // mapped again (the title used it again): a partner again
+        targets.get_mut(&1).unwrap().mapped = true;
+        assert_eq!(paired(&targets, va, 60, Some(0x3c_0000)), Some(0x38_4000));
     }
 
     /// The other texture of the pair going away (or never mapped) leaves the one placed after it
@@ -5327,23 +5420,20 @@ mod tests {
     fn forgetting_the_first_texture_keeps_the_seconds_tail_tiles() {
         let va = 0x12_3a00_0000usize;
         let mut targets = std::collections::HashMap::new();
-        targets.insert(1usize, pair_target(va, 60, Some(0x38_4000), true));
-        let capped = pair_bytes(&targets, va, 60, Some(0x3c_0000));
-        targets.insert(2usize, pair_target(va, 60, capped, true));
+        targets.insert(1usize, pair_target(va, 60, Some(0x38_4000), true, Some(0x38_4000)));
+        let capped = paired(&targets, va, 60, Some(0x3c_0000));
+        targets.insert(2usize, pair_target(va, 60, capped, true, None));
         targets.remove(&1);
         assert_eq!(targets[&2].console_bytes, Some(0x38_4000));
         assert_eq!(owned_pages(va, targets[&2].console_bytes, 60), Some((va, 57)));
-        // a third one with no live partner but the capped one gets the same pages
-        assert_eq!(pair_bytes(&targets, va, 60, Some(0x3c_0000)), Some(0x38_4000));
-        // one unmapped (superseded) is not a partner
-        targets.get_mut(&2).unwrap().mapped = false;
-        assert_eq!(pair_bytes(&targets, va, 60, Some(0x3c_0000)), Some(0x3c_0000));
+        // a third one with no written partner is not capped: the capped one does not pass its cap on
+        assert_eq!(paired(&targets, va, 60, Some(0x3c_0000)), Some(0x3c_0000));
     }
 
     /// `register` takes the extent a view owns from `pair_capped_bytes` (the `Target` the pair cap
-    /// shrank), so its range in `title_textures` stops where the written texture's pages do, and
-    /// `owned_extent` gives the same for the range a failed registration retires. Without the cap
-    /// passed through, the view's range (0x3c0000) covers the neighbour's first bytes.
+    /// shrank), so its range in `title_textures` stops where the written texture's pages do.
+    /// Without the cap passed through, the view's range (0x3c0000) covers the neighbour's first
+    /// bytes.
     #[test]
     fn gpu_register_takes_the_cap_from_the_pair() {
         let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5375,8 +5465,8 @@ mod tests {
                 return crate::gpu::recomp::runner::skip_test("reserved textures not available");
             };
             std::env::set_var("XCL_PAIR_PAGES", "1");
-            assert_eq!(owned_extent(view.as_raw() as usize, 0x3c_0000), 0x38_4000, "the failed-registration range is the capped one");
-            assert_eq!(owned_extent(written.as_raw() as usize, 0x38_4000), 0x38_4000);
+            assert_eq!(pair_capped_bytes(view.as_raw() as usize), Some(0x38_4000));
+            assert_eq!(pair_capped_bytes(written.as_raw() as usize), Some(0x38_4000), "its own size");
             let console = super::super::title_textures::tests::console_desc(3, 1280, 720, 1, 1, 67, 0x2);
             let registered = super::super::title_textures::register(dev.as_raw(), view.as_raw(), va, &console, D3D12_RESOURCE_STATE_COPY_DEST);
             std::env::remove_var("XCL_PAIR_PAGES");
@@ -5386,6 +5476,64 @@ mod tests {
             registered.unwrap();
             assert_eq!(inside, 1, "the view's range covers its own pages");
             assert_eq!(past, 0, "and stops where the written texture's pages do");
+        }
+    }
+
+    /// On the GPU, through `place_on_pages`: a written texture made after a smaller sampled one at
+    /// its address keeps its own size, and a sampled one made after both is capped to the written
+    /// one, not to the first sampled one. A texture placed inside the written one then supersedes
+    /// it (`placements`), and a sampled one made after that is not capped to it, whether its
+    /// deferred unmap has run or not.
+    #[test]
+    fn gpu_a_written_texture_made_second_is_not_capped() {
+        let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            if !tier2(&dev) {
+                return crate::gpu::recomp::runner::skip_test("no tier-2 reserved resources");
+            }
+            super::super::real::adopt(dev.as_raw(), super::super::real::Kind::Device);
+            let sample = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+            let tex = |format: DXGI_FORMAT, w: u64, h: u32, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w, Height: h, DepthOrArraySize: 1, MipLevels: 1, Format: format, SampleDesc: sample, Flags: flags, ..Default::default() };
+            let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+            let va = 0x12_3c00_0000usize;
+            let place_one = |va: usize, d: &D3D12_RESOURCE_DESC, bytes: u64, owned: bool| {
+                let mut p = std::ptr::null_mut();
+                let state = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+                let hr = place_on_pages(&dev, dev.as_raw(), va, d, state, std::ptr::null(), Some(bytes), owned, false, true, riid, &mut p);
+                (hr.is_some_and(|hr| hr >= 0) && !p.is_null()).then(|| ID3D12Resource::from_raw(p))
+            };
+            // the size its `Target` keeps: what it owns pages for
+            let kept = |r: &ID3D12Resource| {
+                let g = PAGES.lock().unwrap();
+                g.get(&(dev.as_raw() as usize)).and_then(|p| p.as_ref()).and_then(|p| p.targets.get(&(r.as_raw() as usize))).and_then(|t| t.console_bytes)
+            };
+            let sampled_desc = tex(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1280, 720, D3D12_RESOURCE_FLAG_NONE);
+            let written_desc = tex(DXGI_FORMAT_R32_UINT, 1280, 720, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let (Some(first), Some(written), Some(third)) = (
+                place_one(va, &sampled_desc, 0x38_4000, false),
+                place_one(va, &written_desc, 0x3a_0000, true),
+                place_one(va, &sampled_desc, 0x3c_0000, false),
+            ) else {
+                return crate::gpu::recomp::runner::skip_test("reserved textures not available");
+            };
+            assert_eq!(kept(&first), Some(0x38_4000));
+            assert_eq!(kept(&written), Some(0x3a_0000), "the written one is not capped to the sampled one before it");
+            assert_eq!(kept(&third), Some(0x3a_0000), "capped to the written one, not to the sampled one");
+            if !super::super::placements::retire() {
+                return;
+            }
+            let Some(_inside) = place_one(va + 8 * PAGE, &tex(DXGI_FORMAT_R32_UINT, 128, 128, D3D12_RESOURCE_FLAG_NONE), 0x1_0000, false) else {
+                return crate::gpu::recomp::runner::skip_test("reserved textures not available");
+            };
+            assert!(!super::super::placements::current(written.as_raw() as usize), "superseded by the one inside it");
+            let fourth = place_one(va, &sampled_desc, 0x3c_0000, false).unwrap();
+            assert_eq!(kept(&fourth), Some(0x3c_0000), "a superseded written texture is not a partner");
         }
     }
 
@@ -5492,6 +5640,185 @@ mod tests {
             let wrong = (0..128).filter(|&y| bytes[y * pitch..y * pitch + 128 * 4].iter().any(|&b| b != 0xAB)).count();
             readback.Unmap(0, None);
             assert_eq!(wrong, 0, "{wrong} of 128 rows of the neighbour hold the sampled texture's texels");
+        }
+    }
+
+    /// A GPU-owned texture goes on the shared pages at an address that is not 64 KiB-aligned only
+    /// under `XCL_PAIR_PAGES=1`, with a known console size and the alignment of its layout.
+    #[test]
+    fn a_gpu_owned_texture_at_an_unaligned_address_needs_its_console_alignment() {
+        let va = 0x10_2000_4000usize;
+        let desc = |flags: D3D12_RESOURCE_FLAGS, samples: u32| D3D12_RESOURCE_DESC { Flags: flags, SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: samples, Quality: 0 }, ..Default::default() };
+        let uav = desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAGS(0x30_0000), 1);
+        assert!(unaligned_on_pages(va, &uav, Some(0x38_4000), Some(0x100), true), "f42 layout 0x102");
+        assert!(unaligned_on_pages(va, &uav, Some(0x39_8000), Some(0x1000), true));
+        assert!(!unaligned_on_pages(va, &uav, Some(0x3c_0000), Some(0x1_0000), true), "layout 0x2 needs 64 KiB");
+        assert!(!unaligned_on_pages(va, &uav, None, Some(0x100), true), "no console size");
+        assert!(!unaligned_on_pages(va, &uav, Some(0x38_4000), None, true), "no console alignment");
+        assert!(!unaligned_on_pages(va, &uav, Some(0x38_4000), Some(0x100), false), "XCL_PAIR_PAGES off");
+        // at a 64 KiB-aligned address the placement is what it was without the rule
+        assert!(!unaligned_on_pages(va & !0xFFFF, &uav, Some(0x3c_0000), Some(0x1_0000), true));
+        assert!(!unaligned_on_pages(va & !0xFFFF, &uav, Some(0x38_4000), Some(0x100), true));
+        // only a texture the GPU writes and the CPU does not fill
+        let rt = desc(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1);
+        let depth = desc(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 1);
+        let uav_depth = desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 1);
+        let msaa = desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 4);
+        assert!(!unaligned_on_pages(va, &rt, Some(0x38_4000), Some(0x100), true), "no UAV flag");
+        assert!(!unaligned_on_pages(va, &depth, Some(0x38_4000), Some(0x100), true), "depth");
+        assert!(!unaligned_on_pages(va, &uav_depth, Some(0x38_4000), Some(0x100), true), "depth with UAV");
+        assert!(!unaligned_on_pages(va, &msaa, Some(0x38_4000), Some(0x100), true), "multisampled");
+    }
+
+    /// On the GPU: a GPU-owned R32_UINT 1280x720 at a 16 KiB-aligned address
+    /// is on the shared pages, the sampled R9G9B9E5 view of it at the same address takes its pages
+    /// (capped to the console size of the written texture), a texture of the title at +0x384000
+    /// does not overwrite the view's data; and two small textures in one 64 KiB page, 16 KiB
+    /// apart, keep their own data.
+    #[test]
+    fn gpu_an_unaligned_gpu_owned_texture_shares_pages_with_its_view() {
+        let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            if !tier2(&dev) {
+                return crate::gpu::recomp::runner::skip_test("no tier-2 reserved resources");
+            }
+            super::super::real::adopt(dev.as_raw(), super::super::real::Kind::Device);
+            let sample = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+            let tex = |format: DXGI_FORMAT, w: u64, h: u32, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w, Height: h, DepthOrArraySize: 1, MipLevels: 1, Format: format, SampleDesc: sample, Flags: flags, ..Default::default() };
+            let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+            let state = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+            let dev_key = dev.as_raw() as usize;
+            let on_pages = |res: usize| matches!(PAGES.lock().unwrap().get(&dev_key), Some(Some(pages)) if pages.targets.contains_key(&res));
+            let va = 0x10_2000_4000usize;
+            // the way `place` goes about it, with the pair cap on
+            let place_owned = |va: usize, d: &D3D12_RESOURCE_DESC, bytes: u64, align: u64| {
+                let mut p = std::ptr::null_mut();
+                let hr = place_with(dev.as_raw(), va, d, state, std::ptr::null(), Some(bytes), Some(align), true, riid, &mut p);
+                if !hr.is_some_and(|hr| hr >= 0) || p.is_null() || !on_pages(p as usize) {
+                    return None;
+                }
+                Some(ID3D12Resource::from_raw(p))
+            };
+            let place_sampled = |va: usize, d: &D3D12_RESOURCE_DESC, bytes: u64| {
+                let mut p = std::ptr::null_mut();
+                let hr = place_on_pages(&dev, dev.as_raw(), va, d, state, std::ptr::null(), Some(bytes), false, false, true, riid, &mut p);
+                if !hr.is_some_and(|hr| hr >= 0) || p.is_null() {
+                    return None;
+                }
+                Some(ID3D12Resource::from_raw(p))
+            };
+            let written_desc = tex(DXGI_FORMAT_R32_UINT, 1280, 720, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let view_desc = tex(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1280, 720, D3D12_RESOURCE_FLAG_NONE);
+            let small_desc = tex(DXGI_FORMAT_R32_UINT, 64, 64, D3D12_RESOURCE_FLAG_NONE);
+            let owned_small_desc = tex(DXGI_FORMAT_R32_UINT, 64, 64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let written = place_owned(va, &written_desc, 0x38_4000, 0x100);
+            let view = place_sampled(va, &view_desc, 0x39_8000);
+            let neighbour = place_sampled(va + 0x38_4000, &small_desc, 0x1_0000);
+            let (a, b) = (place_owned(0x10_2040_4000, &owned_small_desc, 0x4000, 0x100), place_owned(0x10_2040_8000, &owned_small_desc, 0x4000, 0x100));
+            let (Some(view), Some(neighbour)) = (view, neighbour) else {
+                return crate::gpu::recomp::runner::skip_test("reserved textures not available");
+            };
+            let (Some(written), Some(a), Some(b)) = (written, a, b) else {
+                panic!("the unaligned GPU-owned textures are not on the shared pages");
+            };
+            // a texture without the UAV flag, a depth one and a multisampled one at an unaligned
+            // address are not placed: they keep the committed resource and `register`
+            let rt_desc = tex(DXGI_FORMAT_R32_UINT, 64, 64, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            let depth_desc = tex(DXGI_FORMAT_D32_FLOAT, 64, 64, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+            let msaa_desc = D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..owned_small_desc };
+            for (what, d) in [("no UAV flag", &rt_desc), ("depth", &depth_desc), ("multisampled", &msaa_desc)] {
+                assert!(place_owned(0x10_2060_4000, d, 0x4000, 0x100).is_none(), "{what}: not placed at an unaligned address");
+            }
+            {
+                let g = PAGES.lock().unwrap();
+                let Some(Some(pages)) = g.get(&dev_key) else { panic!("no pages") };
+                let target = |r: &ID3D12Resource| &pages.targets[&(r.as_raw() as usize)];
+                let (t_w, t_v) = (target(&written), target(&view));
+                assert_eq!(t_w.console_bytes, Some(0x38_4000));
+                assert_eq!(t_v.console_bytes, Some(0x38_4000), "the view owns the pages of the written texture");
+                assert_eq!((&t_w.used, &t_w.used_extra), (&t_v.used, &t_v.used_extra), "the same pages");
+                assert_eq!(t_w.used.len(), 56);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let fence_value = std::cell::Cell::new(0u64);
+            let buffer_on = |kind: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES| {
+                let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: sample, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+                let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let run = |record: &dyn Fn(&ID3D12GraphicsCommandList)| {
+                let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                record(&list);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                fence_value.set(fence_value.get() + 1);
+                queue.Signal(&fence, fence_value.get()).unwrap();
+                fence.SetEventOnCompletion(fence_value.get(), windows::Win32::Foundation::HANDLE::default()).unwrap();
+            };
+            let footprint = |d: &D3D12_RESOURCE_DESC| {
+                let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                let mut total = 0u64;
+                dev.GetCopyableFootprints(d, 0, 1, 0, Some(&mut f), None, None, Some(&mut total));
+                (f, total)
+            };
+            let location = |r: &ID3D12Resource, f: Option<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(r),
+                Type: if f.is_some() { D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT } else { D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX },
+                Anonymous: match f {
+                    Some(f) => D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: f },
+                    None => D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                },
+            };
+            let barrier = |r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+                let t = D3D12_RESOURCE_TRANSITION_BARRIER { pResource: std::mem::transmute_copy(r), Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, StateBefore: before, StateAfter: after };
+                D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(t) }, ..Default::default() }
+            };
+            let upload = |target: &ID3D12Resource, d: &D3D12_RESOURCE_DESC, byte: u8| {
+                let (f, total) = footprint(d);
+                let buffer = buffer_on(D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut p = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::write_bytes(p as *mut u8, byte, total as usize);
+                buffer.Unmap(0, None);
+                run(&|list| list.CopyTextureRegion(&location(target, None), 0, 0, 0, &location(&buffer, Some(f)), None));
+            };
+            // the rows of `r` that do not hold `byte`
+            let wrong_rows = |r: &ID3D12Resource, d: &D3D12_RESOURCE_DESC, byte: u8| {
+                let (f, total) = footprint(d);
+                let readback = buffer_on(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+                run(&|list| {
+                    list.ResourceBarrier(&[barrier(r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyTextureRegion(&location(&readback, Some(f)), 0, 0, 0, &location(r, None), None);
+                    list.ResourceBarrier(&[barrier(r, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                });
+                let mut p = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut p)).unwrap();
+                let bytes = std::slice::from_raw_parts(p as *const u8, total as usize);
+                let (pitch, w, h) = (f.Footprint.RowPitch as usize, d.Width as usize, d.Height as usize);
+                let wrong = (0..h).filter(|&y| bytes[y * pitch..y * pitch + w * 4].iter().any(|&x| x != byte)).count();
+                readback.Unmap(0, None);
+                wrong
+            };
+            // the title writes the f42 and then a texture behind it: the view still reads the f42's data
+            upload(&written, &written_desc, 0x5A);
+            upload(&neighbour, &small_desc, 0xAB);
+            assert_eq!(wrong_rows(&view, &view_desc, 0x5A), 0, "rows of the view that are not the written texture's data");
+            // two textures in one 64 KiB page
+            upload(&a, &small_desc, 0x11);
+            upload(&b, &small_desc, 0x22);
+            assert_eq!((wrong_rows(&a, &small_desc, 0x11), wrong_rows(&b, &small_desc, 0x22)), (0, 0), "rows of a and b that hold the other's data");
         }
     }
 
@@ -5694,7 +6021,7 @@ mod tests {
             let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
             let place_at = |va: usize, d: &D3D12_RESOURCE_DESC| {
                 let mut p = std::ptr::null_mut();
-                let hr = place(dev.as_raw(), va, d, D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32, &clear as *const _ as *const c_void, None, riid, &mut p);
+                let hr = place(dev.as_raw(), va, d, D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32, &clear as *const _ as *const c_void, None, None, riid, &mut p);
                 assert!(hr.is_some_and(|hr| hr >= 0) && !p.is_null(), "D32S8 target at {va:#x}");
                 ID3D12Resource::from_raw(p)
             };

@@ -555,6 +555,20 @@ fn is_small_cpu_filled_target(w: u64, h: u32, samples: u32, flags: u32) -> bool 
     w <= 2048 && h <= 2048 && (64 * 64..=1024 * 1024).contains(&pixels) && samples <= 1 && flags & 0x2 == 0
 }
 
+/// Whether the render target `desc` (laid out as `tex`) is one `register` keeps in step with the
+/// title's memory: small, single-sample, colour, with texels and more than one plane (the
+/// metadata plane of a glyph cache the CPU fills; a single-plane texture is not a target here),
+/// unless `XCL_SYNC_SMALL_TARGETS=0`. XG gives such a target (R8 256x256 render target, layout
+/// 0x102) the alignment 0x2000, so it sits at addresses the console-alignment rule of
+/// `vram::place` accepts, but the CPU's texels reach it only through `register`.
+pub(super) fn cpu_filled_small_target(desc: &[u8; 0x38], tex: &xg::Texture) -> bool {
+    let (w, h) = (u64::from_le_bytes(desc[0x10..0x18].try_into().unwrap()), u32::from_le_bytes(desc[0x18..0x1c].try_into().unwrap()));
+    let (samples, flags) = (u32::from_le_bytes(desc[0x24..0x28].try_into().unwrap()), u32::from_le_bytes(desc[0x30..0x34].try_into().unwrap()));
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| std::env::var("XCL_SYNC_SMALL_TARGETS").is_ok_and(|v| v.trim() == "0"));
+    !off && is_small_cpu_filled_target(w, h, samples, flags) && tex.texels().is_some() && tex.planes.len() != 1
+}
+
 /// A texture the title placed at `va` (its console desc `desc`): kept in step with the memory.
 pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, desc: &[u8; 0x38], state: D3D12_RESOURCE_STATES) -> Result<(), String> {
     // (a new texture object, or the address of an old one again: no stale fingerprint schedule)
@@ -572,14 +586,7 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
     // its letters. Such a target is uploaded like any texture when the CPU wrote its pages; one
     // the title only renders to is not CPU-written and so not uploaded over.
     // `XCL_SYNC_SMALL_TARGETS=0` turns this off.
-    let small_target = {
-        let (w, h) = (u64::from_le_bytes(desc[0x10..0x18].try_into().unwrap()), u32::from_le_bytes(desc[0x18..0x1c].try_into().unwrap()));
-        let (samples, flags) = (u32::from_le_bytes(desc[0x24..0x28].try_into().unwrap()), u32::from_le_bytes(desc[0x30..0x34].try_into().unwrap()));
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let off = *OFF.get_or_init(|| std::env::var("XCL_SYNC_SMALL_TARGETS").is_ok_and(|v| v.trim() == "0"));
-        !off && is_small_cpu_filled_target(w, h, samples, flags)
-    };
-    if tex.texels().is_none() || (tex.planes.len() != 1 && !small_target) {
+    if tex.texels().is_none() || (tex.planes.len() != 1 && !cpu_filled_small_target(desc, &tex)) {
         return Err("a render target / depth buffer".into());
     }
     if tex.planes.len() != 1 {
@@ -694,7 +701,6 @@ pub(super) unsafe fn register_gpu_owned(
     let size = usize::try_from(tex.size()).map_err(|_| "texture size does not fit the title address space")?;
     va.checked_add(size).ok_or("texture address range overflows")?;
     let src = mirror_source(va);
-    let cap = super::vram::pair_capped_bytes(res as usize).map(|b| b as usize).filter(|&b| b < size);
     let e = Entry {
         device: device as usize,
         committed_bytes: 0,
@@ -702,7 +708,8 @@ pub(super) unsafe fn register_gpu_owned(
         src,
         in_gpu_view: crate::hle::kernelx::mirrors::source(va).is_some(),
         tex: Arc::new(tex),
-        cap,
+        // (a texture the GPU writes is never capped: `publish_download` reads all of it back)
+        cap: None,
         states: vec![state],
         pending: false,
         gpu_written: true,
