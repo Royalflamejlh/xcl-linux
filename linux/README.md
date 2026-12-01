@@ -168,6 +168,40 @@ one log without a logs folder, `--memory-log <file>` an allocation log kept else
 work. Frames in Windows modules other than `xcl.exe` stay addresses: Wine maps them without a file name.
 The page holds the names and paths in your logs: it is for your own machine.
 
+### What is sent to the driver
+
+Two small tools for questions like "why was this pipeline compiled again":
+
+- `linux/build-vkdump.sh` builds LunarG's API dump layer into `.vkdump/` (not into the system), at the tag that matches
+  the Vulkan headers installed here. `linux/vkdump OUT.txt -- COMMAND` then writes every Vulkan call of a command
+  with its arguments, also through Wine and vkd3d-proton; `--calls OUT.txt` keeps sampler, layout and pipeline
+  creation, `--diff A.txt B.txt` compares two runs. Use it on something small, such as a slice of the offline pass
+  (`XCL_PRECOMPILE_SLICE=0/64`): a title run writes gigabytes. Checked on a native program; not yet under Wine.
+- `linux/pcache/` is one generated compute shader the driver takes about 10 s over, and a program that times its
+  creation with a pipeline cache saved by another process, without one, or with another layout:
+
+```
+python3 linux/pcache/gen.py 2000 > s.comp && glslangValidator -V -S comp -o s.spv s.comp
+cc -O1 -o pc linux/pcache/pc.c -lvulkan
+__GL_SHADER_DISK_CACHE=0 ./pc save s.spv c.bin      # cold: about 10 s
+__GL_SHADER_DISK_CACHE=0 ./pc load s.spv c.bin      # a new process with that cache: milliseconds
+```
+
+What they showed on NVIDIA 615.71 (RTX 4070, 2026-11-30):
+
+- Pipeline cache data from one process is reused by another (10 s to 4 ms), and so is the driver's own disk cache,
+  one process after another. A process that created its device before another compiled a shader does not see it.
+- Processes running at once each get their own cache file, and a process reads only the one it holds: an entry in
+  the first file was not found by a process given the second. XCL's launch pass runs 16 worker processes, so the
+  title finds almost none of what the pass built; with `XCL_PREPARE=0` two title runs gave the same hit rates as
+  with the pass (26 % then 80 % against 25 % then 83 %) and a cache of 0.3 GB against 3 GB.
+- The same shader with a different pipeline layout is compiled again.
+- With vkd3d-proton's descriptor-heap path (its default here), a pipeline whose root signature has a static sampler
+  with a min or max reduction is not reused from XCL's driver blobs in another process: 24 of 112 large compute
+  pipelines of a slice, the same ones on each of three loads. With `VKD3D_CONFIG=no_descriptor_heap` all 114 were
+  (driver time 446 s, then 1.7 s). The embedded sampler carries a pointer (`pNext`) into vkd3d-proton's memory; that
+  the driver's key takes it in is our reading, not shown directly.
+
 ### Finding a GPU hang
 
 vkd3d-proton can say which commands the GPU had begun and not finished when the device was lost (breadcrumbs, on
