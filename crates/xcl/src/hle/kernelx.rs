@@ -2641,7 +2641,8 @@ unsafe fn release_at(at: usize) {
 }
 
 /// A page mapped away from home (at `old`) that the title maps at `at`: what `old` holds copied
-/// to `at`, and `old` left lazy, to show the page again if it is used (`Away::left`) – its home
+/// to `at`, and `old` left lazy, to show the page again if it is used (`Away::left`; in a window
+/// committed whole it keeps what it holds) – its home
 /// is not used. By way of its home a move was four commits and decommits, each a tile mapping in
 /// a sparse window: a retail game moving pages one at a time after its first movie spent 20 s in
 /// them and its watchdog ended it. False: the page was never used at `old` (its home holds it,
@@ -2668,9 +2669,11 @@ unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma:
     }
     std::ptr::copy_nonoverlapping(old as *const u8, at as *mut u8, PHYS_PAGE);
     page_placed(page, at, false, true);
-    lazy::mark_left(old);
-    release_at(old);
-    away.left.insert(old, page);
+    if !crate::gpu::uma::get().is_some_and(|u| u.is_committed(old)) {
+        lazy::mark_left(old);
+        release_at(old);
+        away.left.insert(old, page);
+    }
     away.at.insert(at, page);
     away.page.insert(page, at);
     Ok(true)
@@ -5319,6 +5322,35 @@ mod tests {
             assert!((0..6).all(|i| !mapped(r + i * PHYS_PAGE)));
             assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr()), 1);
             mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn an_address_in_a_window_committed_whole_keeps_its_bytes_when_its_page_moves_on() {
+        unsafe {
+            let Some(u) = crate::gpu::uma::get() else { return crate::gpu::recomp::runner::skip_test("no unified memory") };
+            let Some(block) = u.alloc(PHYS_PAGE, PHYS_PAGE).map(|p| p as usize).filter(|&b| u.is_committed(b)) else {
+                return crate::gpu::recomp::runner::skip_test("no room in a committed window");
+            };
+            let mut n = 1usize;
+            let mut pages = [0usize; 1];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let r = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+            let mut p = [pages[0]];
+            assert_eq!(MapTitlePhysicalPages(block as *mut c_void, 1, 0, 4, p.as_mut_ptr()) as usize, block);
+            *(block as *mut u32) = 7;
+            assert_eq!(MapTitlePhysicalPages(r as *mut c_void, 1, 0, 4, p.as_mut_ptr()) as usize, r);
+            assert_eq!(*(r as *const u32), 7);
+            *(block as *mut u32) = 9;
+            *(r as *mut u32) = 5;
+            assert!(!lazy::is_marked(block));
+            lazy::ensure(block, PHYS_PAGE);
+            assert_eq!(*(block as *const u32), 9, "the page's bytes were copied over the window's");
+            let mut zero = [0usize];
+            assert_eq!(MapTitlePhysicalPages(r as *mut c_void, 1, 0, 4, zero.as_mut_ptr()) as usize, r);
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages.as_mut_ptr()), 1);
+            mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+            u.free(block);
         }
     }
 
