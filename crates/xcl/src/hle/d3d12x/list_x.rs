@@ -143,6 +143,22 @@ unsafe fn restore_after_own_pass(list: *mut c_void) {
     }
 }
 
+/// Whether the recording `list` is on drew the depth twin of an R24G8 buffer into the plane of
+/// its object `res` when the twin held what `held` says (`depth_uav::before_dsv_bind`). The
+/// proof is the recording's: a Reset ends it, whether or not the recording was submitted, and
+/// so does a KickoffX, after which other queues' work may come in between.
+pub(super) fn plane_drawn(list: *mut c_void, res: usize, held: (u64, u64)) -> bool {
+    LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(list as usize))).is_some_and(|s| s.plane_drawn.contains(&(res, held.0, held.1)))
+}
+
+/// The recording `list` is on drew the depth twin into the plane of `res` (`plane_drawn`).
+pub(super) fn note_plane_drawn(list: *mut c_void, res: usize, held: (u64, u64)) {
+    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+        s.plane_drawn.retain(|d| d.0 != res);
+        s.plane_drawn.push((res, held.0, held.1));
+    }
+}
+
 /// Barriers of XCL's own on the PC list, as PC words (type, flags, resource, subresource, state
 /// before, state after).
 pub(super) unsafe fn barrier_words(list: *mut c_void, b: &[[u32; 8]]) {
@@ -1007,6 +1023,10 @@ struct ListState {
     own_alloc: Option<ID3D12CommandAllocator>,
     /// depth buffers whose depth plane and twin hold the same on this recording (`depth_uav::plan_barriers`)
     depth_in_step: Vec<u64>,
+    /// objects of R24G8 buffers whose depth twin this recording drew into the plane, each with
+    /// what the twin held then (`depth_uav::before_dsv_bind`: the dispatches recorded and the
+    /// twin's clears so far)
+    plane_drawn: Vec<(usize, u64, u64)>,
 }
 
 /// A `Dispatch` or a dispatching `ExecuteIndirect` put off to the submit, with its arguments.
@@ -5600,6 +5620,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         s.pso_dirty = false;
         // (other queues may run between what went and what follows)
         s.depth_in_step.clear();
+        s.plane_drawn.clear();
     }
     if ty == D3D12_COMMAND_LIST_TYPE_DIRECT {
         let info = if bound_pso != 0 { device_x::base_depth_bias_info(bound_pso) } else { None };
@@ -6396,6 +6417,7 @@ unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
         s.pred_in_state = false;
         s.bindings = Bindings::default();
         s.depth_in_step.clear();
+        s.plane_drawn.clear();
         (s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE), old_generations)
     };
     drop(old_generations);

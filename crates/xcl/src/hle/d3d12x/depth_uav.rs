@@ -117,8 +117,9 @@ struct Inner {
     /// an R24G8 buffer's depth twin: the views `before_dsv_bind` draws it into the plane with,
     /// by the object of the buffer whose plane they name
     passes: HashMap<usize, PassViews>,
-    /// `bind::activity`'s count of dispatches when the twin was last drawn into the plane
-    drawn_at: Option<u64>,
+    /// clears of an R24G8 buffer's depth twin so far: they write the twin as a dispatch does
+    /// (`before_dsv_bind`)
+    twin_clears: u64,
 }
 
 /// A plane's twin: a colour texture of the plane's size with unordered access, resting in
@@ -312,7 +313,7 @@ fn leave(cells: &mut HashMap<Key, Arc<Cell>>, cell: &Arc<Cell>, res: usize) -> [
     inner.members = inner.members.saturating_sub(1);
     if inner.members == 0 && cells.get(&cell.key).is_some_and(|c| Arc::ptr_eq(c, cell)) {
         cells.remove(&cell.key);
-        (inner.passes, inner.drawn_at) = (HashMap::new(), None);
+        inner.passes = HashMap::new();
         return std::mem::take(&mut inner.twins);
     }
     Default::default()
@@ -1016,9 +1017,13 @@ unsafe fn retain_pass_views(of: usize, pass: &PassViews) -> bool {
 /// Before OMSetRenderTargets binds the DSV at `dsv` on `list` (`real::cl_om_set_render_targets`).
 /// When the DSV names an R24G8 buffer whose depth plane has a twin, the twin is drawn into the
 /// plane first, so the draws that follow test what the title's compute programs wrote through
-/// the twin. Not when no dispatch was recorded since the last such pass of the buffer
-/// (`bind::activity`): then nothing wrote the twin. The pass is recorded where the bind is, so
-/// it runs after everything recorded before on this list and on the lists submitted before it.
+/// the twin. Not when this recording of the list already drew it into the plane of the same
+/// object and no dispatch was recorded and no clear of the twin made since (`bind::activity`,
+/// `Inner::twin_clears`): then nothing wrote the twin. That proof is the recording's
+/// (`list_x::plane_drawn`): a recording that is reset and never submitted spares no later pass,
+/// and neither does a pass for another object of the buffer (found by thehollowedone,
+/// xcl-dev/xcl#3089). The pass is recorded where the bind is, so it runs after everything
+/// recorded before on this list and on the lists submitted before it.
 ///
 /// On a DIRECT list XCL keeps state for; the title's own state of the list (view heaps,
 /// viewports, scissors, topology, vertex buffers, render targets, pipeline) is set again after
@@ -1047,28 +1052,27 @@ pub(super) unsafe fn before_dsv_bind(list: *mut c_void, dsv: usize) {
     if state[0] == STATE_UNKNOWN {
         return left("the title moved a part of the depth plane to a state of its own");
     }
-    // (`_views`: this call's own reference to the heaps while it records with them)
-    let (twin, n, pl, srv_heap, table, dsv_base, dsv_inc, _views) = {
-        let mut inner = cell.inner.lock().unwrap();
+    let (twin, n, dev, held) = {
+        let inner = cell.inner.lock().unwrap();
         let Some(t) = inner.twins[0].as_ref() else { return };
-        if inner.drawn_at == Some(now) {
-            PLANE_PASSES_SPARED.fetch_add(1, Ordering::Relaxed);
-            return;
+        (t.res.clone(), t.n, t.dev as *mut c_void, (now, inner.twin_clears))
+    };
+    if super::list_x::plane_drawn(list, d.res, held) {
+        PLANE_PASSES_SPARED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // (a bind left out here notes nothing: the next one draws)
+    let pl = match pass_pipelines_if_made(dev) {
+        Some(Some(pl)) => pl,
+        Some(None) => return left("the pass could not be made"),
+        None => {
+            start_pass_pipelines(dev);
+            return left("its pipelines are still being made");
         }
-        let (twin, n, dev) = (t.res.clone(), t.n, t.dev as *mut c_void);
-        // (before `drawn_at` is set: a bind left out here leaves the next one to draw)
-        let pl = match pass_pipelines_if_made(dev) {
-            Some(Some(pl)) => pl,
-            Some(None) => {
-                drop(inner);
-                return left("the pass could not be made");
-            }
-            None => {
-                drop(inner);
-                start_pass_pipelines(dev);
-                return left("its pipelines are still being made");
-            }
-        };
+    };
+    // (`_views`: this call's own reference to the heaps while it records with them)
+    let (srv_heap, table, dsv_base, dsv_inc, _views) = {
+        let mut inner = cell.inner.lock().unwrap();
         if !inner.passes.contains_key(&d.res) {
             let Some(pass) = make_pass_views(dev, d.res, &twin, &key, r16) else {
                 drop(inner);
@@ -1081,9 +1085,7 @@ pub(super) unsafe fn before_dsv_bind(list: *mut c_void, dsv: usize) {
             inner.passes.insert(d.res, pass);
         }
         let p = inner.passes[&d.res].clone();
-        let views = (p.srv_heap.as_raw() as usize, p.srv_heap.GetGPUDescriptorHandleForHeapStart().ptr, p.dsv_heap.GetCPUDescriptorHandleForHeapStart().ptr, p.dsv_inc);
-        inner.drawn_at = Some(now);
-        (twin, n, pl, views.0, views.1, views.2, views.3, p)
+        (p.srv_heap.as_raw() as usize, p.srv_heap.GetGPUDescriptorHandleForHeapStart().ptr, p.dsv_heap.GetCPUDescriptorHandleForHeapStart().ptr, p.dsv_inc, p)
     };
     let (mips, array) = (key.mips.max(1) as u32, key.array.max(1) as u32);
     let tr = |res: usize, sub: u32, before: u32, after: u32| [0, 0, res as u32, (res as u64 >> 32) as u32, sub, before, after, 0];
@@ -1111,6 +1113,7 @@ pub(super) unsafe fn before_dsv_bind(list: *mut c_void, dsv: usize) {
     super::list_x::barrier_words(list, &before);
     super::list_x::depth_only_pass(list, srv_heap, pl.rs.as_raw() as usize, if r16 { pl.steps.as_raw() } else { pl.float.as_raw() } as usize, table, &draws);
     super::list_x::barrier_words(list, &after);
+    super::list_x::note_plane_drawn(list, d.res, held);
     let c = PLANE_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
     if c <= 4 || c.is_power_of_two() {
         crate::xlog_info!(
@@ -1172,7 +1175,7 @@ pub(super) fn clear_target(res: usize, named: Option<usize>) -> Clear {
     // into the plane again. Found by thehollowedone, xcl-dev/xcl#3089)
     if let Clear::Twin(t) = &c {
         if o.cell.key.format == 44 && twins[0] == Some(*t) {
-            inner.drawn_at = None;
+            inner.twin_clears += 1;
         }
     }
     drop(inner);

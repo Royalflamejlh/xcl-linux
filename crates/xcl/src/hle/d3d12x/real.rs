@@ -15144,6 +15144,8 @@ mod depth_uav_twin_tests {
             assert_eq!(depth_uav::clear_target(d, Some(t)), depth_uav::Clear::Twin(t));
             depth_uav::before_dsv_bind(lraw, f.dsv as usize);
             assert_eq!(depth_uav::plane_passes(), (passes + 2, spared + 1, left), "after a clear of the twin it is drawn into the plane again");
+            depth_uav::before_dsv_bind(lraw, f.dsv as usize);
+            assert_eq!(depth_uav::plane_passes(), (passes + 2, spared + 2, left), "and not once more on this recording");
             // the buffer keeps the pass's two heaps itself (a recorded list names their descriptors)
             let kept = |key: u128| {
                 let (mut size, mut heap) = (8u32, std::ptr::null_mut::<c_void>());
@@ -15186,6 +15188,14 @@ mod depth_uav_twin_tests {
             }
             rb.Unmap(0, None);
             assert_eq!(distinct.len(), 256, "every texel its own value");
+            // The list is reset for a new recording (what was recorded on the first is done here;
+            // a recording that was never submitted is reset the same way). Nothing of the first
+            // recording spares the new one its pass: no dispatch and no clear came in between.
+            assert!(list_x::reset_pc(lraw, f._alloc.as_raw() as usize, 0) >= 0, "reset list");
+            let (passes, spared, left) = depth_uav::plane_passes();
+            depth_uav::before_dsv_bind(lraw, f.dsv as usize);
+            assert_eq!(depth_uav::plane_passes(), (passes + 1, spared, left), "a new recording draws the twin into the plane again");
+            assert!(close(lraw) >= 0, "close list");
             // and still when XCL has forgotten the buffer: until the PC destroys it
             depth_uav::forget(d);
             assert!(depth_uav::PASS_HEAP_KEYS.iter().all(|&k| kept(k)), "the heaps live as long as the buffer");
