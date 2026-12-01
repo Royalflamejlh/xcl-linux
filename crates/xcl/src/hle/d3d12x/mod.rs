@@ -59,6 +59,7 @@ mod submit_cost;
 mod texture_upload;
 pub mod title_textures;
 pub mod view_want;
+pub mod window_stats;
 mod uma_driver;
 mod used_journal;
 pub mod vram;

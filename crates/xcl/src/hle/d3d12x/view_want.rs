@@ -44,8 +44,8 @@ pub enum Path {
     Bvh,
 }
 
-const PATHS: usize = 13;
-const NAMES: [&str; PATHS] = [
+pub(super) const PATHS: usize = 13;
+pub(super) const NAMES: [&str; PATHS] = [
     "views by address",
     "constant buffer views",
     "buffer views",
@@ -120,7 +120,11 @@ pub fn is_view(va: u64) -> bool {
 /// tiles are asked for (mapped and filled from the CPU's range at the next submit). True when
 /// it was a view address.
 pub fn want(path: Path, va: u64, len: u64) -> bool {
-    if va == 0 || len == 0 || !is_view(va) {
+    if va == 0 || len == 0 {
+        return false;
+    }
+    if !is_view(va) {
+        super::window_stats::given(path, va, len);
         return false;
     }
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewWant);
