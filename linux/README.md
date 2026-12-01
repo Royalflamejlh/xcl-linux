@@ -104,7 +104,7 @@ on a newer test tree of ours with a patched vkd3d-proton, not on this branch. A 
   and 26 % then 80 % without, and the driver's cache was 2.9–3.5 GB against 0.3 GB. The pass cost its time and
   bought nothing the title used.
 - **One driver cache folder per build** (`__GL_SHADER_DISK_CACHE_PATH`). The same build had 90 % of its large
-  compiles under 0.3 s in one run and 38 % in a later one (1 run each), after other builds had filled the same
+  compiles under 0.3 s and 6 of 283,175 draws skipped in one run, and 38 % and 23.4 % in a later one (1 run each), after other builds had filled the same
   folder to 18.7 of its 20 GB. That they pushed its entries out is our reading.
 - **`VKD3D_CONFIG=pipeline_library_app_cache,no_descriptor_heap`** (beside `ignore_shared_fence`) to carry builds
   from the launch pass to the title in XCL's own driver blobs. With `pipeline_library_app_cache` vkd3d-proton's
@@ -120,9 +120,9 @@ on a newer test tree of ours with a patched vkd3d-proton, not on this branch. A 
   (`present.rs`, `Present(0, 0)`), and vkd3d-proton then picks the immediate mode where the desktop offers it. Read
   from the code; not confirmed on a screen.
 
-**Where it stops.** None of this gets the title further yet. A run with a cold driver cache skips draws and ends on
-the title's watchdog; with the cache warm from the title's own earlier runs, 3 of 3 runs ended in an NVIDIA Xid 109
-(GPU hang) at frames 1,430–1,730.
+**Where it stops.** None of this gets the title further yet. With a cold driver cache the runs skipped draws and
+ended on XCL's queue watchdog at frames 1,340–1,580 (7 runs); once the cache was warm from the title's own earlier
+runs, 3 runs in a row logged an NVIDIA Xid 109 (GPU hang) in their last second, at frames 1,430–1,730.
 
 ### What is sent to the driver
 
