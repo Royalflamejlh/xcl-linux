@@ -1476,6 +1476,33 @@ fn youngest_closed(lists: &[*mut c_void]) -> Option<u64> {
     lists.iter().map(|&l| m.get(&(l as usize)).copied()).try_fold(0, |a, t| Some(t?.max(a)))
 }
 
+/// Whether every page of `[at, limit)`, 16 at most, is in the working set with a readable
+/// protection (a guard page never is): one question for them all, where `VirtualQuery` walks each
+/// page's run (under Wine ~2.5 µs in a run of 300 MB against ~0.3 µs, holding its lock).
+fn resident_readable(at: usize, limit: usize) -> bool {
+    use crate::hle::vm_stats::os::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const MOST: usize = 16;
+    let (first, last) = (at >> 12, (limit - 1) >> 12);
+    if last - first >= MOST {
+        return false;
+    }
+    let n = last - first + 1;
+    let mut ws: [PSAPI_WORKING_SET_EX_INFORMATION; MOST] = unsafe { std::mem::zeroed() };
+    for (k, e) in ws[..n].iter_mut().enumerate() {
+        e.VirtualAddress = ((first + k) << 12) as *mut c_void;
+    }
+    let size = (n * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32;
+    let asked = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), ws.as_mut_ptr() as *mut c_void, size) } != 0;
+    asked
+        && ws[..n].iter().all(|e| {
+            let flags = unsafe { e.VirtualAttributes.Flags };
+            let protect = (flags >> 4) & 0x7FF;
+            flags & 1 != 0 && protect & 0xEE != 0 && protect & 0x100 == 0
+        })
+}
+
 thread_local! {
     /// diagnostic: how long ago the youngest list of this thread's submit was closed (µs)
     static CLOSED_AGO: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -3565,12 +3592,18 @@ pub(super) unsafe fn read_committed_into(at: usize, out: &mut [u8]) {
     // of MiB – a 16 KiB texture cost ~120 µs at the start of a 64 MiB run, ~1.3 ms of 512 MiB.
     // `ReadProcessMemory` refuses a range with a page that is not committed, no-access or a guard
     // page (and leaves the guard in place: `title_bytes_leave_guard_pages_alone`). Under Wine
-    // that test fails with it (#2844), so there it is region by region.
+    // that test fails with it (#2844), so there it is a few resident pages in one read, else
+    // region by region.
     let mut read = 0usize;
     if len == 0 {
         return;
     }
-    if !crate::util::under_wine() && ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out.as_mut_ptr() as *mut c_void, len, &mut read) != 0 {
+    let wine = crate::util::under_wine();
+    if !wine && ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out.as_mut_ptr() as *mut c_void, len, &mut read) != 0 {
+        return;
+    }
+    if wine && resident_readable(at, limit) {
+        copy_committed_region(at, out.as_mut_ptr(), len);
         return;
     }
     // with holes: region by region (a refused `ReadProcessMemory` costs more than the walk; a
@@ -3579,6 +3612,8 @@ pub(super) unsafe fn read_committed_into(at: usize, out: &mut [u8]) {
     let mut p = at;
     while p < limit {
         let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        #[cfg(test)]
+        tests::REGION_QUERIES.with(|n| n.set(n.get() + 1));
         if VirtualQuery(p as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 || m.RegionSize == 0 {
             break;
         }
@@ -5088,6 +5123,8 @@ pub(super) mod tests {
     thread_local! {
         /// the VirtualQuery calls `mirror_source` made on this thread
         pub(super) static QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// the VirtualQuery calls `read_committed_into` made on this thread
+        pub(super) static REGION_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// `remap_compare` on this thread (None: as the environment says)
         pub(super) static REMAP_COMPARE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
@@ -7774,6 +7811,25 @@ pub(super) mod tests {
             stop.store(true, Ordering::Relaxed);
             mutator.join().unwrap();
             assert!(during > 0, "no page was decommitted while the bytes were hashed");
+            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn a_few_resident_pages_are_read_without_asking_their_regions() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 32 << 12, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            std::ptr::write_bytes(base as *mut u8, 0x5A, 32 << 12);
+            let asked = || tests::REGION_QUERIES.with(|n| n.get());
+            let before = asked();
+            let mut slot = [0u8; 32];
+            read_committed_into(base + 0x1F0, &mut slot);
+            assert!(slot.iter().all(|&b| b == 0x5A));
+            assert_eq!(read_committed(base + 0x1000, 16 << 12), vec![0x5A; 16 << 12]);
+            assert_eq!(asked(), before, "no region asked about");
+            assert_eq!(read_committed(base, 32 << 12), vec![0x5A; 32 << 12]);
             VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
         }
     }
