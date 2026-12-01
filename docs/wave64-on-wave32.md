@@ -158,7 +158,7 @@ destination, 0 in every lane), which are the same in both halves either way.
 
 Sequences around a whole-wave value that are exact without its exchange (`gpu/dxil/idioms.rs`,
 the direct translator's compute and mesh programs without LDS; `XCL_WAVE64_IDIOMS=0` turns them
-off, and is part of the translated cache's identity).
+off, and is part of the translated cache's identity and the warm pipeline library's settings).
 
 **A local vote.** `s_cbranch_execz` forward over lane work: the `if` of a shader
 (`v_cmp`, `s_and_saveexec_b64`, `s_cbranch_execz`, the body, `s_or_b64 exec, exec, saved`). A
@@ -193,12 +193,13 @@ cross-lane read, a carry out, an SDWA / DPP form, nor a memory load: another wav
 that memory between the halves' loads.
 
 **A scalar constant.** `s_movk_i32`, `s_cmovk_i32`, `s_addk_i32`, `s_mulk_i32` and `s_cmpk_*`
-read and write the registers they name; the mask demand took every SOPK instruction for one
-that may read any register, so a compare before any of them was exchanged.
+read and write the registers they name, and `s_waitcnt_*cnt` and `s_version` none; the mask
+demand took every SOPK instruction for one that may read any register, so a compare before any
+of them was exchanged.
 
 On a retail pack's 9 442 distinct wave64 compute and mesh programs without LDS
 (`retail_wave64_compute_exchange_census`, ignored, `XCL_SAMPLE_RPF`): 157 393 exchanged compares
-without the idioms, 114 214 with the votes, 90 754 with the constants too; 38 702 of 57 884
+without the idioms, 114 214 with the votes, 90 743 with the constants too; 38 702 of 57 884
 `v_readfirstlane` are uniform. Of the compares still exchanged, 66 037 are read by an
 `s_cbranch_execz` whose side is more than lane work (an export count, another lane's value, a
 scalar read later) or holds such a vote.

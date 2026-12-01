@@ -31,16 +31,18 @@ pub(crate) fn legacy_warm_settings_key() -> u64 { legacy_warm_settings(std::env:
 // and observation settings do not affect the recipe the driver validates.
 fn semantic_pipeline_setting(name: &str) -> bool {
     matches!(name,
-        "XCL_BAR_ALIVE" | "XCL_BAR_STATE" | "XCL_DEBUG_CS_SUB" | "XCL_DEBUG_LOD0" |
+        "XCL_BAR_ALIVE" | "XCL_BAR_STATE" | "XCL_COMPACT_TABLE_WORDS" | "XCL_DEBUG_CS_SUB" | "XCL_DEBUG_LOD0" |
         "XCL_DEBUG_MAGENTA" | "XCL_DEBUG_NO_CULL" | "XCL_DEBUG_NO_STENCIL" |
         "XCL_DEBUG_PS_EXPR" | "XCL_DEBUG_PS_SUB" | "XCL_DIRECT_COMPACT" |
-        "XCL_DIRECT_COMPACT_NEST" | "XCL_DIRECT_DXIL" | "XCL_DIRECT_HUGE" |
+        "XCL_DIRECT_COMPACT_MIN" | "XCL_DIRECT_COMPACT_NEST" | "XCL_DIRECT_DXIL" | "XCL_DIRECT_HUGE" |
         "XCL_DIRECT_SPLIT_INSTRUCTIONS" | "XCL_DXIL_LOOP_GUARD" | "XCL_DXIL_LOOP_SHARE" |
-        "XCL_DXIL_NO_OPT" | "XCL_HEAP_FLAT" |
+        "XCL_DXIL_NO_OPT" | "XCL_EXCHANGE_COUNTS" | "XCL_HEAP_FLAT" |
         "XCL_HEAP_WINDOWS" | "XCL_LDS_TOP" | "XCL_LINK_MEM" | "XCL_MEM_ACCESSORS" |
-        "XCL_MW" | "XCL_PAGE_ALIAS" | "XCL_PER_LANE" | "XCL_PIXEL" |
+        "XCL_MW" | "XCL_NATIVE_WAVE32" | "XCL_PAGE_ALIAS" | "XCL_PER_LANE" | "XCL_PIXEL" |
         "XCL_RECOMP_DXIL" | "XCL_RECOMP_NO_STRUCTURED" | "XCL_SAFE_BARRIER" |
-        "XCL_SHADER_MEM_STATS" | "XCL_SPLIT_WAVE64" | "XCL_WAVE64_SPIN" | "XCL_WT" | "XCL_X64_ALL_MASKS" |
+        "XCL_SHADER_MEM_STATS" |
+        "XCL_SPILL_FORWARD" | "XCL_SPLIT_WAVE64" | "XCL_WAVE64_FOLD" | "XCL_WAVE64_IDIOMS" |
+        "XCL_WAVE64_LANE_LOOP" | "XCL_WAVE64_SPIN" | "XCL_WAVE64_SPIN_LOG2" | "XCL_WT" | "XCL_X64_ALL_MASKS" |
         "XCL_XC" | "XCL_XS" | "XCL_XW" | "XCL_X_FAIL" | "XCL_X_LDS_ORDER" |
         "XCL_X_LDS_TOP" | "XCL_X_SLOT" | "XCL_X_SPIN" | "XCL_X_THREADS" | "XCL_X_WAVES")
 }
@@ -143,6 +145,28 @@ fn warm_settings_ignore_waits_watchdogs_and_traces_but_keep_pipeline_switches() 
     assert_eq!(plain, key(&all));
     assert_ne!(plain, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_PAGE_ALIAS", "1")]), "page alias stays in the key");
     assert_eq!(plain, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_TRACEX", "1")]), "unknown diagnostics stay cache-neutral until reviewed");
+}
+
+#[cfg(test)]
+#[test]
+fn warm_settings_keep_the_wave64_idioms_switch_on_both_backends() {
+    let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+    assert_ne!(key(&[]), key(&[("XCL_WAVE64_IDIOMS", "0")]));
+    assert_ne!(key(&[("XCL_DIRECT_DXIL", "1")]), key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_WAVE64_IDIOMS", "0")]));
+}
+
+#[cfg(test)]
+#[test]
+fn warm_settings_keep_the_direct_translators_form_switches_on_both_backends() {
+    let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+    for knob in [
+        ("XCL_WAVE64_FOLD", "0"), ("XCL_WAVE64_LANE_LOOP", "1"), ("XCL_WAVE64_SPIN_LOG2", "16"),
+        ("XCL_NATIVE_WAVE32", "0"), ("XCL_COMPACT_TABLE_WORDS", "4096"), ("XCL_DIRECT_COMPACT_MIN", "1000"),
+        ("XCL_SPILL_FORWARD", "0"), ("XCL_EXCHANGE_COUNTS", "1"),
+    ] {
+        assert_ne!(key(&[]), key(&[knob]), "{}", knob.0);
+        assert_ne!(key(&[("XCL_DIRECT_DXIL", "1")]), key(&[("XCL_DIRECT_DXIL", "1"), knob]), "{}", knob.0);
+    }
 }
 
 #[cfg(test)]
