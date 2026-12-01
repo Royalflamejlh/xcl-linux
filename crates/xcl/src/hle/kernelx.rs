@@ -1247,6 +1247,7 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
             if source_going(a, n, false, || mem::VirtualFree(addr, n, mem::MEM_DECOMMIT)) == 0 {
                 return 0;
             }
+            crate::hle::d3d12x::sparse::invalidate_source_range(a, n);
         }
         if release {
             // unpaired before the address can be handed out again; and the pages kept here show
@@ -1275,6 +1276,7 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
             if mem::VirtualFree(addr, n, mem::MEM_DECOMMIT) == 0 {
                 return 0;
             }
+            crate::hle::d3d12x::sparse::invalidate_source_range(a, n);
         }
         if release {
             mirrors::released(a);
@@ -2311,6 +2313,7 @@ unsafe fn give_back_homes(away: &mut Away) {
         }
         // (a tile may show a page kept at its home: `source_part`)
         source_going(start, end - start, false, || mem::VirtualFree(start as *mut c_void, end - start, mem::MEM_DECOMMIT));
+        crate::hle::d3d12x::sparse::invalidate_source_range(start, end - start);
     }
 }
 
@@ -2512,8 +2515,10 @@ unsafe fn release_at(at: usize) {
     if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
         crate::hle::d3d12x::sparse::decommitted(at, PHYS_PAGE);
     }
+    crate::hle::d3d12x::sparse::invalidate_source_range(at, PHYS_PAGE);
     // (most pages are mapped in the CPU view of a pair: the tiles of its GPU view show them)
     source_going(at, PHYS_PAGE, false, || mem::VirtualFree(at as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT));
+    crate::hle::d3d12x::sparse::invalidate_source_range(at, PHYS_PAGE);
 }
 
 /// A page mapped away from home (at `old`) that the title maps at `at`: what `old` holds copied
@@ -6142,6 +6147,25 @@ mod tests {
         let stub_h = modules::hle_handle("unit_stub_probe.dll");
         assert_ne!(stub_h, 0);
         assert_eq!(module_handle_in(&reg, "unit_stub_probe.dll"), stub_h);
+    }
+
+    #[test]
+    fn a_page_mapped_away_leaves_the_readable_region_cache() {
+        use crate::hle::d3d12x::sparse;
+        sparse::tests::REGION_CACHE.with(|on| on.set(true));
+        unsafe {
+            let a = mem::VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
+            assert_ne!(a, 0);
+            sparse::cache_readable_region(a, a + 2 * PHYS_PAGE, sparse::source_regions_rev());
+            assert!(sparse::known_readable(a, a + 8));
+            release_at(a);
+            assert!(!committed_page(a));
+            assert!(!sparse::known_readable(a, a + 8), "a decommitted page is not readable");
+            assert!(sparse::known_readable(a + PHYS_PAGE, a + PHYS_PAGE + 8));
+            sparse::invalidate_source_range(a, 2 * PHYS_PAGE);
+            assert_ne!(mem::VirtualFree(a as *mut c_void, 0, mem::MEM_RELEASE), 0);
+        }
+        sparse::tests::REGION_CACHE.with(|on| on.set(false));
     }
 
     #[test]

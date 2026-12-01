@@ -5388,6 +5388,7 @@ pub unsafe fn free(p: usize) -> bool {
     let Some((start, len)) = u.sparse_reservation(p).filter(|&(start, _)| start == p) else { return false };
     decommitted(start, len);
     VirtualFree(p as *mut c_void, len, MEM_DECOMMIT);
+    invalidate_source_range(start, len);
     forget_hot(start);
     u.sparse_release(p).is_some()
 }
@@ -8968,14 +8969,14 @@ fn forget_in(s: &mut State, res: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     thread_local! {
         /// The VirtualQuery calls `source_holes` made on this thread.
         pub(super) static VIRTUAL_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// `source_holes_cache_on` for this thread's test (off unless a test turns it on).
-        pub(super) static REGION_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static REGION_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Run by `take_asks` on this thread between the look up of the asked tiles' pairs and
         /// their link (once)
         pub(super) static BEFORE_LINK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
