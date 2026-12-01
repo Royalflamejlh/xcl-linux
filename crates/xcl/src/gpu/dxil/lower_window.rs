@@ -4,7 +4,17 @@
 
 use super::lower::{Lw, VAR_WIN};
 use super::module::{CastOp, Pred, Value};
+use super::ops::AtomicOp;
+use super::shader::RawUav;
 use crate::gpu::rdna2::Decoded;
+
+/// The shader memory statistics buffer (`recomp::MEM_STATS`), in dwords: `STAT_FAULTS` slots
+/// that take the 64 KiB page number (+ 1) of an access outside every window, by a hash of the
+/// page; then a (reads, writes) pair for each 64 KiB page of the windows, and a last pair for
+/// the accesses outside them.
+pub const STAT_FAULTS: u32 = 4096;
+pub const STAT_PAGES: u32 = (crate::gpu::uma::MAX_HEAP_WINDOWS as u32) << 16;
+pub const STAT_DWORDS: u32 = STAT_FAULTS + 2 * (STAT_PAGES + 1);
 
 /// A term of a 64-bit effective address (`window_at`).
 #[derive(Clone, Copy)]
@@ -134,6 +144,79 @@ impl Lw {
             }
         }
         self.window_hi(hi, write);
+        if self.mem_stats {
+            let w = self.rd(VAR_WIN);
+            self.stat_at = Some((self.pc, w, hi, lo, write));
+        }
+    }
+
+    /// The statistics buffer (`STAT_FAULTS`), taken from the heap in the entry block.
+    fn stats_uav(&mut self) -> RawUav {
+        if let Some(u) = self.stats_uav {
+            return u;
+        }
+        let i = self.c(crate::gpu::recomp::MEM_STATS_SLOT);
+        let cur = self.cur();
+        let entry = self.init.entry;
+        let u = if cur == entry {
+            self.s.heap_raw_buffer(i, true, false)
+        } else {
+            let prev = self.s.m.set_insert_before_term(true);
+            self.s.m.set_block(entry);
+            let u = self.s.heap_raw_buffer(i, true, false);
+            self.s.m.set_block(cur);
+            self.s.m.set_insert_before_term(prev);
+            u
+        };
+        self.stats_uav = Some(u);
+        u
+    }
+
+    /// `recomp::MEM_STATS`: counts the access `window_at` set up, which runs where `guard` holds
+    /// (None: everywhere). Outside every window (and not the code's constant data) its 64 KiB
+    /// page goes in its fault slot; in console lane 0 the reads or writes of its page, or of
+    /// those outside the windows, go up by one.
+    pub(crate) fn count_access(&mut self, guard: Option<Value>) {
+        let Some((pc, w, hi, lo, write)) = self.stat_at.take() else { return };
+        if pc != self.pc {
+            return;
+        }
+        let stats = self.stats_uav();
+        let on = match guard {
+            Some(g) => g,
+            None => self.b(true),
+        };
+        let outside = self.cmpc(Pred::UGe, w, self.mems.len() as u32);
+        let data = self.cmpc(Pred::Ne, hi, crate::gpu::recomp::CODE_ADDRESS_HI);
+        let fault = self.land(on, outside);
+        let fault = self.land(fault, data);
+        let h16 = self.shlc(hi, 16);
+        let l16 = self.lshrc(lo, 16);
+        let page = self.or(h16, l16);
+        let _ = self.guarded(fault, &mut |lw| {
+            let k = lw.c(0x9E37_79B1);
+            let mixed = lw.mul(page, k);
+            let slot = lw.lshrc(mixed, 20);
+            let at = lw.shlc(slot, 2);
+            let v = lw.addc(page, 1);
+            lw.s.raw_store(stats, at, &[v]);
+            Ok(())
+        });
+        let lane = self.lane;
+        let first = self.cmpc(Pred::Eq, lane, 0);
+        let sample = self.land(on, first);
+        let _ = self.guarded(sample, &mut |lw| {
+            let w16 = lw.shlc(w, 16);
+            let inside = lw.or(w16, l16);
+            let past = lw.c(STAT_PAGES);
+            let p = lw.sel(outside, past, inside);
+            let p2 = lw.shlc(p, 1);
+            let i = lw.addc(p2, STAT_FAULTS + write as u32);
+            let at = lw.shlc(i, 2);
+            let one = lw.c(1);
+            lw.s.raw_atomic(stats, AtomicOp::Add, at, one);
+            Ok(())
+        });
     }
 
     /// `window_at` of a high dword already computed (`window_read` / `window_write`).

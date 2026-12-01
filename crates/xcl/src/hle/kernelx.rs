@@ -1157,7 +1157,7 @@ const PAGE_GRAPHICS_GPU_ACCESS: u32 = 0x7_F000;
 
 /// `XCL_TRACE_MEM=1`: the title's allocations of 64 KiB or more (the first 60; `XCL_TRACE_MEM=n`:
 /// the first n when n > 1)
-fn trace_mem(what: &str, addr: usize, size: usize, flags: u64, protect: u32, got: usize) {
+fn trace_mem(what: &'static str, addr: usize, size: usize, flags: u64, protect: u32, got: usize) {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     static N: AtomicUsize = AtomicUsize::new(0);
     // the call being traced may have just set the title's last error: reading XCL_TRACE_MEM
@@ -1167,6 +1167,9 @@ fn trace_mem(what: &str, addr: usize, size: usize, flags: u64, protect: u32, got
             Ok(v) => v.parse().ok().filter(|&n| n > 1).unwrap_or(60),
             Err(_) => 0,
         });
+        if size >= 0x1_0000 {
+            crate::hle::d3d12x::shader_mem::allocated(what, got, size);
+        }
         if size >= 0x1_0000 && N.fetch_add(1, Ordering::Relaxed) < limit {
             crate::xlog_info!("mem: {what}({addr:#x}, {size:#x}, flags {flags:#x}, protect {protect:#x}) → {got:#x}");
         }
