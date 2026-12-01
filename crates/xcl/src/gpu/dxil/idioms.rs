@@ -35,7 +35,7 @@ thread_local! {
 
 /// SOPK instructions that read and write what their operands say, no more.
 pub(super) fn plain_sopk(name: &str) -> bool {
-    enabled() && (matches!(name, "S_MOVK_I32" | "S_CMOVK_I32" | "S_ADDK_I32" | "S_MULK_I32") || name.starts_with("S_CMPK_"))
+    enabled() && (matches!(name, "S_MOVK_I32" | "S_CMOVK_I32" | "S_ADDK_I32" | "S_MULK_I32" | "S_VERSION") || name.starts_with("S_CMPK_") || name.starts_with("S_WAITCNT_"))
 }
 
 struct Vote {
@@ -69,7 +69,7 @@ fn written(d: &Decoded) -> u128 {
 fn lane_work(d: &Decoded) -> Option<u128> {
     let n = d.inst.name;
     let ok = match d.enc.name {
-        "ENC_SOPP" => matches!(n, "S_NOP" | "S_WAITCNT" | "S_WAITCNT_VSCNT" | "S_WAITCNT_DEPCTR" | "S_BRANCH") || n.starts_with("S_CBRANCH_"),
+        "ENC_SOPP" => matches!(n, "S_NOP" | "S_WAITCNT" | "S_WAITCNT_DEPCTR" | "S_BRANCH") || n.starts_with("S_CBRANCH_"),
         "ENC_SOP1" | "ENC_SOP2" | "ENC_SOPC" | "ENC_SOPK" => {
             !["MOVREL", "SETPC", "SWAPPC", "RFE", "CALL", "GETREG", "SETREG", "WREXEC", "GPR_IDX", "SETKILL", "SETHALT"].iter().any(|k| n.contains(k))
         }
@@ -507,6 +507,16 @@ mod tests {
         assert!(exchanged(true, &around(sopk("S_CMPK_EQ_I32", 107))));
         assert!(exchanged(true, &around(sopk("S_MOVK_I32", 107))), "half of the pair replaced");
         assert!(exchanged(true, &around(ins("S_GETREG_B32", "ENC_SOPK", &[("SDST", 8), ("SIMM16", 1)]))));
+    }
+
+    #[test]
+    fn a_vote_over_a_wait_stays_in_each_half() {
+        let wait = ins("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]);
+        let mut p = vote_over(cmp("V_CMP_GT_U32", 8), &[vmov(4, 170), wait]);
+        p.push(restore());
+        p.push(first_lane(10));
+        assert!(!exchanged(true, &p));
+        assert!(exchanged(false, &p));
     }
 
     #[test]
