@@ -4577,7 +4577,12 @@ impl Em {
                 self.line(&format!("if ({act}) st_bytes({t}_a, uint4({}, 0u, 0u, 0u), {n}u);", d16_data(&v, half)));
             } else {
                 let v = self.vreg(f("VDST"));
-                self.line(&format!("if ({act}) {v} = {};", d16_merge(&v, &format!("ld_raw({t}_a).x"), n, signed, half)));
+                let hi = self.flat_code_hi(d, false, &t);
+                let raw = match self.code_load(d, &hi) {
+                    ("mem.Load", _) => format!("ld_raw({t}_a).x"),
+                    (load, hi) => format!("{load}_u32({hi}{t}_a)"),
+                };
+                self.line(&format!("if ({act}) {v} = {};", d16_merge(&v, &raw, n, signed, half)));
             }
             return Ok(());
         }
@@ -4602,19 +4607,7 @@ impl Em {
         let t = self.t();
         self.emit_flat_addr(global, op.ends_with("_addtid"), saddr, f("ADDR"), off, 0, store, &t);
         let act = self.act();
-        // (with constant data in the code: `rodata_loader`; with one window the address is the
-        // low dword, and the high dword only tells a code address)
-        let hi = if self.code_loads.get(&d.pc) != Some(&super::code_loads::CodeLoad::Maybe) {
-            String::new()
-        } else if self.opt.mem_windows > 1 {
-            format!("(uint)({t}_ea >> 32), ")
-        } else if (op.ends_with("_addtid") || global) && saddr != 0x7D && saddr != 0x7F {
-            format!("{}, ", self.sreg(saddr + 1))
-        } else if op.ends_with("_addtid") {
-            "0u, ".into()
-        } else {
-            format!("{}, ", self.vreg(f("ADDR") + 1))
-        };
+        let hi = self.flat_code_hi(d, op.ends_with("_addtid"), &t);
         let (load, hi) = self.code_load(d, &hi);
         let mut st = Vec::new();
         for i in 0..count {
@@ -4628,6 +4621,26 @@ impl Em {
         }
         self.line(&format!("if ({act}) {{ {} }}", st.join(" ")));
         Ok(())
+    }
+
+    /// The high dword `code_load` takes for the FLAT / GLOBAL load `d` at `{t}_a`: with constant
+    /// data in the code (`rodata_loader`) and one window the address is the low dword, and the
+    /// high dword only tells a code address.
+    fn flat_code_hi(&mut self, d: &Decoded, addtid: bool, t: &str) -> String {
+        let f = |n: &str| rdna2::field_value(d.enc, &d.words, n).unwrap_or(0);
+        let global = d.enc.name == "ENC_FLAT_GLBL";
+        let saddr = f("SADDR");
+        if self.code_loads.get(&d.pc) != Some(&super::code_loads::CodeLoad::Maybe) {
+            String::new()
+        } else if self.opt.mem_windows > 1 {
+            format!("(uint)({t}_ea >> 32), ")
+        } else if (addtid || global) && saddr != 0x7D && saddr != 0x7F {
+            format!("{}, ", self.sreg(saddr + 1))
+        } else if addtid {
+            "0u, ".into()
+        } else {
+            format!("{}, ", self.vreg(f("ADDR") + 1))
+        }
     }
 
     /// scratch_*: per-lane private memory (`xcl_scratch`); address = SADDR or VADDR + offset.
@@ -6913,7 +6926,7 @@ fn float_minmax_mem(min: bool, x2: bool, a: &str, v: &str, old: &str, t: &str) -
 /// Placeholder where the memory window accessors go (after the `mem` declarations).
 const MEM_ACCESSORS_HERE: &str = "//XCL_MEM_ACCESSORS\n";
 
-/// `Options::rodata`: the program's constant data as an array of the shader, and the dword
+/// `Options::rodata`: the program's constant data as an array of the shader, and the
 /// loads of `s_load` and FLAT / GLOBAL instructions that read it (`code_loads`):
 /// - `xcl_cload*(a)`: the address comes from `s_getpc_b64` on every path – the dwords at code
 ///   address `a` (0 outside the blocks), no memory access;
@@ -6948,6 +6961,11 @@ fn rodata_loader(rodata: &[(u32, Vec<u32>)]) -> String {
         let c = if n.is_empty() { "c".to_string() } else { format!("(bool{n})c") };
         let _ = writeln!(s, "{ty} xcl_gload{n}(uint hi, uint a) {{ {ty} m = mem.Load{n}(a); bool c = xcl_code(hi, a); return select({c}, xcl_cload{n}(a), m); }}");
     }
+    // (sub-dword loads: each dword looked up on its own, as `rodata_loads`: a load from 1 - 3 bytes
+    // before a block takes its upper bytes from the block)
+    let u32_from = |w: &str| format!("uint b = a & ~3u; uint s = (a & 3u) * 8u; uint2 w = {w}; return select(s == 0u, w.x, (w.x >> s) | (w.y << ((32u - s) & 31u)));");
+    let _ = writeln!(s, "uint xcl_cload_u32(uint a) {{ {} }}", u32_from("uint2(xcl_cload(b), xcl_cload(b + 4u))"));
+    let _ = writeln!(s, "uint xcl_gload_u32(uint hi, uint a) {{ {} }}", u32_from("uint2(xcl_gload(hi, b), xcl_gload(hi, b + 4u))"));
     s
 }
 

@@ -511,12 +511,17 @@ impl Lw {
         r
     }
 
-    /// One unaligned dword from byte address `a` (one Load2 across memory windows).
-    fn ld_raw_u32_guarded(&mut self, guard: Option<Value>, a: Value) -> Value {
+    /// One unaligned dword from byte address `a` (one Load2 across memory windows); with `code`
+    /// (the load's pc and high dword) both dwords may come from the program's constant data.
+    fn ld_raw_u32_guarded(&mut self, guard: Option<Value>, a: Value, code: Option<(u64, Value)>) -> Value {
         let b = self.andc(a, !3);
         let s = self.andc(a, 3);
         let s = self.shlc(s, 3);
         let w = self.with_mem_raw_loads(guard, &[(b, 0x3)]);
+        let w = match code {
+            Some((pc, hi)) => self.rodata_loads(pc, hi, b, w),
+            None => w,
+        };
         let k32 = self.c(32);
         let inv = self.sub(k32, s);
         let inv = self.andc(inv, 31);
@@ -1389,7 +1394,7 @@ impl Lw {
                 let nv = self.c(n);
                 return self.guarded(c, &mut |lw| lw.st_bytes(a, [data, z, z, z], nv));
             }
-            let r0 = self.ld_raw_u32_guarded(Some(act), a);
+            let r0 = self.ld_raw_u32_guarded(Some(act), a, None);
             let z = self.c(0);
             let raw = self.sel(ok, r0, z);
             let nv = self.d16_merge(v, raw, n, signed, half);
@@ -1406,7 +1411,7 @@ impl Lw {
                 let nv = self.c(n);
                 return self.guarded(c, &mut |lw| lw.st_bytes(a, [v, z, z, z], nv));
             }
-            let r0 = self.ld_raw_u32_guarded(Some(act), a);
+            let r0 = self.ld_raw_u32_guarded(Some(act), a, None);
             let bits = 8 * n;
             let val = if signed {
                 let x = self.shlc(r0, 32 - bits);
@@ -2129,7 +2134,8 @@ impl Lw {
             }
             let vd = Self::fv(d, "VDST");
             let v = self.vreg(vd);
-            let r0 = self.ld_raw_u32_guarded(Some(act), a);
+            let code = if self.code_loads.contains_key(&d.pc) { Some((d.pc, self.flat_hi(d, false))) } else { None };
+            let r0 = self.ld_raw_u32_guarded(Some(act), a, code);
             let nv = self.d16_merge(v, r0, n, signed, half);
             self.write32(&Dst::V(vd), nv);
             return Ok(());
