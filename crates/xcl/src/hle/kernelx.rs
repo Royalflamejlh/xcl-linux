@@ -1712,19 +1712,27 @@ fn is_current_process(process: HANDLE) -> bool {
 }
 
 pub unsafe extern "system" fn VirtualQuery(address: *const c_void, mbi: *mut mem::MEMORY_BASIC_INFORMATION, len: usize) -> usize {
+    let t = super::vm_stats::start();
     if let Some(n) = query_committed_window(address, mbi, len) {
+        super::vm_stats::title_query(t, address as usize, false, Some(mbi.read_unaligned()));
         return n;
     }
-    mem::TitleVirtualQuery(address, mbi, len)
+    let n = mem::TitleVirtualQuery(address, mbi, len);
+    super::vm_stats::title_query(t, address as usize, true, (n != 0).then(|| mbi.read_unaligned()));
+    n
 }
 
 pub unsafe extern "system" fn VirtualQueryEx(process: HANDLE, address: *const c_void, mbi: *mut mem::MEMORY_BASIC_INFORMATION, len: usize) -> usize {
+    let t = super::vm_stats::start();
     if is_current_process(process) {
         if let Some(n) = query_committed_window(address, mbi, len) {
+            super::vm_stats::title_query(t, address as usize, false, Some(mbi.read_unaligned()));
             return n;
         }
     }
-    mem::TitleVirtualQueryEx(process, address, mbi, len)
+    let n = mem::TitleVirtualQueryEx(process, address, mbi, len);
+    super::vm_stats::title_query(t, address as usize, true, (n != 0).then(|| mbi.read_unaligned()));
+    n
 }
 
 /// The field at +48 of `XMEM_BASIC_INFORMATION` is 16 bytes; callers inspect more than its low
@@ -1754,11 +1762,15 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const 
         return 0;
     }
     let mbi = info as *mut mem::MEMORY_BASIC_INFORMATION;
+    let t = super::vm_stats::start();
     if is_current_process(process) && query_committed_window(address, mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>()).is_some() {
+        super::vm_stats::title_query(t, address as usize, false, Some(mbi.read_unaligned()));
         write_xmem_flags(info, 1 | 2);
         return 1;
     }
-    if mem::TitleVirtualQueryEx(process, address, mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>()) == 0 {
+    let n = mem::TitleVirtualQueryEx(process, address, mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>());
+    super::vm_stats::title_query(t, address as usize, true, (n != 0).then(|| mbi.read_unaligned()));
+    if n == 0 {
         return 0;
     }
     const READABLE: u32 = mem::PAGE_READONLY
@@ -1872,20 +1884,22 @@ pub(crate) fn process_private_bytes() -> u64 {
 
 /// The sum of the MEM_COMMIT + MEM_PRIVATE regions of the address space.
 fn committed_private_bytes() -> u64 {
-    let (mut sum, mut addr) = (0u64, 0usize);
+    let (mut sum, mut addr, t) = (0u64, 0usize, super::vm_stats::start());
     loop {
         let mut m: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         if unsafe { mem::VirtualQuery(addr as *const c_void, &mut m, std::mem::size_of_val(&m)) } == 0 {
-            return sum;
+            break;
         }
         if m.State == mem::MEM_COMMIT && m.Type == mem::MEM_PRIVATE {
             sum += m.RegionSize as u64;
         }
         match (m.BaseAddress as usize).checked_add(m.RegionSize) {
             Some(next) if next > addr => addr = next,
-            _ => return sum,
+            _ => break,
         }
     }
+    super::vm_stats::done(t, super::vm_stats::Kind::CommitSum, addr);
+    sum
 }
 
 pub unsafe extern "system" fn TitleMemoryStatus(buf: *mut TitleMemoryStatusT) -> BOOL {
@@ -2622,10 +2636,12 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
 
 pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _t: u32, _p: u32, arr: *mut usize) -> *mut c_void {
     let _cost = super::api_cost::time(super::api_cost::Call::PhysicalPages);
+    let t = super::vm_stats::start();
     let mut g = AWAY.lock().unwrap();
     let away = g.get_or_insert_with(Away::default);
     let r = map_pages(away, va, n, arr);
     give_back_homes(away);
+    super::vm_stats::done(t, super::vm_stats::Kind::PhysicalPages, n.saturating_mul(PHYS_PAGE));
     r
 }
 
@@ -2796,6 +2812,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
         fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
         return 0;
     }
+    let t = super::vm_stats::start();
     let mut g = AWAY.lock().unwrap();
     let away = g.get_or_insert_with(Away::default);
     // no page array: page 0 (unmap) for every address
@@ -2814,6 +2831,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
     // (a call that failed part way: homes no page went back to)
     away.gone.extend(away.ready.drain());
     give_back_homes(away);
+    super::vm_stats::done(t, super::vm_stats::Kind::PhysicalPages, n.saturating_mul(PHYS_PAGE));
     ok as BOOL
 }
 
