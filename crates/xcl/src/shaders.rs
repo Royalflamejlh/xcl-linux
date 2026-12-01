@@ -3081,8 +3081,13 @@ impl Pipelines {
         let mut loaded = path.as_deref().and_then(driver_cache::load);
         let mut cached = loaded.as_ref().map(driver_cache::LoadedBlob::shared);
         let receipt = self.warm_blobs.as_ref().zip(layout).zip(path.as_deref());
+        let trace = crate::hle::d3d12x::real::pso_trace();
+        let record = record.filter(|_| trace).map_or_else(String::new, |r| format!(", record {r:016x}"));
         if let (Some(((book, layout), path)), Some(blob)) = (receipt, cached.as_ref()) {
             if !pipeline_library::building() && book.contains(&warm_blobs::stamp(path, layout, blob)) {
+                if trace {
+                    crate::xlog_info!("Shader preparation: driver blob of compute PSO {library_name}{record} verified by an earlier pass: not built");
+                }
                 self.verified.fetch_add(1, Ordering::Relaxed);
                 drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
                 return Ok(());
@@ -3152,7 +3157,6 @@ impl Pipelines {
         // (a blob is written where this process may write it: it claimed the pipeline, or the
         // blob there was handed to the driver)
         let persist_path = path.as_deref().filter(|_| _claim.is_some() || cached.is_some());
-        let trace = crate::hle::d3d12x::real::pso_trace();
         let build = build_with_blob(
             cached.as_deref().map(Vec::as_slice),
             persist_path.is_some(),
@@ -3166,7 +3170,6 @@ impl Pipelines {
                     return unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
                 }
                 let supplied = blob.map_or_else(|| "absent".to_string(), |b| format!("{} B supplied", b.len()));
-                let record = record.map_or_else(String::new, |r| format!(", record {r:016x}"));
                 crate::xlog_info!("Shader preparation: driver compile start: compute PSO {library_name}, {} B DXIL{record}, driver blob {supplied}", dxil.len());
                 let started = std::time::Instant::now();
                 let made = unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
@@ -3225,6 +3228,14 @@ impl Pipelines {
                         }
                     }
                 };
+                if trace {
+                    crate::xlog_info!("Shader preparation: driver blob of compute PSO {library_name}: {}", match persistence {
+                        PersistenceOutcome::Saved => "written",
+                        PersistenceOutcome::BlobUnavailable => "not written: the driver gave none",
+                        PersistenceOutcome::Disabled => "not written: no cache folder, or another process's to write",
+                        PersistenceOutcome::WriteFailed => "not written: the write failed",
+                    });
+                }
                 record_fresh_creation(Some(persistence), &self.created, &self.persistence);
                 if matches!(persistence, PersistenceOutcome::BlobUnavailable | PersistenceOutcome::WriteFailed)
                     && !self.persistence_warned.swap(true, Ordering::Relaxed)
