@@ -401,6 +401,10 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   translator's compact form (programs of 20 000 instructions and more) and `XCL_PER_LANE` keep
   only the thread's 65 536 passes in all. `XCL_DISPATCH_LOOP_BUDGET=0` leaves every loop the
   thread's 65 536 passes, as before (to compare).
+- On a GPU with 32-lane waves the direct DXIL translator runs a wave64 compute program folded
+  where it can: each thread runs two of the console's lanes, one 32-lane wave is one console
+  wave, and its halves no longer wait for each other (`docs/wave64-on-wave32.md`). Not run on
+  a graphics card yet. `XCL_WAVE64_FOLD=0` keeps the split form (to compare).
 - With `XCL_DRED=1`, a D3D12 device removal logs GPU breadcrumbs in `xcl.log`.
   XCL examines up to 4,096 command lists and reports up to 64 unfinished lists, starting with
   those on which the GPU completed at least one operation. For each, it names the translated
