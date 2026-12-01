@@ -407,6 +407,8 @@ pub struct Lw {
     pub(super) pending_masks: Vec<(Dst, Value)>,
     /// pixel shaders: compares whose mask needs less than the per-quad form (`recomp::ps_masks`)
     pub ps_masks: std::collections::BTreeMap<u64, crate::gpu::recomp::ps_masks::Form>,
+    /// pixel shaders: `s_cbranch_execz` run through with EXEC 0 (`recomp::ps_masks::flat_skips`)
+    pub flat_skips: std::collections::BTreeSet<u64>,
     /// set when an exchange was needed where it is not supported
     pub exchange_error: Option<String>,
     pub pc: u64,
@@ -1182,6 +1184,7 @@ impl Lw {
                 let z = zero(self, 106);
                 self.lnot(z)
             }
+            "s_cbranch_execz" if self.flat_skips.contains(&d.pc) => self.s.m.i1c(false),
             "s_cbranch_execz" => zero(self, 126),
             "s_cbranch_execnz" => {
                 let z = zero(self, 126);
