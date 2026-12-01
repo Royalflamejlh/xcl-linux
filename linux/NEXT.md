@@ -29,7 +29,7 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
 
 ## Where it stands (RTX 4060 Ti 16 GB and RTX 4070 12 GB, Wine 11.21, NVIDIA 615.71, 2026-11-30)
 
-- It boots and gets into the title, about 2,000 frames in a 12 minute run, at 1 to 5 frames a second. It is not
+- It boots and gets into the title, about 4,300 frames in a 15 minute run, at 3 to 5 frames a second in the world. It is not
   playable. A black ellipse over the middle of one night shot came from one pixel shader on the direct translator:
   32-lane waves whose pixels all took one side of a branch drew the other side's values on NVIDIA (a synthetic
   shader of the same shape shows it: `gpu_direct_ps_waves_that_skip_a_branch_keep_the_other_branch_values`). A pixel
@@ -89,7 +89,15 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   second for 2.3 to 3.6 s of thread time a second. On Windows that function makes one `ReadProcessMemory` for the
   range; under Wine it asks region by region, and with per-level texture pages the regions are small. Then: the
   write-watch reads (0.44 s a second), the sum of the process's commit over the whole address space (0.6 s a
-  walk, 0.25 s a second), the title's physical-page calls (0.18 s a second). Not fixed here yet.
+  walk, 0.25 s a second), the title's physical-page calls (0.18 s a second).
+  **Fixed here (2026-12-01):** the calls came from the check for superseded render targets, which after the first
+  one read each declared descriptor slot of every draw and dispatch (32 bytes at a time, about 41 a bind) through
+  that path. It now copies slots inside a registered view heap directly; under Wine a read of up to 16 resident
+  pages is one working-set question and one read; the memory report reuses its commit sum for 10 s. Same build
+  options, 1 run each, 15 minutes: **3.7 frames a second in the world against 1.2**, frame 4,280 against 2,030;
+  the listed memory call sites together 0.75 s of thread time a second against 1.9. What is left at the top: the
+  write-watch reads and resets (0.37 s a second), working-set questions (0.09), the title's physical-page calls
+  (0.07).
 - **A run without a time limit ended at 1,030 s** (frame 2,150): the GPU stood at 100 % for over 30 s on work
   that did not finish (XCL: "the queue has not reached fence value ... after 5000 ms", three times), nothing was
   presented, and the title's own stall watchdog ended it. No device removal, no NVIDIA message; RAM peaked at
