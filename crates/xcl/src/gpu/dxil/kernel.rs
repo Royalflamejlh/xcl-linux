@@ -88,6 +88,8 @@ pub struct Kernel {
     pub dispatch_chain: Option<std::sync::Arc<DispatchChain>>,
     /// places where the halves of a split wave64 program meet
     pub exchange_sites: u32,
+    /// how a wave64 program runs in 32-lane waves, for the trace
+    pub form: &'static str,
 }
 
 pub use super::module::split::DispatchChain;
@@ -270,7 +272,7 @@ pub fn translate_compute_rodata(code: &[u8], o: KernelOptions, cs: &CsInterface,
 /// to a host lane, no halves to exchange between.
 pub fn translate_folded(code: &[u8], o: KernelOptions, cs: &CsInterface, rodata: &[(u32, Vec<u32>)]) -> Result<Kernel, String> {
     let f = super::fold::fold(code, cs)?;
-    translate_entry_with(&f.code, KernelOptions { wave64: false, split: false, ..o }, Entry::Compute(f.cs), compact_mode(), None, rodata.to_vec(), 0, Some(f.twins))
+    translate_entry_with(&f.code, KernelOptions { wave64: false, split: false, ..o }, Entry::Compute(f.cs), compact_mode(), None, rodata.to_vec(), 0, Some(f.twins)).map(|k| Kernel { form: "folded", ..k })
 }
 
 fn translate_entry(
@@ -982,7 +984,7 @@ impl Lw {
                 return Err(format!("direct DXIL failed validation: {e}\n--- disassembly ---\n{dis}"));
             }
         }
-        Ok(Kernel { dxil: c, static_samplers: self.static_used.iter().map(|&(w, c, _)| (w, c)).collect(), dispatch_chain, exchange_sites: self.exchange_sites })
+        Ok(Kernel { dxil: c, static_samplers: self.static_used.iter().map(|&(w, c, _)| (w, c)).collect(), dispatch_chain, exchange_sites: self.exchange_sites, form: if self.lone { "lone halves" } else if self.split { "split" } else { "whole waves" } })
     }
 }
 

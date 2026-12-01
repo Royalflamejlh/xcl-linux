@@ -1450,6 +1450,13 @@ pub(crate) fn direct_compute(blob: &[u8], sampler_base: u32, windows: u32, split
         None => crate::gpu::dxil::kernel::translate_compute_rodata(code, o, &cs, &rodata)?,
     };
     dump_direct(blob, &k.dxil);
+    if crate::hle::d3d12x::real::pso_trace() {
+        let chain = k.dispatch_chain.as_ref().map_or_else(String::new, |c| format!(", a chain of {} pieces: {:?} B", c.pieces.len(), c.pieces.iter().map(Vec::len).collect::<Vec<_>>()));
+        crate::xlog_info!(
+            "[SHADER] compute {:016x} translated: {}{}, {} B console code, {:?} threads a group, {} B DXIL{chain}, the halves meet at {} places",
+            crate::gpu::shader::fnv64(blob), if wave64 { "wave64, " } else { "wave32, " }, k.form, code.len(), cs.threads, k.dxil.len(), k.exchange_sites
+        );
+    }
     wave_form::translated(blob, split_wave64, "direct DXIL", refused);
     Ok(Compiled { dispatch_chain: k.dispatch_chain, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
 }
