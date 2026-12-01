@@ -6738,7 +6738,7 @@ mod tests {
             };
             let iid = &ID3D12Resource::IID as *const _ as *const windows_sys::core::GUID;
             let mut raw_rt: *mut c_void = std::ptr::null_mut();
-            let hr = place(dev.as_raw(), va, &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, std::ptr::null(), Some(bytes), iid, &mut raw_rt);
+            let hr = place(dev.as_raw(), va, &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, std::ptr::null(), Some(bytes), None, iid, &mut raw_rt);
             assert!(hr.is_some_and(|h| h >= 0) && !raw_rt.is_null(), "place render target failed: {hr:?}");
             let rt = ID3D12Resource::from_raw(raw_rt);
             assert!(has_live_page(dev.as_raw() as usize, va), "GPU-owned target should populate live pages");

@@ -441,10 +441,23 @@ mod translated {
 
     pub(super) fn file_for(dir: &Path, ident: u64, blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split: bool, rt32_mask: u8) -> PathBuf {
         let suffix = if rt32_mask != 0 { format!("_rt32_{rt32_mask:02x}") } else { String::new() };
+        let exports = exports_mode(stage, crate::gpu::xbox::ps_exports_patched());
         dir.join("translated")
             .join("v2")
             .join(format!("{ident:016x}"))
-            .join(format!("{:016x}_{stage:?}_{sampler_base}_{windows}_{}{suffix}.bin", crate::gpu::shader::fnv64(blob), split as u8))
+            .join(format!("{:016x}_{stage:?}_{sampler_base}_{windows}_{}{exports}{suffix}.bin", crate::gpu::shader::fnv64(blob), split as u8))
+    }
+
+    /// A pixel shader's translation depends on `XCL_PS_EXPORT_PATCH` (`xbox::ps_exports_patched`),
+    /// which neither its bytes nor the translator's identity record: its entry names the mode, so
+    /// a warm cache does not hand one mode's translation to the other. Older pixel entries do not
+    /// say which mode made them and are not read. (From andrewDoing's review of #3209.)
+    pub(super) fn exports_mode(stage: Stage, patched: bool) -> &'static str {
+        match stage {
+            Stage::Pixel if patched => "_exports_patched",
+            Stage::Pixel => "_exports_stored",
+            _ => "",
+        }
     }
 
     fn header(ident: u64, blob: &[u8]) -> Vec<u8> {
@@ -2376,6 +2389,13 @@ mod shader_cache_tests {
         ];
         assert_eq!(paths.iter().collect::<std::collections::HashSet<_>>().len(), paths.len());
         assert!(base.starts_with(dir.join("translated").join("v2").join("000000000000002a")));
+        // a pixel shader's entry names its export mode (`XCL_PS_EXPORT_PATCH`); other stages' do not
+        assert_ne!(translated::exports_mode(Stage::Pixel, true), translated::exports_mode(Stage::Pixel, false));
+        assert_eq!(translated::exports_mode(Stage::Vertex, true), "");
+        assert_eq!(translated::exports_mode(Stage::Compute, false), "");
+        let pixel = translated::file(&dir, 42, b"console", Stage::Pixel, 3, 2, false);
+        let mode = translated::exports_mode(Stage::Pixel, crate::gpu::xbox::ps_exports_patched());
+        assert!(pixel.to_string_lossy().ends_with(&format!("{mode}.bin")), "{}", pixel.display());
     }
 
     /// A translation on disk comes back for the same bytes and semantic identity only: other

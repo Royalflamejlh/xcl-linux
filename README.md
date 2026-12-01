@@ -602,6 +602,10 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
 - With `XCL_PIX=1`, those pipeline binds are also D3D12 marker operations whose text contains
   the same console shader hashes, so a PIX GPU capture can be matched to XCL shader dumps.
   This marker path uses D3D12 directly and does not require WinPixEventRuntime.
+- Pixel shaders get the render-target export patches the console applies at pipeline creation:
+  every target exports 32 bits a channel, and the PC target converts. Without them a 32-bit target
+  (a packed `R32_UINT` lighting target) got the FP16 conversion of its values. `XCL_PS_EXPORT_PATCH=0`
+  keeps the exports as stored.
 - `XCL_TEXTURE_LEVEL_PAGES=1` gives sampled title textures backing as their mip levels stream in.
   Zero-filled mip uploads in a batch share one staging span and still clear any mapped tiles.
 - Reserved sampled textures are recycled for reuse (at most 512 idle per device, matched by exact description and uniform state, with tiles unmapped while parked); `XCL_RESERVED_POOL=0` turns this off.
