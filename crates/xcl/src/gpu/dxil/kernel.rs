@@ -347,7 +347,8 @@ pub fn translate_compute_rodata(code: &[u8], o: KernelOptions, cs: &CsInterface,
             }
         }
         let lone = Cfg::build(code).is_ok_and(|cfg| lone_halves(&Entry::Compute(cs.clone()), &cfg.insts));
-        if !lone && super::fold::enabled() {
+        // a partial wave: the folded LDS program is wrong on the card there (40 and 96 threads)
+        if !lone && super::fold::enabled() && cs.threads.iter().product::<u32>() % 64 == 0 {
             match translate_folded(code, o, cs, rodata) {
                 Ok(k) => return Ok(k),
                 Err(e) => crate::xlog_info!("[SHADER] wave64 fold: {} – the lane loop or the split form", e.lines().next().unwrap_or("")),
@@ -515,7 +516,8 @@ fn translate_on_this_thread(
     let mut lw = Lw::new_with_slot(&cfg.insts, &leaders, o, &entry, masks.words, lone);
     lw.whole_live.extend(masks.demand);
     lw.mask_batch_end = masks.batch_end;
-    lw.uniform_reads = masks.uniform_reads;
+    // wrong on the card for a group of 32 threads: tests only until that is found
+    lw.uniform_reads = if cfg!(test) { masks.uniform_reads } else { Default::default() };
     lw.waterfall_ssamp = waterfall_ssamp;
     // In non-kernel entries, constant data after the program is only reachable via `s_getpc_b64`
     // (which supplies `CODE_ADDRESS_HI`). Without `s_getpc_b64`, probing every loaded dword against
