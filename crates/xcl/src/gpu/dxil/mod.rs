@@ -18,6 +18,7 @@ pub mod cfg;
 mod compact;
 pub mod container;
 pub mod coverage;
+mod fold;
 pub mod graphics;
 pub mod kernel;
 mod lane_spill;
