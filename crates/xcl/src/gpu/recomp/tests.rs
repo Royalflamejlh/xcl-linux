@@ -4011,6 +4011,132 @@ fn gpu_static_sampler_word_from_s_brev() {
     }
 }
 
+/// A wave64 pixel shader in the shape the console's compiler gives an if / else on a per-pixel
+/// test: pixels inside a disc point-sample a texture in the first block, the others sample it
+/// again in the second with `second`, and each block is skipped by `s_cbranch_execz` when none
+/// of the wave's pixels takes it. A wave whose pixels are all inside skips the second block.
+fn disc_branches_ps_code(size: f32, radius: f32, second: &'static str) -> Vec<u8> {
+    let inside = [
+        ins("IMAGE_SAMPLE_LZ", "ENC_MIMG", &[("VDATA", 11), ("VADDR", 15), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)], None),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", V + 11)], None),
+    ]
+    .concat();
+    let taken = [
+        ins("V_ADD_F32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 255), ("VSRC1", 7)], Some(f(2.0))),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", V + 8)], None),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 13), ("SRC0", V + 9)], None),
+    ]
+    .concat();
+    let outside = [
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 128)], None),
+        ins(second, "ENC_MIMG", &[("VDATA", 7), ("VADDR", 15), ("SRSRC", 4), ("SSAMP", 8), ("DMASK", 0xF), ("DIM", 1)], None),
+        ins("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)], None),
+        ins("S_CSELECT_B64", "ENC_SOP2", &[("SDST", 6), ("SSRC0", 126), ("SSRC1", 128)], None),
+        ins("S_ANDN2_B64", "ENC_SOP2", &[("SDST", 106), ("SSRC0", 126), ("SSRC1", 6)], None),
+        ins("S_CBRANCH_VCCNZ", "ENC_SOPP", &[("SIMM16", taken.len() as u64 / 4)], None),
+        taken,
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 14), ("SRC0", 240)], None),
+    ]
+    .concat();
+    let skip = |block: &[u8]| ins("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", block.len() as u64 / 4)], None);
+    [
+        ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 28), ("SSRC0", 126)], None),
+        ins("S_WQM_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)], None),
+        ins("V_MUL_F32", "ENC_VOP2", &[("VDST", 15), ("SRC0", 255), ("VSRC1", 2)], Some(f(1.0 / size))),
+        ins("V_MUL_F32", "ENC_VOP2", &[("VDST", 16), ("SRC0", 255), ("VSRC1", 3)], Some(f(1.0 / size))),
+        ins("V_SUBREV_F32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 255), ("VSRC1", 2)], Some(f(size / 2.0))),
+        ins("V_SUBREV_F32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 255), ("VSRC1", 3)], Some(f(size / 2.0))),
+        ins("V_MUL_F32", "ENC_VOP2", &[("VDST", 6), ("SRC0", V + 4), ("VSRC1", 4)], None),
+        ins("V_FMAC_F32", "ENC_VOP2", &[("VDST", 6), ("SRC0", V + 5), ("VSRC1", 5)], None),
+        ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 20), ("SSRC0", 126)], None),
+        ins("V_CMPX_GT_F32", "ENC_VOPC", &[("SRC0", 255), ("VSRC1", 6)], Some(f(radius * radius))),
+        skip(&inside),
+        inside.clone(),
+        ins("S_ANDN2_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 20), ("SSRC1", 126)], None),
+        skip(&outside),
+        outside.clone(),
+        ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 20)], None),
+        ins("S_AND_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 28)], None),
+        ins("V_CVT_PKRTZ_F16_F32", "ENC_VOP2", &[("VDST", 2), ("SRC0", V + 1), ("VSRC1", 12)], None),
+        ins("V_CVT_PKRTZ_F16_F32", "ENC_VOP2", &[("VDST", 3), ("SRC0", V + 13), ("VSRC1", 14)], None),
+        ins("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("COMPR", 1), ("VSRC0", 2), ("VSRC1", 3), ("DONE", 1), ("VM", 1)], None),
+        ins("S_ENDPGM", "ENC_SOPP", &[], None),
+    ]
+    .concat()
+}
+
+#[test]
+fn gpu_direct_ps_waves_that_skip_a_branch_keep_the_other_branch_values() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_SAMPLE_DESC};
+    let (size, radius) = (64usize, 20.0f32);
+    let forms: Vec<_> = ["IMAGE_SAMPLE", "IMAGE_SAMPLE_LZ"]
+        .into_iter()
+        .map(|second| {
+            let ps = crate::gpu::dxil::kernel::translate_pixel(
+                &disc_branches_ps_code(size as f32, radius, second),
+                crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 },
+                &draw_psi(),
+            )
+            .unwrap();
+            crate::gpu::dxil::validate::validate(&ps.dxil).unwrap();
+            (second, ps)
+        })
+        .collect();
+    if !gpu_ready() {
+        return;
+    }
+    let vs = translate(&draw_passthrough_vs(), &runner::options(Mode::Vertex(draw_vsi()))).unwrap();
+    let vs = super::dxc::compile(&vs.hlsl, "main", "vs_6_6", &[]).unwrap();
+    let res = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: size as u64,
+        Height: size as u32,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let mut srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    srv.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() };
+    let texel = |x: usize, y: usize| [x as f32, y as f32, 0.25, 1.0];
+    let data: Vec<u8> = (0..size * size).flat_map(|i| texel(i % size, i / size)).flat_map(f32::to_le_bytes).collect();
+    let vertices: Vec<f32> = [[-1.0f32, -1.0], [-1.0, 3.0], [3.0, -1.0]].iter().flat_map(|p| [p[0], p[1], 0.0, 0.0, 0.0, 0.0]).collect();
+    let layout = [
+        runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 },
+        runner::VertexElement { semantic: "COLOR", index: 0, format: DXGI_FORMAT_R32G32B32A32_FLOAT, offset: 8 },
+    ];
+    let (point, wrap) = ([2 | 2 << 3 | 2 << 6, 0x00FF_F000u32, 0, 0], [0, 0x00FF_F000u32, 0, 1]);
+    let mut sgprs = vec![0; 36];
+    sgprs[0] = 1;
+    sgprs[16..24].copy_from_slice(&tsharp(0, 77, 9));
+    sgprs[24..28].copy_from_slice(&point);
+    sgprs[32..36].copy_from_slice(&wrap);
+    let samplers = [crate::gpu::desc::sampler_d3d12(&point, false), crate::gpu::desc::sampler_d3d12(&wrap, false)];
+    let c = size as f32 / 2.0;
+    for (second, ps) in &forms {
+        let texture = runner::ViewTexture { res, srv, data: data.clone(), row_bytes: size * 16 };
+        let pixels = runner::draw_views(&vs, &ps.dxil, &layout, &vertices, 24, &sgprs, &[], &[texture], &samplers, size as u32, [-1.0; 4]).unwrap();
+        let bad: Vec<(usize, usize, [f32; 4])> = (0..size * size)
+            .filter(|&i| {
+                let (x, y) = (i % size, i / size);
+                let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
+                let [r, g, b, _] = texel(x, y);
+                let want = if dx * dx + dy * dy < radius * radius { [r, g, b, 1.0] } else { [r + 2.0, g, b, 0.5] };
+                pixels[i] != want
+            })
+            .map(|i| (i % size, i / size, pixels[i]))
+            .collect();
+        assert!(bad.is_empty(), "{second}: {} pixels hold another branch's values, first {:?}", bad.len(), &bad[..bad.len().min(8)]);
+    }
+}
+
 #[test]
 fn gpu_images_a16_d16() {
     if !gpu_ready() {
