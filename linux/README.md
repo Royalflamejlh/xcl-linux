@@ -5,7 +5,8 @@ The aim is to run on stock vkd3d-proton: `master` `71cae091` (2026-11-25) with i
 patch, and the next release once it ships. Every fix goes in XCL, nothing in the layers. It moves as pull requests merge or new ones help. Measured on NVIDIA (RTX 4060 Ti 16 GB, driver
 615.71.09); AMD / RADV not tested.
 
-Updated 2026-11-29.
+Updated 2026-11-30: a fix for the driver blobs of vkd3d-proton's `pipeline_library_app_cache` (#3556), what to set on
+NVIDIA and why ("NVIDIA: the driver's cache"), and two tools ("What is sent to the driver").
 
 ## What it is
 
@@ -56,6 +57,7 @@ that may read the code's constant data (`code_loads`) keeps the window path and 
 | (ours) | `c49ab7c9` | compute programs with scratch get direct DXIL again past `main`'s DispatchX prologue (offered on #3154) |
 | #3506 (ours) | `157fd72c` | the launch pass's workers list the cache folder once for old receipts: under Wine each of 529 missing names listed its 145,872 files (about 80 s before the first record) |
 | #3507 (ours) | `8244a3ba` | the driver blob cache answers a missing name from a listing kept in memory: under Wine each missing `gfx-*.pso` listed the folder's 79,155 files (84 s of `getdents64` in 20 s of the title, 0.04 s with it) |
+| #3556 (ours, draft) | `9548353d` | under Wine a pipeline loaded from its driver blob keeps that blob: with `VKD3D_CONFIG=pipeline_library_app_cache` the offline pass wrote a 112-byte blob over each full one it loaded (145 of 145 on a slice), and the pass after that compiled them all again |
 | #3092 | `d40a1540` | a 2 MiB grain for allocator page size two (cherry-picked from its `nvidia-dev` branch, with `nvidia-dev`'s `Uma::block_len` for its test) |
 | #1520 | `6159773d` | test only: four list_x barrier tests stop leaking imported heap resource references (a RADV suite poison) |
 
@@ -79,6 +81,67 @@ Each one is being replaced by a change in XCL:
 the launch pass `main` runs by default since #2555; the runs below had none.
 Warm the driver's shader cache first (an offline `xcl shaders --precompile --only cs --pipelines` pass): on a
 cold cache the title spends minutes with no picture while the driver builds pipelines.
+
+## NVIDIA: the driver's cache
+
+Measured on 2026-11-30 with driver 615.71.09 (RTX 4070 12 GB and RTX 4060 Ti 16 GB). The title runs below were made
+on a newer test tree of ours with a patched vkd3d-proton, not on this branch. A "slice" is the offline pass over
+1/64 of the title's compute programs (`XCL_PRECOMPILE_SLICE=0/64`). A "large" compile is one XCL logs a `driver compile finish` line for.
+
+**What the driver does**
+
+- It keeps one disk-cache file per process, and a process reads only its own. With `linux/pcache` (below): an entry
+  in one process's file was not found by a process holding another file (10.1 s again), and was found by the next
+  process running alone (4 ms); 1 run each. The launch pass builds in worker processes (16 here), so the title finds
+  almost none of their driver work.
+- Pipeline cache data handed over by the application is reused by another process (10.1 s, then 4 ms; 1 run), as long
+  as the pipeline layout is the same: one more unused binding and it compiled again (10.0 s; 1 run).
+
+**What to set**
+
+- **`XCL_PREPARE=0`**, unless the blobs below are on. Two title runs from an empty driver cache with the launch pass
+  and two without it: large compiles that took under 0.3 s in the title were 25 % then 83 % with the pass
+  and 26 % then 80 % without, and the driver's cache was 2.9–3.5 GB against 0.3 GB. The pass cost its time and
+  bought nothing the title used.
+- **One driver cache folder per build** (`__GL_SHADER_DISK_CACHE_PATH`). The same build had 90 % of its large
+  compiles under 0.3 s in one run and 38 % in a later one (1 run each), after other builds had filled the same
+  folder to 18.7 of its 20 GB. That they pushed its entries out is our reading.
+- **`VKD3D_CONFIG=pipeline_library_app_cache,no_descriptor_heap`** (beside `ignore_shared_fence`) to carry builds
+  from the launch pass to the title in XCL's own driver blobs. With `pipeline_library_app_cache` vkd3d-proton's
+  blobs hold the SPIR-V and the driver's cache data; without it they are 112 bytes. With its descriptor-heap path,
+  the default here, 24 of 112 compute pipelines of a slice that took over 1 s were not reused from their blobs in a
+  new process, the same ones on each of 3 loads; with `no_descriptor_heap` all 114 were (446 s in the driver, then
+  1.7 s; 1 pair of passes). In the title, large compute compiles with a blob supplied took under 0.3 s in 173 of 176
+  and 178 of 181 (2 runs), against 63 of 116 with the heap path (1 run). It needs the fix above (#3556), or the
+  next pass that loads the blobs stores short ones over them. Not confirmed: why the heap path fails (the pipeline
+  embeds its static samplers, one with a pointer in it; that the driver's key takes the pointer in is our reading),
+  and what `no_descriptor_heap` costs when drawing. Mesh and graphics pipelines mostly had no blob in those runs.
+- **`VKD3D_SWAPCHAIN_PRESENT_MODE=MAILBOX`** (or `FIFO`) against tearing. XCL presents with sync interval 0
+  (`present.rs`, `Present(0, 0)`), and vkd3d-proton then picks the immediate mode where the desktop offers it. Read
+  from the code; not confirmed on a screen.
+
+**Where it stops.** None of this gets the title further yet. A run with a cold driver cache skips draws and ends on
+the title's watchdog; with the cache warm from the title's own earlier runs, 3 of 3 runs ended in an NVIDIA Xid 109
+(GPU hang) at frames 1,430–1,730.
+
+### What is sent to the driver
+
+Two small tools for questions like "why was this pipeline compiled again":
+
+- `linux/build-vkdump.sh` builds LunarG's API dump layer into `.vkdump/` (not into the system), at the tag that
+  matches the Vulkan headers installed. `linux/vkdump OUT.txt -- COMMAND` then writes every Vulkan call of a command
+  with its arguments; `--calls OUT.txt` keeps sampler, layout and pipeline creation, `--diff A.txt B.txt` compares
+  two runs. Use it on something small, such as a slice: a title run writes gigabytes. Checked on a native program;
+  not yet under Wine.
+- `linux/pcache/` is one generated compute shader the driver takes about 10 s over, and a program that times its
+  creation with a pipeline cache saved by another process, without one, or with another layout:
+
+```
+python3 linux/pcache/gen.py 2000 > s.comp && glslangValidator -V -S comp -o s.spv s.comp
+cc -O1 -o pc linux/pcache/pc.c -lvulkan
+__GL_SHADER_DISK_CACHE=0 ./pc save s.spv c.bin      # cold: about 10 s
+__GL_SHADER_DISK_CACHE=0 ./pc load s.spv c.bin      # a new process with that cache: milliseconds
+```
 
 ## How far it gets
 
