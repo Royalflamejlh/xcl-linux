@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""What one run of XCL did with its shaders and pipelines, from the lines XCL_PSO_TRACE=1 writes.
+
+  linux/psotrace <xcl.log | console output>      the summary below
+  linux/psotrace <log> --slowest 20               more of the slowest driver compiles
+
+It prints, from one log (XCL's logs/xcl.log, or the console output it echoes):
+
+  translated       records translated, by form (the direct translator's forms, HLSL), with their DXIL
+                   sizes (median, 90th, 99th percentile, largest); records taken from the translated cache
+  driver compiles  pipelines handed to the driver, by kind, with their milliseconds; the slowest ones
+  unfinished       a driver compile or a DXC compile that started and has no finish: what the driver
+                   or DXC was still on when the log ended (a pipeline the run stood on, or one cut off)
+  refused          pipelines the driver refused
+  driver blobs     blobs handed over and used, new blobs, blobs written, pipeline library hits
+
+linux/README.md, "Following a shader through the log", describes every line. A worker of the launch pass
+is named by its number ("w3"), the process that writes the log by "-". Python 3.12 or newer, standard
+library only; its test: python3 -m unittest discover -s linux -p "test_*.py".
+"""
+import argparse
+import collections
+import re
+import sys
+
+STAMP = re.compile(r"^\[\s*([\d.]+)\]\[\s*\d+\]\[\w+\s*\] ")
+WORKER = re.compile(r"^Shader preparation: worker (\d+): ")
+TRANSLATED = re.compile(r"^\[SHADER\] (\w+) ([0-9a-f]{16}) translated: (.*)")
+FROM_CACHE = re.compile(r"^\[SHADER\] (\w+) ([0-9a-f]{16}) from the translated cache: (\d+) B DXIL")
+NOT_CACHED = re.compile(r"^\[SHADER\] (\w+) ([0-9a-f]{16}) not in the translated cache: (.*)")
+TO_DXC = re.compile(r"^\[SHADER\] (\w+) ([0-9a-f]{16}) to DXC: (\d+) B HLSL")
+DXC_FAILED = re.compile(r"^\[SHADER\] (\w+) ([0-9a-f]{16}): DXC failed")
+TITLE_START = re.compile(r"^D3D12\.X: driver compile start #(\d+): (.+?) PSO, (\d+) B DXIL(?:, record ([0-9a-f]{16}))?(?:, driver blob (supplied|absent))?")
+TITLE_FINISH = re.compile(r"^D3D12\.X: driver compile finish #(\d+): (.+?) PSO, (\d+) B DXIL, (\d+) ms")
+PASS_START = re.compile(r"^driver compile start: (\w+) PSO (\S+), (\d+) B DXIL(?:, record ([0-9a-f]{16}))?, driver blob (absent|\d+ B supplied)")
+PASS_FINISH = re.compile(r"^driver compile finish: (\w+) PSO (\S+), (\d+) B DXIL(?:, record ([0-9a-f]{16}))?, (\d+) ms, (made|refused.*)")
+GAVE = re.compile(r"^driver gave back for \w+ PSO (\S+): (.*)")
+WRITTEN = re.compile(r"^(?:D3D12\.X: driver blob written: (\d+) B|driver blob of \w+ PSO \S+: written)")
+LIBRARY = re.compile(r"^(?:D3D12\.X: )?pipeline library had (\w+) PSO")
+REFUSED = re.compile(r"^D3D12\.X: the driver refused (?:the|a dispatch chain's) compute PSO of record ([0-9a-f]{16}) \((\d+) B DXIL")
+
+
+def split(line):
+    """(seconds or None, worker or None, the line without its stamp and worker) of one log line."""
+    t = None
+    m = STAMP.match(line)
+    if m:
+        t, line = float(m.group(1)), line[m.end():]
+    elif line.startswith("xcl: "):
+        line = line[5:]
+    worker = None
+    m = WORKER.match(line)
+    if m:
+        worker, line = int(m.group(1)), line[m.end():]
+    if line.startswith("Shader preparation: "):
+        line = line[len("Shader preparation: "):]
+    return t, worker, line.rstrip("\n")
+
+
+def form_of(rest):
+    """The form a "translated:" line names: the direct translator's (the field after the wave size) or HLSL."""
+    fields = rest.split(", ")
+    return "HLSL" if fields[0] == "HLSL" else fields[1]
+
+
+def read(lines):
+    """Everything the summary needs, from the log's lines."""
+    r = {
+        "forms": collections.defaultdict(list), "cached": 0, "misses": collections.Counter(),
+        "compiles": [], "open": {}, "dxc": {}, "refused": [], "gave": collections.Counter(),
+        "blobs": collections.Counter(), "written": 0, "library": collections.Counter(),
+    }
+    for raw in lines:
+        t, w, line = split(raw)
+        who = "-" if w is None else f"w{w}"
+        if m := TRANSLATED.match(line):
+            r["forms"][(m.group(1), form_of(m.group(3)))].append(int(re.search(r"(\d+) B DXIL", m.group(3)).group(1)))
+            r["dxc"].pop((who, m.group(2)), None)
+        elif FROM_CACHE.match(line):
+            r["cached"] += 1
+        elif m := NOT_CACHED.match(line):
+            r["misses"][m.group(3).split(":")[0]] += 1
+        elif m := TO_DXC.match(line):
+            r["dxc"][(who, m.group(2))] = (t, m.group(1), int(m.group(3)))
+        elif m := DXC_FAILED.match(line):
+            r["dxc"].pop((who, m.group(2)), None)
+        elif m := TITLE_START.match(line):
+            r["open"][(who, "#" + m.group(1))] = (t, m.group(2), int(m.group(3)), m.group(4), m.group(5) or "absent")
+            r["blobs"]["supplied" if m.group(5) == "supplied" else "absent"] += 1
+            if m.group(2).endswith("retry"):
+                r["refused"].append((who, m.group(4), int(m.group(3)), "the blob handed over (compiled again)"))
+        elif m := TITLE_FINISH.match(line):
+            start = r["open"].pop((who, "#" + m.group(1)), None)
+            r["compiles"].append((int(m.group(4)), m.group(2), int(m.group(3)), start[3] if start else None, who, "#" + m.group(1)))
+        elif m := PASS_START.match(line):
+            supplied = m.group(5) != "absent"
+            r["open"][(who, m.group(2))] = (t, m.group(1), int(m.group(3)), m.group(4), "supplied" if supplied else "absent")
+            r["blobs"]["supplied" if supplied else "absent"] += 1
+        elif m := PASS_FINISH.match(line):
+            r["open"].pop((who, m.group(2)), None)
+            r["compiles"].append((int(m.group(5)), m.group(1), int(m.group(3)), m.group(4), who, m.group(2)))
+            if m.group(6) != "made":
+                r["refused"].append((who, m.group(4), int(m.group(3)), m.group(6)))
+        elif m := GAVE.match(line):
+            r["gave"][re.sub(r"\d+ B", "N B", m.group(2))] += 1
+        elif WRITTEN.match(line):
+            r["written"] += 1
+        elif m := LIBRARY.match(line):
+            r["library"][m.group(1)] += 1
+        elif m := REFUSED.match(line):
+            r["refused"].append(("-", m.group(1), int(m.group(2)), "its dispatches skipped"))
+    return r
+
+
+def pct(values, p):
+    """The `p`th percentile of `values` (nearest rank)."""
+    s = sorted(values)
+    return s[max(0, -(-len(s) * p // 100) - 1)]
+
+
+def spread(values):
+    return f"{pct(values, 50):>9,} {pct(values, 90):>9,} {pct(values, 99):>9,} {max(values):>10,}"
+
+
+def report(r, slowest, out=sys.stdout):
+    p = lambda *a: print(*a, file=out)
+    p("translated (records; DXIL bytes: median, 90th, 99th percentile, largest)")
+    for (stage, form), sizes in sorted(r["forms"].items(), key=lambda kv: -len(kv[1])):
+        p(f"  {stage:<9} {form:<12} {len(sizes):>7,}  {spread(sizes)}")
+    if not r["forms"]:
+        p("  none: no \"translated:\" lines (XCL_PSO_TRACE=1 not set, or everything came from the translated cache)")
+    p(f"  from the translated cache: {r['cached']:,}" + "".join(f"; not in it, {k}: {v:,}" for k, v in r["misses"].most_common()))
+    p()
+    p("driver compiles (pipelines; ms: median, 90th, 99th percentile, longest)")
+    kinds = collections.defaultdict(list)
+    for c in r["compiles"]:
+        kinds[c[1]].append(c[0])
+    for kind, ms in sorted(kinds.items(), key=lambda kv: -len(kv[1])):
+        p(f"  {kind:<20} {len(ms):>7,}  {spread(ms)}")
+    if r["compiles"]:
+        p(f"  the slowest {min(slowest, len(r['compiles']))}:")
+        for ms, kind, size, record, who, name in sorted(r["compiles"], reverse=True)[:slowest]:
+            p(f"    {ms:>9,} ms  {kind:<16} {size:>10,} B DXIL  record {record or '-':<16}  {who:<4} {name}")
+    p()
+    p(f"unfinished: {len(r['open'])} driver compiles, {len(r['dxc'])} DXC compiles")
+    for (who, name), (t, kind, size, record, blob) in sorted(r["open"].items(), key=lambda kv: kv[1][0] or 0):
+        since = f"since {t:,.1f} s" if t is not None else ""
+        p(f"  driver  {kind:<16} {size:>10,} B DXIL  record {record or '-':<16}  blob {blob:<8} {who:<4} {name} {since}")
+    for (who, record), (t, stage, hlsl) in r["dxc"].items():
+        since = f"since {t:,.1f} s" if t is not None else ""
+        p(f"  DXC     {stage:<16} {hlsl:>10,} B HLSL  record {record:<16}  {who:<4} {since}")
+    p()
+    p(f"refused: {len(r['refused'])}")
+    for who, record, size, what in r["refused"][:20]:
+        p(f"  {size:>10,} B DXIL  record {record or '-':<16}  {who:<4} {what}")
+    p()
+    b = r["blobs"]
+    p(f"driver blobs: handed over {b['supplied']:,}, none to hand over {b['absent']:,}; written {r['written']:,}; "
+      f"pipeline library hits {sum(r['library'].values()):,}")
+    for what, n in r["gave"].most_common():
+        p(f"  the driver gave back {what}: {n:,}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("log")
+    ap.add_argument("--slowest", type=int, default=10)
+    a = ap.parse_args()
+    with open(a.log, errors="replace") as f:
+        report(read(f), a.slowest)
+
+
+if __name__ == "__main__":
+    main()
