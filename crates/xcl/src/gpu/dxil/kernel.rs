@@ -109,7 +109,7 @@ pub fn compact_mode() -> Option<bool> {
     }
 }
 
-/// Non-default `XCL_DIRECT_COMPACT_NEST`, `XCL_WAVE64_IDIOMS=0` and `XCL_WAVE64_LANE_LOOP` cache tags for the translated cache identity.
+/// Non-default `XCL_DIRECT_COMPACT_NEST`, `XCL_WAVE64_IDIOMS=0` and a set `XCL_WAVE64_LANE_LOOP` as cache tags for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
     let tags = [
         super::compact::nest_mode().cache_tag(),

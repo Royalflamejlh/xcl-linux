@@ -23,28 +23,29 @@ use super::reload::VAR_RELOAD;
 use crate::gpu::rdna2::{self, Decoded};
 use crate::gpu::recomp::CsInterface;
 
-/// A split program of at most this many code dwords takes the lane loop by default.
+/// A split program of at most this many code dwords takes the lane loop with `XCL_WAVE64_LANE_LOOP=1`.
 pub const MAX_WORDS: usize = 512;
 
-/// `XCL_WAVE64_LANE_LOOP`: `1` every wave64 compute program the form takes, `0` none.
+/// `XCL_WAVE64_LANE_LOOP`: unset none, `1` the programs of at most `MAX_WORDS`, `all` (true) every one
+/// the form takes.
 pub fn mode() -> Option<bool> {
     static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("XCL_WAVE64_LANE_LOOP").as_deref().map(str::trim) {
-        Ok("1") => Some(true),
-        Ok("0") => Some(false),
+        Ok("all") => Some(true),
+        Ok("1") => Some(false),
         _ => None,
     })
 }
 
-/// A non-default `XCL_WAVE64_LANE_LOOP`, for the translated cache's identity.
+/// A set `XCL_WAVE64_LANE_LOOP`, for the translated cache's identity.
 pub fn cache_tag() -> Option<String> {
-    mode().map(|on| format!("xcl-wave64-lane-loop-{}", on as u8))
+    mode().map(|all| format!("xcl-wave64-lane-loop-{}", if all { "all" } else { "1" }))
 }
 
-/// The lane loop of a split wave64 compute program that is to have one (`mode`, else its size)
-/// and that the form takes. None: the split form.
+/// The lane loop of a split wave64 compute program that is to have one (`mode`: every program,
+/// or by its size) and that the form takes. None: the split form.
 pub fn choose(code: &[u8], o: KernelOptions, cs: &CsInterface, rodata: &[(u32, Vec<u32>)], mode: Option<bool>) -> Option<Kernel> {
-    if !(o.wave64 && o.split) || !mode.unwrap_or(code.len() / 4 <= MAX_WORDS) {
+    if !(o.wave64 && o.split) || !mode.is_some_and(|all| all || code.len() / 4 <= MAX_WORDS) {
         return None;
     }
     match translate(code, o, cs, rodata) {
@@ -683,12 +684,12 @@ mod tests {
     #[test]
     fn lane_loop_is_chosen_by_size_and_refusals_keep_the_split_form() {
         let small = wave_ops();
-        assert!(choose(&small, SPLIT, &cs([64, 1, 1]), &[], None).is_some());
-        assert!(choose(&small, SPLIT, &cs([64, 1, 1]), &[], Some(false)).is_none());
+        assert!(choose(&small, SPLIT, &cs([64, 1, 1]), &[], Some(false)).is_some());
+        assert!(choose(&small, SPLIT, &cs([64, 1, 1]), &[], None).is_none());
         assert!(choose(&small, KernelOptions { split: false, ..SPLIT }, &cs([64, 1, 1]), &[], Some(true)).is_none());
         let filler: &[(&str, &str, &[(&str, u64)])] = &[("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 129), ("VSRC1", 6)])];
         let large = prog(&filler.repeat(MAX_WORDS));
-        assert!(choose(&large, SPLIT, &cs([64, 1, 1]), &[], None).is_none());
+        assert!(choose(&large, SPLIT, &cs([64, 1, 1]), &[], Some(false)).is_none());
         assert!(choose(&large, SPLIT, &cs([64, 1, 1]), &[], Some(true)).is_some());
 
         let barrier = prog(&[
