@@ -2947,8 +2947,8 @@ impl AsRef<[u8]> for DriverBlob {
 /// to write it to).
 ///
 /// A driver that cannot use the blob may compile from the DXIL itself and still succeed (#1774):
-/// that pipeline is made, so it is not created a second time (#2939). It is a hit only when it
-/// carries a blob of the size handed over; otherwise its own blob replaces the stale one. A
+/// that pipeline is made, so it is not created a second time (#2939). It is a hit only when the
+/// blob it carries says so (`handed_back`); otherwise its own blob replaces the stale one. A
 /// refused blob is compiled again without it. Over the cap a blob that was not used is a miss,
 /// as before: that compile takes tens of minutes and gigabytes and is left to the runtime.
 fn build_with_blob<P, B: AsRef<[u8]>, E>(cached: Option<&[u8]>, keep: bool, over_cap: bool, mut create: impl FnMut(Option<&[u8]>) -> Result<P, E>, blob_of: impl Fn(&P) -> Option<B>) -> BlobBuild<P, B, E> {
@@ -2956,7 +2956,7 @@ fn build_with_blob<P, B: AsRef<[u8]>, E>(cached: Option<&[u8]>, keep: bool, over
         match create(Some(bytes)) {
             Ok(pso) => {
                 let blob = blob_of(&pso);
-                let reused = blob.as_ref().is_some_and(|b| b.as_ref().len() == bytes.len());
+                let reused = blob.as_ref().is_some_and(|b| handed_back(bytes, b.as_ref(), crate::util::under_wine()));
                 if !reused && over_cap {
                     return BlobBuild::Capped;
                 }
@@ -2973,6 +2973,29 @@ fn build_with_blob<P, B: AsRef<[u8]>, E>(cached: Option<&[u8]>, keep: bool, over
         }
         Err(e) => BlobBuild::Refused(e),
     }
+}
+
+/// Whether `returned`, the blob of a pipeline made from `supplied`, says the driver took `supplied`:
+/// the same length, or under Wine vkd3d-proton's blob of a pipeline it loaded from a full one.
+fn handed_back(supplied: &[u8], returned: &[u8], wine: bool) -> bool {
+    returned.len() == supplied.len() || (wine && vkd3d_metadata_only(returned) == Some(true) && vkd3d_metadata_only(supplied) == Some(false))
+}
+
+/// A vkd3d-proton pipeline blob without SPIR-V or driver cache data; `None`: not such a blob.
+fn vkd3d_metadata_only(blob: &[u8]) -> Option<bool> {
+    const HEADER: usize = 48;
+    let word = |at: usize| blob.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let mut at = HEADER;
+    let mut payload = false;
+    while at < blob.len() {
+        let (kind, size) = (word(at)? & 0xffff, word(at + 4)?);
+        if kind > 6 {
+            return None;
+        }
+        payload |= kind <= 3;
+        at = at.checked_add(8 + size.checked_add(7)? / 8 * 8)?;
+    }
+    (blob.len() > HEADER && at == blob.len()).then_some(!payload)
 }
 
 #[cfg(test)]
@@ -3008,6 +3031,29 @@ mod build_with_blob_tests {
             );
             (built, exports.get())
         }
+    }
+
+    fn vkd3d_blob(chunks: &[(u32, usize)]) -> Vec<u8> {
+        let mut blob = vec![0u8; 48];
+        for &(kind, size) in chunks {
+            blob.extend_from_slice(&kind.to_le_bytes());
+            blob.extend_from_slice(&(size as u32).to_le_bytes());
+            blob.resize(blob.len() + size.div_ceil(8) * 8, 7);
+        }
+        blob
+    }
+
+    #[test]
+    fn under_wine_the_metadata_blob_of_a_pipeline_loaded_from_a_full_one_is_a_hit() {
+        let full = vkd3d_blob(&[(5, 56), (0, 4000), (1, 1000), (4, 32)]);
+        let loaded = vkd3d_blob(&[(5, 56)]);
+        assert_eq!(loaded.len(), 112);
+        assert!(super::handed_back(&full, &loaded, true));
+        assert!(!super::handed_back(&full, &loaded, false), "a Windows driver's shorter blob is another compile");
+        let rebuilt = vkd3d_blob(&[(5, 56), (0, 3000), (1, 900), (4, 32)]);
+        assert!(!super::handed_back(&full, &rebuilt, true), "a full blob of another size is another compile");
+        assert!(!super::handed_back(&loaded, &loaded[..100], true));
+        assert!(super::handed_back(&loaded, &loaded, true));
     }
 
     #[test]
