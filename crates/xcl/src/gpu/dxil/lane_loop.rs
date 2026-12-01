@@ -181,7 +181,7 @@ fn translate_on_this_thread(code: &[u8], o: KernelOptions, cs: &CsInterface, rod
     if cfg!(any(test, debug_assertions)) {
         super::validate::validate(&dxil).map_err(|e| format!("lane loop DXIL failed validation: {e}"))?;
     }
-    Ok(Kernel { dxil, static_samplers, dispatch_chain: None })
+    Ok(Kernel { dxil, static_samplers, dispatch_chain: None, exchange_sites: 0 })
 }
 
 impl Lw {
