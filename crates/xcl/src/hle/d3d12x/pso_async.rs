@@ -4953,6 +4953,21 @@ fn ahead_room_for(enabled: bool, commit_free: impl FnOnce() -> bool, ranked_prel
     enabled && commit_free() && !ranked_preloads_queued()
 }
 
+/// Whether the backlog may translate pipelines nobody used yet, and whether the driver may build
+/// them: translation takes no driver time, so only the builds wait for ranked preloads.
+fn backlog_room() -> (bool, bool) {
+    backlog_room_for(
+        ahead_cap() > 0,
+        || super::real::big_compile_commit_free(AHEAD_FREE),
+        || queue().has_ranked_preloads_queued(),
+    )
+}
+
+fn backlog_room_for(enabled: bool, commit_free: impl FnOnce() -> bool, ranked_preloads_queued: impl FnOnce() -> bool) -> (bool, bool) {
+    let translate = enabled && commit_free();
+    (translate, translate && !ranked_preloads_queued())
+}
+
 /// pipelines no earlier run used: translated ahead, built ahead by the backlog (`ahead_cap`);
 /// pipelines in the backlog
 static WARMED: AtomicUsize = AtomicUsize::new(0);
@@ -5000,7 +5015,8 @@ fn spawn_backlog_worker(q: &'static Preload) {
             let (build, step) = {
                 let mut g = q.list.lock().unwrap();
                 loop {
-                    let next = g.next(ahead_room(), AHEAD_BUILDS.load(Ordering::Relaxed) < ahead_cap());
+                    let (translate, builds) = backlog_room();
+                    let next = g.next(translate, builds && AHEAD_BUILDS.load(Ordering::Relaxed) < ahead_cap());
                     BACKLOG.store(g.len(), Ordering::Relaxed);
                     if let Some(next) = next {
                         break next;
@@ -12682,6 +12698,22 @@ mod backlog_tests {
         assert_eq!(ahead_cap_of(Some(" 0 ")), 0, "XCL_PSO_AHEAD=0: off");
         assert_eq!(ahead_cap_of(Some("100")), 100);
         assert_eq!(ahead_cap_of(Some("lots")), 4096);
+    }
+
+    #[test]
+    fn ranked_preloads_leave_translation_ahead_going() {
+        assert_eq!(backlog_room_for(true, || true, || true), (true, false));
+        assert_eq!(backlog_room_for(true, || true, || false), (true, true));
+        assert_eq!(backlog_room_for(true, || false, || panic!("low commit does not scan the queue")), (false, false));
+        assert_eq!(backlog_room_for(false, || panic!("disabled"), || panic!("disabled")), (false, false));
+
+        let mut b = Backlog::default();
+        b.push(pending(0x7A11, true));
+        b.push(pending_compute(0x7A12));
+        let (build, step) = b.next(true, false).expect("translated while ranked preloads wait");
+        assert!(matches!(step, Step::Warm(_)));
+        assert!(build.kind == PipelineKind::Graphics);
+        assert!(b.next(true, false).is_none(), "nothing is built ahead meanwhile");
     }
 
     #[test]
