@@ -99,30 +99,31 @@ on a newer test tree of ours with a patched vkd3d-proton, not on this branch. A 
 
 **What to set**
 
-- **`XCL_PREPARE=0`**, unless the blobs below are on. Two title runs from an empty driver cache with the launch pass
-  and two without it: large compiles that took under 0.3 s in the title were 25 % then 83 % with the pass
-  and 26 % then 80 % without, and the driver's cache was 2.9–3.5 GB against 0.3 GB. The pass cost its time and
-  bought nothing the title used.
+- **`XCL_PREPARE=0`**, unless the blobs below are on. Two title runs with the launch pass and two without it, each
+  pair on a driver cache folder that held no file of the title's (the first pair's held an offline pass's 2.1 GB):
+  large compiles that took under 0.3 s in the title were 25 % then 83 % with the pass and 26 % then 80 % without.
+  The share was the same with and without it.
 - **One driver cache folder per build** (`__GL_SHADER_DISK_CACHE_PATH`). The same build had 90 % of its large
-  compiles under 0.3 s and 6 of 283,175 draws skipped in one run, and 38 % and 23.4 % in a later one (1 run each), after other builds had filled the same
-  folder to 18.7 of its 20 GB. That they pushed its entries out is our reading.
+  compiles under 0.3 s and 6 draws skipped beside 283,175 drawn in one run, and 38 % and 19,594 beside 83,798 in a
+  later one (each at XCL's last counter line, 1 run each), after other builds had filled the same folder to 18.7 GB
+  of the 20 GB limit set then. That they pushed its entries out is our reading.
 - **`VKD3D_CONFIG=pipeline_library_app_cache,no_descriptor_heap`** (beside `ignore_shared_fence`) to carry builds
   from the launch pass to the title in XCL's own driver blobs. With `pipeline_library_app_cache` vkd3d-proton's
-  blobs hold the SPIR-V and the driver's cache data; without it they are 112 bytes. With its descriptor-heap path,
-  the default here, 24 of 112 compute pipelines of a slice that took over 1 s were not reused from their blobs in a
-  new process, the same ones on each of 3 loads; with `no_descriptor_heap` all 114 were (446 s in the driver, then
-  1.7 s; 1 pair of passes). In the title, large compute compiles with a blob supplied took under 0.3 s in 173 of 176
-  and 178 of 181 (2 runs), against 63 of 116 with the heap path (1 run). It needs the fix above (#3556), or the
-  next pass that loads the blobs stores short ones over them. Not confirmed: why the heap path fails (the pipeline
-  embeds its static samplers, one with a pointer in it; that the driver's key takes the pointer in is our reading),
-  and what `no_descriptor_heap` costs when drawing. Mesh and graphics pipelines mostly had no blob in those runs.
+  blobs hold the SPIR-V and the driver's cache data; without it they were 112 bytes here. With its descriptor-heap
+  path, the default here, 29 of 117 compute pipelines of a slice that took over 1 s took over 0.3 s again from
+  their blobs in a new process, the same 29 on each of 3 loads; with `no_descriptor_heap` all 114 were reused
+  (446 s in the driver, then 1.7 s; 1 pair of passes). In the title, large compute compiles with a blob supplied
+  took under 0.3 s in 173 of 176 and 178 of 181 (2 runs), against 63 of 116 with the heap path (1 run, with the
+  driver's disk cache on and warm; the other two with it off, and on in a fresh folder). It needs the fix above
+  (#3556), or the next pass that loads the blobs stores short ones over them. Not confirmed: why the heap path
+  fails (the pipeline embeds its static samplers, one with a pointer in it; that the driver's key takes the pointer
+  in is our reading), and what `no_descriptor_heap` costs when drawing. Mesh and graphics pipelines mostly had no
+  blob in those runs.
 - **`VKD3D_SWAPCHAIN_PRESENT_MODE=MAILBOX`** (or `FIFO`) against tearing. XCL presents with sync interval 0
   (`present.rs`, `Present(0, 0)`), and vkd3d-proton then picks the immediate mode where the desktop offers it. Read
   from the code; not confirmed on a screen.
 
-**Where it stops.** None of this gets the title further yet. With a cold driver cache the runs skipped draws and
-ended on XCL's queue watchdog at frames 1,340–1,580 (7 runs); once the cache was warm from the title's own earlier
-runs, 3 runs in a row logged an NVIDIA Xid 109 (GPU hang) in their last second, at frames 1,430–1,730.
+**Where it stops.** None of this gets the title further yet: the 7 runs of these tests that ended by themselves stopped on XCL's queue watchdog at frames 1,340–1,580, each with draws skipped (an eighth was still running at frame 1,610 when its time ended). 3 runs in a row on one driver cache folder, the 2nd to 4th title runs on it, each logged an NVIDIA Xid 109 (GPU hang) in their last 11 s, at frames 1,430–1,730; the first of them also hit the queue watchdog and still skipped draws.
 
 ### What is sent to the driver
 
