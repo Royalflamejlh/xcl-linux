@@ -147,7 +147,8 @@ static SHAPES: Mutex<Option<HashMap<u64, Shape>>> = Mutex::new(None);
 
 /// A translated compute pipeline of console shader `blob` (hash `hash`, `dxil` bytes of DXIL)
 /// was made, on a device that runs wave64 programs split (`split_device`).
-pub(super) fn note_compute(hash: u64, blob: &[u8], dxil: usize, split_device: bool) {
+/// `chain`: the pipeline is a dispatch chain of pieces (`real::dispatch_chain`).
+pub(super) fn note_compute(hash: u64, blob: &[u8], dxil: usize, split_device: bool, chain: bool) {
     if !on() && !super::gpu_times::enabled() {
         return;
     }
@@ -158,7 +159,131 @@ pub(super) fn note_compute(hash: u64, blob: &[u8], dxil: usize, split_device: bo
     }
     if let Some((threads, wave64, code)) = crate::gpu::recomp::pso::compute_shape(blob) {
         m.insert(hash, Shape { threads, wave64, split: wave64 && split_device, code, dxil });
+        if wave64 && split_device {
+            if let Some(f) = split_form(blob, chain) {
+                FORMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(hash, f);
+            }
+        }
     }
+}
+
+/// console CS hash → what its split wave64 form does that can wait or loop (`split_form`)
+static FORMS: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+
+/// What `split_form` found in console compute program `hash` (None: not a split wave64
+/// program, or not noted).
+pub(super) fn form_of(hash: u64) -> Option<String> {
+    FORMS.lock().unwrap().as_ref()?.get(&hash).cloned()
+}
+
+/// A wave64 compute program as a GPU with 32-lane waves runs it (docs/wave64-on-wave32.md),
+/// read from its console code: which form the direct translator gives it (lone halves, or the
+/// split form and what keeps it there), and what in it can wait or loop – the places where
+/// the halves meet (masks read whole, lane reads, LDS accesses, coherent scalar loads: each a
+/// bounded wait of up to 2^20 polls), group barriers (the early-exit-safe barrier: another
+/// 2^20), loops (each entry up to its pass budget, `XCL_LOOP_PASSES_MAX`), and loops that can
+/// only end on something XCL does not give them: `s_memtime` / `s_memrealtime` read 0 here, so
+/// a loop timed by them runs to its budget; a loop polling memory (GLC loads, atomics) waits
+/// for a write that may be in another dispatch. For the GPU-times report (no translated code
+/// changes). Counts are of instructions; "≈" where it follows the translator's own analysis.
+fn split_form(blob: &[u8], chain: bool) -> Option<String> {
+    use crate::gpu::rdna2::{self, Decoded};
+    use crate::gpu::recomp::Mode;
+    let (threads, code): ([u32; 3], Vec<u8>) = match crate::gpu::recomp::pso::fspx(blob) {
+        Some(f) => (f.threads, f.code.to_vec()),
+        None => {
+            let sh = crate::gpu::xbox::parse(blob)?;
+            let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6))?;
+            let Mode::Compute(cs) = crate::gpu::recomp::interface(blob, &sh, f)? else { return None };
+            let p = f.programs.first()?;
+            (cs.threads, f.data.get(p.offset..p.offset + p.len)?.to_vec())
+        }
+    };
+    let mut insts: Vec<Decoded> = Vec::new();
+    let mut off = 0;
+    while off + 4 <= code.len() {
+        let Ok(d) = rdna2::decode(&code[off..], off as u64) else { return Some(format!("not decoded past byte {off}")) };
+        off += d.len;
+        insts.push(d);
+    }
+    rdna2::resolve_far_jumps(&mut insts);
+    let total: u32 = threads.iter().product();
+    let mut out = format!("{}x{}x{} threads ({} console wave(s), {} hardware wave(s))", threads[0], threads[1], threads[2], total.div_ceil(64), total.div_ceil(32));
+    let reasons = crate::gpu::dxil::kernel::split_reasons(&insts, total, true);
+    if total <= 32 {
+        out.push_str("; no upper half: no exchange");
+    } else if reasons.is_empty() && crate::gpu::dxil::kernel::native_wave32_wanted() {
+        out.push_str("; lone halves in the direct translator (no exchange, no wait; the HLSL path splits)");
+    } else {
+        let r: Vec<&str> = reasons.iter().copied().collect();
+        out.push_str(&format!("; split form (kept by: {}), the halves meet through arrival counters", if r.is_empty() { "XCL_NATIVE_WAVE32=0".to_string() } else { r.join(", ") }));
+    }
+    if chain {
+        out.push_str("; a dispatch chain of pieces");
+    }
+    let f = |d: &Decoded, name: &str| rdna2::field_value(d.enc, &d.words, name);
+    let glc = |d: &Decoded| f(d, "GLC") == Some(1) || f(d, "DLC") == Some(1);
+    let loops: Vec<(u64, u64)> = insts.iter().filter_map(|d| rdna2::branch_target(d).filter(|&t| t <= d.pc).map(|t| (t, d.pc + d.len as u64))).collect();
+    let in_loop = |pc: u64| loops.iter().any(|&(a, b)| a <= pc && pc < b);
+    let whole = if total > 32 && !reasons.is_empty() { Some(crate::gpu::recomp::x64_masks::by_pc(&insts, false)) } else { None };
+    #[derive(Default)]
+    struct N {
+        all: u32,
+        looped: u32,
+    }
+    impl N {
+        fn add(&mut self, looped: bool) {
+            self.all += 1;
+            self.looped += looped as u32;
+        }
+    }
+    let (mut meets, mut barriers, mut memtime, mut polls, mut sleeps, mut endpgm) = (N::default(), N::default(), N::default(), N::default(), N::default(), 0u32);
+    for d in &insts {
+        let name = d.inst.name;
+        let lp = in_loop(d.pc);
+        let mem_enc = matches!(d.enc.name, "ENC_MUBUF" | "ENC_MTBUF" | "ENC_FLAT" | "ENC_FLAT_GLBL" | "ENC_FLAT_SCRATCH" | "ENC_MIMG");
+        let meet = if name.starts_with("V_CMPX") {
+            true
+        } else if name.starts_with("V_CMP") {
+            let dst = match d.enc.name {
+                "ENC_VOPC" => Some(106),
+                _ => f(d, "VDST"),
+            };
+            match (&whole, dst) {
+                (Some(w), Some(r)) if r < 127 => w.get(&d.pc).is_none_or(|bits| bits & (3u128 << r) != 0),
+                (Some(_), _) => true,
+                (None, _) => false,
+            }
+        } else {
+            whole.is_some()
+                && (matches!(name, "V_READLANE_B32" | "V_READFIRSTLANE_B32" | "DS_BPERMUTE_B32")
+                    || crate::gpu::dxil::kernel::real_lds_access(d)
+                    || (d.enc.name == "ENC_SMEM" && glc(d)))
+        };
+        if meet {
+            meets.add(lp);
+        }
+        if name == "S_BARRIER" {
+            barriers.add(lp);
+        }
+        if matches!(name, "S_MEMTIME" | "S_MEMREALTIME") {
+            memtime.add(lp);
+        }
+        if name == "S_SLEEP" {
+            sleeps.add(lp);
+        }
+        if name == "S_ENDPGM" {
+            endpgm += 1;
+        }
+        if (mem_enc && (name.contains("ATOMIC") || (glc(d) && name.contains("LOAD")))) || (d.enc.name == "ENC_SMEM" && glc(d)) {
+            polls.add(lp);
+        }
+    }
+    out.push_str(&format!(
+        "; {} instructions, {} loop(s) (backward branches); places the halves meet ≈{} ({} in loops); s_barrier {} ({} in loops); s_memtime/s_memrealtime {} ({} in loops: they read 0 here); coherent memory reads and atomics {} ({} in loops); s_sleep {} ({} in loops); s_endpgm {}",
+        insts.len(), loops.len(), meets.all, meets.looped, barriers.all, barriers.looped, memtime.all, memtime.looped, polls.all, polls.looped, sleeps.all, sleeps.looped, endpgm
+    ));
+    Some(out)
 }
 
 /// The wave size console compute program `hash` runs with (None: not noted).
