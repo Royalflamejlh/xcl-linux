@@ -456,8 +456,10 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   ones with `record HASH`, the console record's hash that `--measure-pso` and
   `--export-hlsl --record-hash` take), with whether it was gated and how long it waited;
   `XCL_PSO_TRACE=1` logs every driver compile, in the launch pass's workers too: a start line (the
-  pipeline's name, its DXIL size, the blob handed over), a finish line (milliseconds, made or refused) and
-  what the driver gave back. A start with no finish is the pipeline the driver is still on. A huge compute program the driver refuses is
+  pipeline's name, its DXIL size, its record, the blob handed over), a finish line (milliseconds, made or refused) and
+  what the driver gave back; and each program's translation (its form and sizes, or the cache it came from) and DXC
+  compile. A start with no finish is the pipeline the driver is still on. `linux/README.md`, "Following a shader
+  through the log", lists every line, and `linux/psotrace` sums a log up. A huge compute program the driver refuses is
   logged with the driver's verdict (`the driver refused the compute PSO of record HASH … with
   0x…`): its dispatches are skipped.
   On AMD, cold 128–256 KiB compute pipelines use a separate lane (three background / four

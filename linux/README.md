@@ -264,6 +264,55 @@ gta6h --bench b start --tree <this tree> --seconds 240 --env GTA6_VKD3D=<kit dir
 harness/prof <run folder> --vram [--cold 30] [--tsv joined.tsv]
 ```
 
+### Following a shader through the log
+
+`XCL_PSO_TRACE=1` (off by default; off, it costs one cached flag check) logs each program and pipeline from the
+cache lookup to the driver's answer, in the title's process and in the launch pass's worker processes. A line a worker
+writes reaches `xcl.log` as `Shader preparation: worker N: <its line>` (its own `Shader preparation: ` dropped). Every
+line is with the system when its write returns (the log file has no buffer, and the parent writes a worker's line
+when it reads it), so a process that is killed leaves every line it wrote: a start with no finish is what the driver
+or DXC was on.
+
+`RECORD` is the console program's hash (fnv64 of its shader container: what `xcl shaders --measure-pso` and
+`--export-hlsl --record-hash` take, and what the title's `[SHADER]` and `record` fields give). `NAME` is the
+pipeline's driver-blob file: `<fnv64 of its DXIL>-<DXIL bytes, hex>-<flags>[-<samplers' hash>-<count>].pso`
+(`.chain.pso`, `.indirect-chain.pso` for the pieces of a split program). `STAGE` is `compute`, `vertex`, `pixel` or
+`mesh`.
+
+| Line | Written when | Fields |
+|---|---|---|
+| `[SHADER] STAGE RECORD from the translated cache: N B DXIL` | its DXIL is read from the translated cache (once a process) | DXIL bytes |
+| `[SHADER] STAGE RECORD not in the translated cache: WHY` | before it is translated | `absent`; `absent: nothing is cached under this build's identity ID` (the translator or its switches changed, or a first run); `its entry does not match (another build's, or damaged)` |
+| `[SHADER] STAGE RECORD: its translation failed before (a cached error)` | an earlier translation's error is on disk | |
+| `[SHADER] STAGE RECORD translated: wave64, FORM, N B console code, [x, y, z] threads a group, M B DXIL, a chain of K pieces: [..] B, the halves meet at H places` | the direct translator made it | wave size; `FORM`: `whole waves`, `split`, `lone halves`, `folded`, `lane loop`, `per lane`; threads (compute) and chain (a split program) only when they apply |
+| `[SHADER] direct DXIL fallback stage=PS reason="..." ...` | the direct translator refused it (logged without the trace too; no record) | |
+| `[SHADER] STAGE RECORD to DXC: N B HLSL, the direct translator refused it: REASON` | its HLSL goes to DXC | HLSL bytes; the reason when the direct translator refused it first |
+| `[SHADER] STAGE RECORD translated: HLSL, N B HLSL, M B DXIL, DXC K ms, from its cache` | DXC is back | `from its cache` when DXC's cache had it; `RECORD: DXC failed after K ms` when it failed |
+| `D3D12.X: driver compile start #S: KIND PSO, N B DXIL, record RECORD, driver blob supplied` | the title (or a graphics worker) hands a pipeline to the driver | `#S` counts the process's compiles; `KIND`: `compute`, `compute retry` (the blob handed over was refused), `graphics`, `MS`, ...; `supplied` or `absent`; a graphics one adds the VS, PS and gate milliseconds before it |
+| `D3D12.X: driver compile finish #S: KIND PSO, N B DXIL, M ms` | the driver is back | milliseconds in the driver; the gate it waited at, for a huge one |
+| `D3D12.X: driver blob written: N B, NAME` | the title keeps a pipeline's driver blob on disk | the line follows that pipeline's finish on the same thread |
+| `Shader preparation: driver compile start: compute PSO NAME, N B DXIL, record RECORD, driver blob absent` | the launch pass hands a compute pipeline to the driver | `absent` or `N B supplied` |
+| `Shader preparation: driver compile finish: compute PSO NAME, N B DXIL, record RECORD, M ms, made` | the driver is back | `made` or `refused: ERROR` |
+| `Shader preparation: driver gave back for compute PSO NAME: ...` | after the finish | `the blob handed over was used`, `a new blob of N B`, `no blob`, `nothing: refused` |
+| `Shader preparation: driver blob of compute PSO NAME: written` | after that | or `not written: WHY` |
+| `Shader preparation: driver blob of compute PSO NAME, record RECORD verified by an earlier pass: not built` | the blob on disk was checked with this driver before: no compile | |
+| `pipeline library had KIND PSO NAME` | a pipeline is taken from a pipeline library: no compile | `compute` or `graphics` |
+
+The pipeline the driver is stuck on, and what it is:
+
+```
+grep -E "driver compile (start|finish)" xcl.log | tail -20   # the last compiles: a start with no finish after it
+linux/psotrace xcl.log                                        # "unfinished": every start without its finish, with its record
+grep <record> xcl.log                                         # that program: its translation (form, sizes), caches, compiles
+```
+
+`linux/psotrace <log>` (Python 3.12 or newer) reads `xcl.log` or the console output and prints the records translated
+by form with their DXIL sizes, the pipelines handed to the driver with their milliseconds and the slowest ten, the
+starts without a finish (driver and DXC), the refused pipelines, and the driver blobs handed over, written and taken
+from a library. A program translated by an earlier run has only its cache line here: `XCL_TRANSLATED_CACHE=0`
+translates every program again, with its line. Not covered: the HLSL-path compiles of a geometry shader's compute
+pass, and `MS PSO` compiles carry no record.
+
 ### What a direct SPIR-V path could save
 
 Measured with `0005` on `kits/next`, RTX 4070, 2026-11-30: XCL's offline pass (`xcl shaders <package> --precompile
