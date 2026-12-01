@@ -1,12 +1,13 @@
 //! The folded form against the console's semantics: `Machine` runs a program as a wave of 64
 //! or of 32 lanes does, on the CPU. A console program run in waves of 64 is the reference for
-//! its folded code run in waves of 32.
+//! its folded code run in waves of 32 (the rewrite) and for the folded DXIL on the GPU.
 
 use std::collections::HashMap;
 
 use super::super::kernel::{self, KernelOptions};
 use super::*;
 use crate::gpu::rdna2::encode;
+use crate::gpu::recomp::runner;
 
 const V: u64 = 256;
 /// A branch's target: the index of an instruction of the list (`asm`).
@@ -495,6 +496,54 @@ fn folded_code_in_waves_of_32_does_what_the_console_wave_of_64_does() {
     }
 }
 
+/// On the GPU: the folded DXIL of each program gives what the console's waves give.
+#[test]
+fn gpu_folded_wave64_matches_the_console_wave() {
+    match runner::wave32_supported() {
+        Ok(true) => {}
+        Ok(false) => return runner::skip_test("no wave32"),
+        Err(_) => return runner::skip_test("no GPU"),
+    }
+    let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    for (what, code) in programs() {
+        for (cs, sgprs) in cases() {
+            let k = kernel::translate_folded(&code, o, &cs, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let want = run(&code, &cs, None, &sgprs);
+            let mut io = vec![0u32; 128];
+            io[..4].copy_from_slice(&sgprs);
+            let got = runner::dispatch(&k.dxil, [1; 3], &io, &vec![0; want.len()]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for (k, (w, g)) in want.iter().zip(&got).enumerate() {
+                assert_eq!(g, w, "{what}, {:?}, lane s3 = {}: thread {} dword {}", cs.threads, sgprs[3], k / SLOT, k % SLOT);
+            }
+        }
+    }
+}
+
+/// A dispatch with thread limits: the lanes past a limit run nothing, in either half.
+#[test]
+fn gpu_folded_wave64_keeps_the_thread_limits() {
+    use crate::gpu::recomp::IO_THREAD_LIMIT;
+    match runner::wave32_supported() {
+        Ok(true) => {}
+        Ok(false) => return runner::skip_test("no wave32"),
+        Err(_) => return runner::skip_test("no GPU"),
+    }
+    let code = program(vec![i("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 126)])], &[10, V + 23]);
+    let cs = CsInterface { threads: [16, 8, 1], user_sgprs: 4, tid_components: 3, ..Default::default() };
+    let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    let k = kernel::translate_folded(&code, o, &cs, &[]).unwrap();
+    let mut io = vec![0u32; 128];
+    io[..4].copy_from_slice(&[0, 16, 128, 0]);
+    io[IO_THREAD_LIMIT[0]..][..3].copy_from_slice(&[11, 7, 1]);
+    let got = runner::dispatch(&k.dxil, [1; 3], &io, &vec![0xDEAD; 128 * SLOT]).unwrap();
+    for t in 0..128usize {
+        let inside = t % 16 < 11 && t / 16 < 7;
+        // each console wave holds 4 rows of 16: 44 threads inside, 33 in the last one
+        let want = if inside { [if t < 64 { 44 } else { 33 }, t as u32] } else { [0xDEAD; 2] };
+        assert_eq!(got[t * SLOT..][..2], want, "thread {t}");
+    }
+}
+
 fn text(code: &[u8]) -> Vec<String> {
     rdna2::disassemble(code, 0, false).iter().map(|l| l.text.clone()).collect()
 }
@@ -612,5 +661,53 @@ fn the_folded_form_is_taken_for_a_split_program_and_has_no_exchange() {
     for (what, code) in programs() {
         let k = kernel::translate_folded(&code, o, &cs, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
         super::super::validate::validate(&k.dxil).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+}
+
+/// How a pack's wave64 compute programs fare (`XCL_SAMPLE_RPF`): folded, or left to the split
+/// form by the rewrite's reason or by the translation's of the folded code. Programs, and
+/// distinct code among them.
+#[test]
+#[ignore]
+fn wave64_fold_census() {
+    use crate::gpu::recomp::{fssm_wave64, interface, Mode};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let Ok(path) = std::env::var("XCL_SAMPLE_RPF") else { return };
+    let data = std::fs::read(path).unwrap();
+    let records = crate::gpu::pack::scan(&data, 0x40);
+    let counts: Mutex<BTreeMap<String, (usize, BTreeSet<u64>)>> = Mutex::new(BTreeMap::new());
+    let next = AtomicUsize::new(0);
+    let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) {
+            s.spawn(|| loop {
+                let Some(r) = records.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                let Some(blob) = crate::gpu::pack::inflate(&data, r) else { continue };
+                let Some(sh) = crate::gpu::xbox::parse(&blob) else { continue };
+                for f in &sh.fssm {
+                    let (Some(Mode::Compute(cs)), Some(p)) = (interface(&blob, &sh, f), f.programs.first()) else { continue };
+                    let code = &f.data[p.offset..p.offset + p.len];
+                    if !fssm_wave64(f, code) {
+                        continue;
+                    }
+                    let why = match fold(code, &cs) {
+                        Err(e) => e.to_string(),
+                        Ok(_) => match kernel::translate_folded(code, o, &cs, &f.rodata(p)) {
+                            Ok(_) => "folded".to_string(),
+                            Err(e) => format!("folded, not translated: {}", e.lines().next().unwrap_or("").rsplit(": ").next().unwrap_or("")),
+                        },
+                    };
+                    let mut c = counts.lock().unwrap();
+                    let e = c.entry(why).or_default();
+                    e.0 += 1;
+                    e.1.insert(crate::gpu::shader::fnv64(code));
+                }
+            });
+        }
+    });
+    for (why, (n, distinct)) in counts.into_inner().unwrap() {
+        println!("{n:7} {:7}  {why}", distinct.len());
     }
 }
