@@ -216,6 +216,7 @@ pub mod mirrors {
         if t & PAGES_64K != PAGES_64K || t & 0x1000 != 0 {
             return false;
         }
+        crate::hle::d3d12x::sparse::invalidate_source_range(base, size);
         let mut s = STATE.lock().unwrap();
         if p & GRAPHICS_NOACCESS != 0 && p & 0xFF == super::mem::PAGE_NOACCESS {
             if let Some(cpu) = unpaired_cpu(&s, size) {
@@ -1199,6 +1200,9 @@ unsafe fn source_part_going<R>(part: Option<(usize, usize)>, release: bool, os: 
 pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32) -> BOOL {
     let _cost = super::api_cost::time(super::api_cost::Call::Memory);
     if let Some(ok) = placeholders::free(addr, size, t) {
+        if ok != 0 {
+            crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
+        }
         return ok;
     }
     // the title's reservations in a sparse window: decommit (and on release give the address
@@ -1282,6 +1286,9 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
         mirrors::released(addr as usize);
     }
     let ok = source_part_going(part, release, || mem::VirtualFree(addr, size, t));
+    if ok != 0 {
+        crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, whole);
+    }
     if ok != 0 && t & 0x8000 != 0 {
         let released = GRAPHICS_RESERVATIONS.lock().unwrap().remove(&(addr as usize));
         if let Some(len) = released {
@@ -1321,6 +1328,11 @@ pub unsafe extern "system" fn VirtualFreeEx(proc_: HANDLE, addr: *mut c_void, si
         if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(a) || u.contains(a) || u.is_view(a)) || in_graphics_reservation(a) {
             return VirtualFree(addr, size, t);
         }
+        let ok = mem::VirtualFreeEx(proc_, addr, size, t);
+        if ok != 0 {
+            crate::hle::d3d12x::sparse::invalidate_source_range(a, size);
+        }
+        return ok;
     }
     mem::VirtualFreeEx(proc_, addr, size, t)
 }
@@ -1337,10 +1349,15 @@ pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p
     let writable = read_write(protection);
     if !writable {
         note_protection(addr, size, protection);
+        crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
     }
     let ok = mem::VirtualProtect(addr, size, protection, old);
-    if ok != 0 && writable {
-        note_protection(addr, size, protection);
+    if ok != 0 {
+        if writable {
+            note_protection(addr, size, protection);
+        } else {
+            crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
+        }
     }
     ok
 }
@@ -1351,10 +1368,15 @@ pub unsafe extern "system" fn VirtualProtectEx(proc_: HANDLE, addr: *const c_voi
     let writable = read_write(protection);
     if own && !writable {
         note_protection(addr, size, protection);
+        crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
     }
     let ok = mem::VirtualProtectEx(proc_, addr, size, protection, old);
-    if ok != 0 && own && writable {
-        note_protection(addr, size, protection);
+    if ok != 0 && own {
+        if writable {
+            note_protection(addr, size, protection);
+        } else {
+            crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
+        }
     }
     ok
 }
@@ -2428,6 +2450,7 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
                     mem::VirtualFree(home as *mut c_void, 0, mem::MEM_RELEASE);
                 }
             });
+            crate::hle::d3d12x::sparse::invalidate_source_range(home, count * PHYS_PAGE);
         }
     }
     1
