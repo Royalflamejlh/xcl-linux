@@ -19,9 +19,16 @@
 //! same way (with `XCL_BARRIER_GROUPS=0` those move no texture and ask for no copy).
 //!
 //! The states the two are moved from for the copy, and back to, are the ones the title's
-//! transitions left them in, kept in the order the title records them, as `barrier_groups`
-//! keeps the states it starts from. A list recorded and never submitted, and two lists
-//! submitted in another order than they were recorded in, are not told apart.
+//! transitions left each of their levels and layers in, kept in the order the title records
+//! them, as `barrier_groups` keeps the states it starts from. A list recorded and never
+//! submitted, and two lists submitted in another order than they were recorded in, are not told
+//! apart. No copy is recorded while a texture of the pair is between the two halves of a split
+//! transition: nothing may touch it there.
+//!
+//! The title's list names the written texture only; XCL adds the sampled one and the pair's
+//! buffer to it. So the buffer holds a reference to the sampled texture, and both go when the
+//! written texture goes: a list the title recorded and submits later, as long as it keeps the
+//! texture it named itself, finds all three.
 //!
 //! What a copy puts into the sampled texture is not read back into the title's memory
 //! (`is_copy_destination`): it is the written texture's texels, which have their own way back,
@@ -47,8 +54,6 @@ const COPY_SOURCE: u32 = 0x800;
 /// The states a COMPUTE list can move a texture from and to (with COMMON, 0): UNORDERED_ACCESS,
 /// NON_PIXEL_SHADER_RESOURCE, COPY_DEST, COPY_SOURCE.
 const ON_COMPUTE: u32 = 0x8 | 0x40 | COPY_DEST | COPY_SOURCE;
-/// `Tex::now`: a transition named a part of the texture only.
-const STATE_UNKNOWN: u32 = u32::MAX;
 const BEGIN_ONLY: u32 = 1;
 const ALL: u32 = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 
@@ -89,8 +94,11 @@ struct Tex {
     /// a render target or a UAV texture: what it holds is what the GPU wrote
     written: bool,
     desc: D3D12_RESOURCE_DESC,
-    /// the state the title's transitions left it in, in the order they were recorded
-    now: u32,
+    /// the state the title's transitions left each level of each layer in (by subresource), in
+    /// the order they were recorded
+    now: Vec<u32>,
+    /// the subresources between the two halves of a split transition
+    split: Vec<bool>,
     /// a sampled one a pair's buffer was made for: copies go into it (`is_copy_destination`)
     copied_into: bool,
 }
@@ -100,6 +108,9 @@ struct Tex {
 struct Through {
     buffer: ID3D12Resource,
     parts: Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    /// a reference to the sampled texture: a recorded copy names it, and the title's list does
+    /// not (the title may release it before it submits that list)
+    sampled: ID3D12Resource,
 }
 
 #[derive(Default)]
@@ -120,8 +131,9 @@ static KEPT: AtomicUsize = AtomicUsize::new(0);
 static PAIRS: AtomicU64 = AtomicU64::new(0);
 /// Copies recorded.
 static COPIES: AtomicU64 = AtomicU64::new(0);
-/// Copies left out: a state not known, a list that is neither DIRECT nor COMPUTE, a pair that
-/// cannot be copied, a state a COMPUTE list cannot move a texture from.
+/// Copies left out: a texture between the halves of a split transition, a list that is neither
+/// DIRECT nor COMPUTE, a pair that cannot be copied, a state a COMPUTE list cannot move a
+/// texture from.
 static LEFT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Bytes a texel of the PC format `f` (None: block-compressed, depth, video or unknown).
@@ -162,7 +174,8 @@ fn keep(dev: usize, res: usize, va: usize, desc: &D3D12_RESOURCE_DESC, state: u3
     let written = flags & 5 != 0;
     let mut g = TABLE.lock().unwrap();
     let t = g.get_or_insert_with(Table::default);
-    if t.by_res.insert(res, Tex { dev, va, shape, format, written, desc: *desc, now: state, copied_into: false }).is_none() {
+    let n = subresources(desc) as usize;
+    if t.by_res.insert(res, Tex { dev, va, shape, format, written, desc: *desc, now: vec![state; n], split: vec![false; n], copied_into: false }).is_none() {
         KEPT.fetch_add(1, Ordering::Relaxed);
     }
     let here = t.at.entry(va).or_default();
@@ -206,10 +219,11 @@ pub(super) fn forget(res: usize) {
     };
     // The buffers of its pairs go as the texture itself does (`real`'s last release of it comes
     // right after this): a list in flight may still copy through them, so the last reference to
-    // each is `late_release`'s until the queues are past the work submitted before. (Outside the
-    // table's lock.)
+    // each is `late_release`'s until the queues are past the work submitted before, and so is
+    // the buffer's reference to the sampled texture. (Outside the table's lock.)
     for th in gone {
         super::late_release::hold_own(th.buffer.clone());
+        super::late_release::hold_own(th.sampled.clone());
     }
 }
 
@@ -237,9 +251,10 @@ pub(super) type Job = (usize, usize);
 
 /// The transitions among `barriers`, the PC barriers a call of the title's has become
 /// (`list_x::resource_barrier_x`, its console state bits gone): the states they leave the kept
-/// textures in are kept, and a written texture's transition out of RENDER_TARGET /
+/// textures' subresources in are kept, and a written texture's transition out of RENDER_TARGET /
 /// UNORDERED_ACCESS asks for the copies into its sampled ones, once a pair for the call,
-/// recorded after the barriers (`record`).
+/// recorded after the barriers (`record`). The first half of a split transition moves nothing
+/// yet: what it names is between the halves until the second.
 pub(super) fn plan(barriers: &[[u32; 8]]) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     if KEPT.load(Ordering::Relaxed) == 0 {
@@ -247,35 +262,22 @@ pub(super) fn plan(barriers: &[[u32; 8]]) -> Vec<Job> {
     }
     let mut g = TABLE.lock().unwrap();
     let Some(t) = g.as_mut() else { return jobs };
-    // textures the call names one subresource at a time: (subresource, the state it is left in)
-    let mut parts: Vec<(usize, Vec<(u32, u32)>)> = Vec::new();
-    // (transitions; the first half of a split one counts at its end)
-    for b in barriers.iter().filter(|b| b[0] == 0 && b[1] & BEGIN_ONLY == 0) {
-        let (res, sub, before, after) = ((b[2] as u64 | (b[3] as u64) << 32) as usize, b[4], b[5], b[6]);
+    for b in barriers.iter().filter(|b| b[0] == 0) {
+        let (res, flags, sub, before, after) = ((b[2] as u64 | (b[3] as u64) << 32) as usize, b[1], b[4], b[5], b[6]);
         let Some(x) = t.by_res.get_mut(&res) else { continue };
-        if sub == ALL || subresources(&x.desc) == 1 {
-            x.now = after;
-            parts.retain(|p| p.0 != res);
-        } else {
-            x.now = STATE_UNKNOWN;
-            match parts.iter_mut().find(|p| p.0 == res) {
-                Some(p) => {
-                    p.1.retain(|s| s.0 != sub);
-                    p.1.push((sub, after));
-                }
-                None => parts.push((res, vec![(sub, after)])),
-            }
+        // (a subresource the PC's texture does not have: `barrier_groups` sends none such)
+        if sub != ALL && sub as usize >= x.now.len() {
+            continue;
         }
+        let named = if sub == ALL { 0..x.now.len() } else { sub as usize..sub as usize + 1 };
+        if flags & BEGIN_ONLY != 0 {
+            x.split[named].fill(true);
+            continue;
+        }
+        x.split[named.clone()].fill(false);
+        x.now[named].fill(after);
         if before & WRITTEN != 0 && after & WRITTEN == 0 && !jobs.iter().any(|j| j.0 == res) {
             jobs.extend(sampled_of(t, res).into_iter().map(|r| (res, r)));
-        }
-    }
-    // every subresource of a texture named in the call and left in one state: it is in that state
-    for (res, subs) in parts {
-        if let Some(x) = t.by_res.get_mut(&res) {
-            if subs.len() as u32 == subresources(&x.desc) && subs.iter().all(|s| s.1 == subs[0].1) {
-                x.now = subs[0].1;
-            }
         }
     }
     jobs
@@ -291,9 +293,9 @@ unsafe fn dev_fn(dev: *mut c_void, slot: usize) -> usize {
     }
 }
 
-/// `Through` for a written texture of `from` and a sampled one of `to` on `dev`: None when the
-/// two do not lay their levels and layers out alike for a copy.
-unsafe fn make_through(dev: *mut c_void, from: &D3D12_RESOURCE_DESC, to: &D3D12_RESOURCE_DESC) -> Option<Through> {
+/// `Through` for a written texture of `from` and the sampled one `sampled` of `to` on `dev`:
+/// None when the two do not lay their levels and layers out alike for a copy.
+unsafe fn make_through(dev: *mut c_void, from: &D3D12_RESOURCE_DESC, to: &D3D12_RESOURCE_DESC, sampled: usize) -> Option<Through> {
     use windows_sys::core::GUID;
     // (every level of every layer is a part: an array of 64 layers with two levels has 128)
     let parts = subresources(from);
@@ -335,20 +337,40 @@ unsafe fn make_through(dev: *mut c_void, from: &D3D12_RESOURCE_DESC, to: &D3D12_
     if hr < 0 || raw.is_null() {
         return None;
     }
-    Some(Through { buffer: ID3D12Resource::from_raw(raw), parts: of_from.into_iter().zip(of_to).collect() })
+    let buffer = ID3D12Resource::from_raw(raw);
+    let sampled = sampled as *mut c_void;
+    Some(Through { buffer, parts: of_from.into_iter().zip(of_to).collect(), sampled: ID3D12Resource::from_raw_borrowed(&sampled)?.clone() })
 }
 
-/// The states a written texture in `w_now` and its sampled one in `r_now` are moved from for a
-/// copy, and back to, on a DIRECT list or a COMPUTE one (`compute`). Err: which of `LEFT` the
-/// copy is left out for.
-fn copy_states(w_now: u32, r_now: u32, compute: bool) -> Result<(u32, u32), usize> {
-    if w_now == STATE_UNKNOWN || r_now == STATE_UNKNOWN {
+/// Whether a copy can start from the states `now` of a texture's subresources (`split`: the
+/// ones between the halves of a split transition) on a DIRECT list or a COMPUTE one
+/// (`compute`). Err: which of `LEFT` the copy is left out for.
+fn can_copy(now: &[u32], split: &[bool], compute: bool) -> Result<(), usize> {
+    if split.iter().any(|&s| s) {
         return Err(0);
     }
-    if compute && (w_now | r_now) & !ON_COMPUTE != 0 {
+    if compute && now.iter().any(|&s| s & !ON_COMPUTE != 0) {
         return Err(3);
     }
-    Ok((w_now, r_now))
+    Ok(())
+}
+
+/// The moves of the texture `res`, whose subresources are in the states `now`, to the state
+/// `to` (pushed to `before`) and back (pushed to `after`): one for the whole texture when it is
+/// in one state, else one a subresource.
+fn moves(res: usize, now: &[u32], to: u32, before: &mut Vec<[u32; 8]>, after: &mut Vec<[u32; 8]>) {
+    let tr = |sub: u32, before: u32, after: u32| [0, 0, res as u32, (res as u64 >> 32) as u32, sub, before, after, 0];
+    if now.iter().all(|&s| s == now[0]) {
+        if now[0] != to {
+            before.push(tr(ALL, now[0], to));
+            after.push(tr(ALL, to, now[0]));
+        }
+        return;
+    }
+    for (k, &state) in now.iter().enumerate().filter(|(_, &state)| state != to) {
+        before.push(tr(k as u32, state, to));
+        after.push(tr(k as u32, to, state));
+    }
 }
 
 /// The copies `jobs` (`plan`) on `list`, after the title's barriers: each written texture's
@@ -373,14 +395,11 @@ pub(super) unsafe fn record(list: *mut c_void, jobs: &[Job]) {
             let g = TABLE.lock().unwrap();
             let Some(t) = g.as_ref() else { return };
             let (Some(x), Some(y)) = (t.by_res.get(&w), t.by_res.get(&r)) else { continue };
-            let (w_now, r_now) = match copy_states(x.now, y.now, compute) {
-                Ok(now) => now,
-                Err(why) => {
-                    LEFT[why].fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-            };
-            (t.through.get(&(w, r)).cloned(), w_now, r_now, x.dev as *mut c_void, x.desc, y.desc)
+            if let Err(why) = can_copy(&x.now, &x.split, compute).and(can_copy(&y.now, &y.split, compute)) {
+                LEFT[why].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            (t.through.get(&(w, r)).cloned(), x.now.clone(), y.now.clone(), x.dev as *mut c_void, x.desc, y.desc)
         };
         let through = match found {
             Some(through) => through,
@@ -388,7 +407,7 @@ pub(super) unsafe fn record(list: *mut c_void, jobs: &[Job]) {
             // footprints and the buffer are calls into the PC's D3D12, and `plan` of every other
             // pair waits for that lock (found by andrewDoing, xcl-dev/xcl#3094).
             None => {
-                let made = make_through(dev, &from, &to).map(Arc::new);
+                let made = make_through(dev, &from, &to, r).map(Arc::new);
                 let mut g = TABLE.lock().unwrap();
                 let Some(t) = g.as_mut() else { return };
                 // (a texture of the pair went meanwhile: the buffer just made goes with this call)
@@ -408,19 +427,17 @@ pub(super) unsafe fn record(list: *mut c_void, jobs: &[Job]) {
         let buffer = through.buffer.as_raw() as usize;
         let mut before = vec![tr(buffer, 0, COPY_DEST)];
         let mut after = vec![tr(buffer, COPY_SOURCE, 0)];
-        for (res, now, copy) in [(w, w_now, COPY_SOURCE), (r, r_now, COPY_DEST)] {
-            if now != copy {
-                before.push(tr(res, now, copy));
-                after.push(tr(res, copy, now));
-            }
-        }
+        moves(w, &w_now, COPY_SOURCE, &mut before, &mut after);
+        moves(r, &r_now, COPY_DEST, &mut before, &mut after);
         // (the sampled one is noted as written by the GPU there: no upload from the title's
         // memory goes over the copy)
         super::list_x::texture_through_buffer(list, w, r, buffer, &through.parts, &before, &tr(buffer, COPY_DEST, COPY_SOURCE), &after);
         let n = COPIES.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 4 || n.is_power_of_two() {
             crate::xlog_info!(
-                "D3D12.X: alias copy: {w:#x} (in state {w_now:#x}) into {r:#x} (in state {r_now:#x}); {n} copies so far, left out: {} for a state not known, {} on a list of another kind, {} of pairs that cannot be copied, {} from a state a compute list cannot name",
+                "D3D12.X: alias copy: {w:#x} (in state {:#x}) into {r:#x} (in state {:#x}); {n} copies so far, left out: {} between the halves of a split transition, {} on a list of another kind, {} of pairs that cannot be copied, {} from a state a compute list cannot name",
+                w_now[0],
+                r_now[0],
                 LEFT[0].load(Ordering::Relaxed),
                 LEFT[1].load(Ordering::Relaxed),
                 LEFT[2].load(Ordering::Relaxed),
@@ -506,17 +523,18 @@ mod tests {
         keep(1, w, va, &texture(42, 128, 128, 1, 5), 0x8);
         keep(1, r, va, &texture(67, 128, 128, 1, 0), 0xC0);
         let tr = |res: usize, flags: u32, sub: u32, before: u32, after: u32| [0, flags, res as u32, (res as u64 >> 32) as u32, sub, before, after, 0];
-        let now = |res: usize| TABLE.lock().unwrap().as_ref().unwrap().by_res[&res].now;
+        let now = |res: usize| TABLE.lock().unwrap().as_ref().unwrap().by_res[&res].now.clone();
+        let split = |res: usize| TABLE.lock().unwrap().as_ref().unwrap().by_res[&res].split.clone();
         assert_eq!(plan(&[tr(w, 0, ALL, 0x8, 0xC0)]), [(w, r)], "unordered access to shader resource");
-        assert_eq!(now(w), 0xC0);
+        assert_eq!(now(w), [0xC0]);
         assert_eq!(plan(&[tr(w, 0, 0, 0xC0, 0x4)]), NONE, "into a written state: nothing to copy yet");
-        assert_eq!(now(w), 0x4, "its one subresource");
+        assert_eq!(now(w), [0x4], "its one subresource");
         assert_eq!(plan(&[tr(w, BEGIN_ONLY, ALL, 0x4, 0x800)]), NONE, "the first half of a split transition");
-        assert_eq!(now(w), 0x4);
+        assert_eq!((now(w), split(w)), (vec![0x4], vec![true]), "not moved yet, and between the halves");
         assert_eq!(plan(&[tr(w, 2, ALL, 0x4, 0x800), tr(w, 0, ALL, 0x800, 0x4), tr(w, 0, ALL, 0x4, 0x8)]), [(w, r)], "its end: once for the call; render target to unordered access asks for none");
-        assert_eq!(now(w), 0x8);
+        assert_eq!((now(w), split(w)), (vec![0x8], vec![false]));
         assert_eq!(plan(&[tr(r, 0, ALL, 0xC0, 0x400)]), NONE, "the sampled one's transition asks for none");
-        assert_eq!(now(r), 0x400);
+        assert_eq!(now(r), [0x400]);
         // a UAV barrier and an aliasing barrier ask for none
         assert_eq!(plan(&[[2, 0, w as u32, (w as u64 >> 32) as u32, 0, 0, 0, 0], [1, 0, w as u32, (w as u64 >> 32) as u32, r as u32, (r as u64 >> 32) as u32, 0, 0]]), NONE);
         forget(w);
@@ -527,10 +545,18 @@ mod tests {
         keep(1, w, va, &texture(42, 128, 128, 2, 4), 0x8);
         keep(1, r, va, &texture(67, 128, 128, 2, 0), 0xC0);
         assert_eq!(plan(&[tr(w, 0, 1, 0x8, 0xC0), tr(w, 0, 0, 0x8, 0xC0)]), [(w, r)], "both levels leave unordered access: once for the call");
-        assert_eq!(now(w), 0xC0, "every level named in the call and left in one state");
+        assert_eq!(now(w), [0xC0, 0xC0]);
         assert_eq!(plan(&[tr(w, 0, 0, 0xC0, 0x8)]), NONE, "one level back into a written state");
-        assert_eq!(now(w), STATE_UNKNOWN, "the texture is in no one state");
-        assert_eq!(plan(&[tr(w, 0, 0, 0x8, 0xC0)]), [(w, r)], "and out of it again: asked for (`record` leaves it out while the state is not known)");
+        assert_eq!(now(w), [0x8, 0xC0], "each level where the title has it");
+        assert_eq!(plan(&[tr(w, 0, 0, 0x8, 0xC0)]), [(w, r)], "and out of it again");
+        // the copy's moves: one for a texture in one state, one a level otherwise
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        moves(w, &[0xC0, 0xC0], COPY_SOURCE, &mut before, &mut after);
+        assert_eq!((before.clone(), after.clone()), (vec![tr(w, 0, ALL, 0xC0, COPY_SOURCE)], vec![tr(w, 0, ALL, COPY_SOURCE, 0xC0)]));
+        (before, after) = (Vec::new(), Vec::new());
+        moves(w, &[0x8, COPY_SOURCE, 0xC0], COPY_SOURCE, &mut before, &mut after);
+        assert_eq!(before, [tr(w, 0, 0, 0x8, COPY_SOURCE), tr(w, 0, 2, 0xC0, COPY_SOURCE)], "each level from its own state; none for one already there");
+        assert_eq!(after, [tr(w, 0, 0, COPY_SOURCE, 0x8), tr(w, 0, 2, COPY_SOURCE, 0xC0)]);
         forget(w);
         forget(r);
     }
@@ -641,7 +667,7 @@ mod tests {
             super::super::list_x::uav_barrier_x(lraw, 1, &group as *const D3D12_BARRIER_GROUP as *const c_void);
             ON_FOR_TEST.with(|c| c.set(false));
             assert!(COPIES.load(Ordering::Relaxed) > copies, "the copy is recorded");
-            assert_eq!(TABLE.lock().unwrap().as_ref().unwrap().by_res[&w].now, read_states.0 as u32, "the written one is where the barrier left it");
+            assert!(TABLE.lock().unwrap().as_ref().unwrap().by_res[&w].now.iter().all(|&s| s == read_states.0 as u32), "the written one is where the barrier left it");
             assert!(is_copy_destination(r) && !is_copy_destination(w), "the sampled one is what copies go into");
 
             // the sampled one, from the state the title has it in, to a readback buffer
@@ -687,6 +713,9 @@ mod tests {
                 release(raw)
             };
             assert!(references(&through) >= 2, "the table's and this test's");
+            // (the buffer holds the sampled texture: the title's list did not name it)
+            let held = references(&sampled);
+            assert!(held >= 2, "the buffer's and this test's");
             forget(w);
             assert!(TABLE.lock().unwrap().as_ref().is_some_and(|t| t.through.keys().all(|k| k.0 != w && k.1 != w)), "no buffer is kept for a pair that went");
             let t0 = std::time::Instant::now();
@@ -695,21 +724,47 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             assert_eq!(references(&through), 1, "the buffer of a pair that went is released once the queues are past it");
+            assert_eq!(references(&sampled), held - 1, "and with it the buffer's reference to the sampled texture");
             forget(r);
         }
     }
 
-    /// A copy moves the two textures from the states the title has them in, when both are in one
-    /// state; on a COMPUTE list only from states such a list can name (a sampled texture a DIRECT
-    /// list left for pixel shaders is not in one).
+    /// A copy starts from the states the title has a texture's levels in; not while one of them
+    /// is between the halves of a split transition, and on a COMPUTE list only from states such
+    /// a list can name (a texture a DIRECT list left for pixel shaders is not in one).
     #[test]
     fn a_copy_starts_from_states_the_list_can_name() {
-        assert_eq!(copy_states(0xC0, 0xC0, false), Ok((0xC0, 0xC0)), "a DIRECT list, both read by shaders");
-        assert_eq!(copy_states(0x40, 0x0, true), Ok((0x40, 0x0)), "a COMPUTE list: read by compute shaders, and COMMON");
-        assert_eq!(copy_states(0x8, COPY_DEST, true), Ok((0x8, COPY_DEST)));
-        assert_eq!(copy_states(0x40, 0xC0, true), Err(3), "the sampled one where pixel shaders read it");
-        assert_eq!(copy_states(0x4, 0x40, true), Err(3), "a render target");
-        assert_eq!(copy_states(STATE_UNKNOWN, 0xC0, false), Err(0), "a part of the written one was moved by itself");
-        assert_eq!(copy_states(0xC0, STATE_UNKNOWN, true), Err(0));
+        assert_eq!(can_copy(&[0xC0], &[false], false), Ok(()), "a DIRECT list, read by shaders");
+        assert_eq!(can_copy(&[0x40, 0x0, 0x8, COPY_DEST], &[false; 4], true), Ok(()), "a COMPUTE list: read by compute shaders, COMMON, written, copied into");
+        assert_eq!(can_copy(&[0x40, 0xC0], &[false; 2], true), Err(3), "one level where pixel shaders read it");
+        assert_eq!(can_copy(&[0x4], &[false], true), Err(3), "a render target");
+        assert_eq!(can_copy(&[0xC0, 0xC0], &[false, true], false), Err(0), "one level between the halves of a split transition");
+        assert_eq!(can_copy(&[0x40], &[true], true), Err(0));
+    }
+
+    /// The reviewer's case: the sampled texture's split transition begins, the written one
+    /// leaves unordered access in a later call, then the split ends. No copy may touch the
+    /// sampled texture between the halves; the copy asked for there is left out and counted.
+    #[test]
+    fn no_copy_is_recorded_between_the_halves_of_a_split_transition() {
+        let (va, w, r) = (0x7AC0_0000_6000usize, 0x7AC6_0000_0010usize, 0x7AC6_0000_0020usize);
+        keep(1, w, va, &texture(42, 64, 64, 1, 4), 0x8);
+        keep(1, r, va, &texture(67, 64, 64, 1, 0), 0xC0);
+        let tr = |res: usize, flags: u32, before: u32, after: u32| [0, flags, res as u32, (res as u64 >> 32) as u32, ALL, before, after, 0];
+        let state = |res: usize| {
+            let g = TABLE.lock().unwrap();
+            let x = &g.as_ref().unwrap().by_res[&res];
+            (x.now.clone(), x.split.clone())
+        };
+        assert_eq!(plan(&[tr(r, BEGIN_ONLY, 0xC0, COPY_SOURCE)]), NONE);
+        let jobs = plan(&[tr(w, 0, 0x8, 0x40)]);
+        assert_eq!(jobs, [(w, r)], "the written one's transition asks for the copy");
+        let (x, y) = (state(w), state(r));
+        assert_eq!(can_copy(&x.0, &x.1, false).and(can_copy(&y.0, &y.1, false)), Err(0), "which is left out: the sampled one is between the halves");
+        assert_eq!(plan(&[tr(r, 2, 0xC0, COPY_SOURCE)]), NONE, "the split's end");
+        let y = state(r);
+        assert_eq!((y.0.clone(), can_copy(&y.0, &y.1, false)), (vec![COPY_SOURCE], Ok(())), "moved, and a copy may touch it again");
+        forget(w);
+        forget(r);
     }
 }
