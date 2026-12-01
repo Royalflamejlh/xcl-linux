@@ -4164,7 +4164,7 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut 
     let cancelled = std::thread::scope(|s| {
         for (i, child) in children.iter_mut() {
             let Some(err) = child.stderr.take() else { continue };
-            let (count, summary) = (&counts[*i], &summaries[*i]);
+            let (count, summary, worker) = (&counts[*i], &summaries[*i], *i);
             s.spawn(move || {
                 // (a builder ends its progress lines with a line feed; others pass by)
                 let mut r = std::io::BufReader::new(err);
@@ -4173,6 +4173,9 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut 
                     for part in String::from_utf8_lossy(&buf).split(['\r', '\n']) {
                         if let Some(d) = progress_count(part) { count.store(d, Ordering::Relaxed); }
                         if graphics_summary(part).is_some() { *summary.lock().unwrap() = part.to_string(); }
+                        if let Some(line) = part.strip_prefix("xcl: Shader preparation: driver ") {
+                            crate::xlog_info!("Shader preparation: worker {worker}: driver {line}");
+                        }
                     }
                     buf.clear();
                 }
