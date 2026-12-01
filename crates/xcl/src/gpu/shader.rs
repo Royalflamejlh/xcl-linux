@@ -243,7 +243,7 @@ pub fn readable(p: usize, len: usize) -> bool {
 /// out, guard, reserved, no access). In a longer range such a page is read by the kernel (a
 /// byte of it): a committed one is then resident, as the caller's reads would make it, any other
 /// is not readable.
-fn pages_readable(p: usize, end: usize) -> Option<bool> {
+pub(crate) fn pages_readable(p: usize, end: usize) -> Option<bool> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_NOACCESS};
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
