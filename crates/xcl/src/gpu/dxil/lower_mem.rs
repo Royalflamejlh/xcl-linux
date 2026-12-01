@@ -1309,7 +1309,7 @@ impl Lw {
             self.rodata_loads(d.pc, hi, base_aligned, raw)
         };
         let coherent = ["GLC", "DLC"].iter().any(|f| rdna2::field_value(d.enc, &d.words, f) == Some(1));
-        if self.split && coherent {
+        if self.split && coherent && !self.lone {
             // both halves take the lower half's values
             let other = self.exchange_n(&vals);
             let up = self.upper;

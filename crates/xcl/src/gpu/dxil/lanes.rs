@@ -52,7 +52,11 @@ impl Lw {
                 // matching `recomp::emit::safe_barrier_prelude`.
                 self.safe_bar = Some((g, 8189));
             }
-            if self.split {
+            if self.lone {
+                // lone halves exchange nothing: only the thread counter (and the barrier's words)
+                self.lds_top = if safe_bar { 8188 } else { 8190 };
+                self.xw = Some((g, 8191));
+            } else if self.split {
                 // HLSL: exchange base = 8192 - slots - counters - 1 (- 2 if safe_bar)
                 // (slots = 4 · slot per console wave, 2 counters each); program LDS stops below it.
                 let bar_words = if safe_bar { 2 } else { 0 };
@@ -69,7 +73,7 @@ impl Lw {
             if self.split {
                 let w = self.s.groupshared("xcl_xw", i32, 1);
                 self.xw = Some((w, 0));
-                if self.waves > 1 || self.partner == Partner::Spin {
+                if !self.lone && (self.waves > 1 || self.partner == Partner::Spin) {
                     let x = self.s.groupshared("xcl_xs", i32, (4 * self.xslot * self.waves) as u64);
                     self.xs = Some((x, 0));
                     let c = self.s.groupshared("xcl_xc", i32, 2 * self.waves as u64);
@@ -121,6 +125,8 @@ impl Lw {
         let total = x * y * z;
         let lanes: u32 = if self.wave64 { 64 } else { 32 };
         let zero = self.c(0);
+        // (split form: the hardware wave's first console thread)
+        let mut wave_base = None;
         let tid = if self.split {
             let (xw, at) = self.xw.expect("split storage");
             let ai = self.c(at);
@@ -146,6 +152,7 @@ impl Lw {
             let dflt = self.c(total & !31);
             let base = self.sel(take, got, dflt);
             let base = self.s.wave_read_lane_first(base);
+            wave_base = Some(base);
             let t = self.s.m.i1c(true);
             let rank = self.s.wave_prefix_bit_count(t);
             self.add(base, rank)
@@ -205,6 +212,16 @@ impl Lw {
         self.lane31 = self.andc(lane, 31);
         self.upper = self.cmpc(Pred::UGe, lane, 32);
         self.half = self.lshrc(lane, 5);
+        if let (true, Some(base)) = (self.lone, wave_base) {
+            // A lone half's masks are its ballots chosen by `upper`. From the wave's first console
+            // thread (a multiple of 32, read from the first lane) the half is a value of the wave
+            // to the GPU's compiler, and so are the masks and the branches on them; from the
+            // thread's own index (a prefix count) every one of them would be a lane's.
+            let first = self.andc(base, 63);
+            self.upper = self.cmpc(Pred::UGe, first, 32);
+            self.half = self.lshrc(first, 5);
+            self.cw = self.lshrc(base, 6);
+        }
         let gtid = if self.split || y * z > 1 {
             let kx = self.c(x);
             let kxy = self.c(x * y);
@@ -562,7 +579,7 @@ impl Lw {
 
                 lw.s.m.set_block(check_timeout);
                 let n1 = lw.addc(n, 1);
-                let out = lw.cmpc(Pred::UGe, n1, 1 << 20);
+                let out = lw.cmpc(Pred::UGe, n1, 1 << super::kernel::spin_log2());
                 let keep_polling = lw.cur();
                 lw.cond_br(out, timeout, lp);
                 lw.s.m.add_incoming(n, n1, keep_polling);
@@ -735,7 +752,7 @@ impl Lw {
                 lw.cond_br(won, ex, chk_timeout);
 
                 lw.s.m.set_block(chk_timeout);
-                let timed_out = lw.cmpc(Pred::UGe, n, 1 << 20);
+                let timed_out = lw.cmpc(Pred::UGe, n, 1 << super::kernel::spin_log2());
                 let n1 = lw.addc(n, 1);
                 let me = lw.cur();
                 lw.s.m.add_incoming(n, n1, me);
@@ -850,6 +867,9 @@ impl Lw {
 
     /// The program's ballot of `cond` → (lo, hi) mask words.
     pub fn ballot(&mut self, cond: Value) -> (Value, Value) {
+        if self.lane_loop.is_some() {
+            return self.lane_loop_ballot(cond);
+        }
         if self.is_pixel() {
             return self.ballot_ps(cond);
         }
@@ -866,6 +886,15 @@ impl Lw {
             return (w[0], w[1]);
         }
         let m = w[0];
+        if self.lone {
+            // a lone half: its own word, 0 for the other half's lanes (nothing the program
+            // leaves behind depends on them: `recomp::partition::classify_group`)
+            let z = self.c(0);
+            let u = self.upper;
+            let (lo, hi) = (self.sel(u, z, m), self.sel(u, m, z));
+            self.note_own_bit(lo, hi, cond);
+            return (lo, hi);
+        }
         let o = self.exchange(m);
         let u = self.upper;
         let lo = self.sel(u, o, m);
@@ -986,6 +1015,11 @@ impl Lw {
         }
         let l31 = self.andc(l, 31);
         let m = self.s.wave_read_lane_at(v, l31);
+        if self.lone {
+            // a lone half reads its own lanes only: a value every lane has (anything else is
+            // classified out), also when the wave's first lane is the other half's
+            return m;
+        }
         let o = self.exchange(m);
         let lh = self.lshrc(l, 5);
         let mine = self.cmp(Pred::Eq, lh, self.half);
@@ -1023,6 +1057,9 @@ impl Lw {
     /// of the reader's own quad through quad reads (they see helper lanes, wave reads do
     /// not), and a helper lane of another quad through a live lane of that quad.
     pub fn rla(&mut self, v: Value, l: Value) -> Value {
+        if self.lane_loop.is_some() {
+            return self.lane_loop_read(v, l);
+        }
         let h = self.hw_lane(l);
         let w = self.s.wave_read_lane_at(v, h);
         if !self.is_pixel() {

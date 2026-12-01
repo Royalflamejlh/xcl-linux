@@ -44,8 +44,22 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   first time, 57 of 297, also right after the launch pass or the offline pass (`xcl shaders --precompile`) had
   built every one of them. The driver keeps one cache file a process (`linux/README.md`, "What is sent to the
   driver").
-- **Runs still end at frames 1,340 to 1,730**: on XCL's GPU-queue watchdog, or in a GPU hang (NVIDIA Xid 109, then
-  device removal; 3 runs, each with most of its pipelines ready). That is the open problem.
+- **Runs still end at frames 1,340 to 1,730**, at the start of the world, and two things in a row stop them there
+  (`XCL_GPU_PROFILE=1` names the work the GPU has not finished; 4 runs on 2026-11-30):
+  - a small split wave64 compute program (64 threads a group, 13 groups) that spins at an exchange: 16 s without
+    finishing, then NVIDIA Xid 109 and device removal. With the spin limit lowered from 2^20 to 2^14 polls (a local
+    change, not on this branch) it no longer shows, in 3 of 3 runs;
+  - then one draw (42 vertices, 10 instances) whose pixel shader, a wave64 console program of about 8,600
+    instructions on the HLSL path, does not finish: 29 s in one run, until the title's own stall watchdog. The same
+    draw took 1.5 ms earlier in that run. Upstream #3519 names the same draw on Windows. Cutting that shader's
+    loop budget from 65,536 to 512 passes did not help (1 run).
+  - **`XCL_DIRECT_DXIL=1` was the cause of the second: do not set it.** It keeps vertex and pixel shaders on the
+    HLSL path, and every run here had it. Without it (the default: all three stages direct), with the spin limit
+    at 2^14 and the lone halves below, 1 run went past frame 2,060 with no work reported unfinished, the furthest
+    here. It shows a black dome over the middle of the picture that the HLSL path did not; not traced.
+- This branch carries `XCL_WAVE64_SPIN_LOG2` (the split halves' spin limit, default 20) and Prime1997's lone
+  halves (a wave64 compute program proved independent of how its waves are cut runs as two halves that never
+  meet; `XCL_NATIVE_WAVE32=0` turns it off).
 - Runs end in one of three ways, none solved (the notes are in `linux/README.md`, "Finding a GPU hang"):
   - indirect compute dispatches whose group counts grow every frame (one from 248 to 274,608 groups in 36 s, 2.7 ms
     to over 2 s), until XCL's queue watchdog ends the run. This is the default. `XCL_INDIRECT_MAX_GROUPS=32768`
