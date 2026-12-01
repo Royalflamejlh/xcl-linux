@@ -748,6 +748,16 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
     range, bytes with GPU memory, and since the line before: bytes uploaded, pages written, bytes
     read back, GPU-view tiles filled), and one with the addresses the title gave the GPU outside
     every window, by path; the first 8 of each path are logged with what lies there.
+  - `XCL_SHADER_MEM_STATS=1` (with `XCL_HEAP_WINDOWS=1` and `XCL_WINDOW_STATS`): translated
+    programs (the direct DXIL path) count their accesses through the memory windows into a buffer
+    in system memory. Each `XCL_WINDOW_STATS` line then adds the reads and writes console lane 0
+    made in each window (one access of each wave's memory instruction) and outside them, and the
+    64 KiB pages shaders reached outside every window (the first 32 logged with what lies there).
+    With each line and at exit, `placement_<n>.tsv` in the logs folder lists the title's
+    allocations with those GPU accesses, the CPU pages written, the KB uploaded and a suggestion
+    (`video memory` for coherent memory the GPU reads over PCIe more than the CPU writes, `coherent`
+    for video memory uploaded more than the GPU reads it). Measurement only: nothing is moved. It
+    changes every translation, so shaders are translated again.
   - `XCL_TRACE_IMPORTS`: logs the arguments and the result of every call of the imports it names.
     A comma-separated list: `1` or `hle` for every function XCL implements (also what a list with
     no word to add means), `all` for the system's functions too (short runs only), any other word

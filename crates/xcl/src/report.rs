@@ -326,6 +326,7 @@ pub fn write_final(crash: Option<String>) {
     crate::hle::kernelx::report_address_limits();
     if crash.is_none() {
         crate::hle::d3d12x::mem_map::end();
+        crate::hle::d3d12x::shader_mem::end();
     }
     // a crash is kept even while another thread writes the report, and is written once that
     // thread is done – the process ends right after (#106); other calls give way at once

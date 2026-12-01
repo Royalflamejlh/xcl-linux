@@ -68,6 +68,7 @@ mod texture_compression;
 pub mod title_textures;
 pub mod view_want;
 pub mod window_stats;
+pub mod shader_mem;
 mod uma_driver;
 #[cfg(test)]
 mod own_vkd3d_tests;

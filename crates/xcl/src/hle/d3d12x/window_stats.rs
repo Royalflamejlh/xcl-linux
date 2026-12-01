@@ -64,6 +64,9 @@ pub(super) fn uploaded(runs: &[(usize, usize)]) {
     if enabled() {
         for &(a, n) in runs {
             count(a, Traffic::Up, n as u64);
+            if let Some(u) = crate::gpu::uma::get().filter(|_| super::shader_mem::enabled()) {
+                super::shader_mem::uploaded(u, a, n);
+            }
         }
     }
 }
@@ -73,6 +76,9 @@ pub(super) fn written(pages: &[usize]) {
     if enabled() {
         for &p in pages {
             count(p, Traffic::Written, 1);
+            if let Some(u) = crate::gpu::uma::get().filter(|_| super::shader_mem::enabled()) {
+                super::shader_mem::written(u, p);
+            }
         }
     }
 }
@@ -94,7 +100,7 @@ pub(super) fn given(path: Path, va: u64, len: u64) {
 }
 
 /// What the title has at `va`, an address in no window.
-fn region(va: usize) -> &'static str {
+pub(super) fn region(va: usize) -> &'static str {
     if crate::hle::kernelx::mirrors::source(va).is_some() {
         "a GPU view of the title's memory"
     } else if crate::hle::kernelx::in_graphics_reservation(va) {
@@ -111,7 +117,7 @@ fn outside_address(path: Path, va: u64, len: u64, region: &str) -> String {
 }
 
 /// Window `k` of `u`: its kind, or None when the layout has no window there.
-fn kind(u: &Uma, k: usize) -> Option<&'static str> {
+pub(super) fn kind(u: &Uma, k: usize) -> Option<&'static str> {
     match () {
         _ if u.is_sparse_window(k) => Some("sparse"),
         _ if u.is_committed_window(k) => Some("coherent"),
@@ -165,23 +171,32 @@ fn outside_line(outside: &[u64; PATHS], written: u64) -> String {
 fn log(now: &Totals, before: &Totals) {
     let Some(u) = crate::gpu::uma::get() else { return };
     let mapped = super::sparse::mapped_by_window();
+    let gpu = super::shader_mem::take(u);
     for k in 0..MAX_HEAP_WINDOWS {
         let Some(kind) = kind(u, k) else { continue };
         let (start, len) = u.window(k);
         let bytes = if u.is_committed_window(k) { len as u64 } else { mapped.get(&start).copied().unwrap_or(0) };
         let t = delta(&now.counts[k], &before.counts[k]);
-        if bytes != 0 || t.iter().any(|&n| n != 0) {
-            crate::xlog_info!("{}", window_line(k, kind, (start, len), bytes, t));
+        let g = gpu.as_ref().map(|g| g.windows[k]);
+        if bytes != 0 || t.iter().any(|&n| n != 0) || g.is_some_and(|g| g != [0, 0]) {
+            let part = g.map(super::shader_mem::gpu_part).unwrap_or_default();
+            crate::xlog_info!("{}{part}", window_line(k, kind, (start, len), bytes, t));
         }
     }
     let outside: [u64; PATHS] = std::array::from_fn(|i| now.outside[i].wrapping_sub(before.outside[i]));
     let written = delta(&now.counts[MAX_HEAP_WINDOWS], &before.counts[MAX_HEAP_WINDOWS])[Traffic::Written as usize];
-    crate::xlog_info!("{}", outside_line(&outside, written));
+    let part = gpu.map(|g| format!("{}, {} new pages", super::shader_mem::gpu_part(g.outside), g.new_pages)).unwrap_or_default();
+    crate::xlog_info!("{}{part}", outside_line(&outside, written));
 }
 
 /// Starts the lines (`XCL_WINDOW_STATS`).
 pub fn start() {
-    let Some(every) = seconds() else { return };
+    let Some(every) = seconds() else {
+        if super::shader_mem::enabled() {
+            crate::xlog_warn!("D3D12.X: XCL_SHADER_MEM_STATS: the counts are read on the XCL_WINDOW_STATS lines, and that is not set");
+        }
+        return;
+    };
     let _ = std::thread::Builder::new().name("xcl-window-stats".into()).spawn(move || {
         let mut before = totals();
         loop {

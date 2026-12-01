@@ -548,7 +548,7 @@ pub unsafe fn shared_heap(dev: &ID3D12Device) -> bool {
             heap,
             cap,
             // the memory windows and their two out-of-range null UAVs come first
-            next: crate::gpu::recomp::MEM_NULL_STORE + 1,
+            next: crate::gpu::recomp::MEM_NULL_STORE + 1 + super::shader_mem::enabled() as u32,
             free: Vec::new(),
             retired: VecDeque::new(),
             nulls,
@@ -638,6 +638,9 @@ pub unsafe fn set_window_views(dev: &ID3D12Device, windows: &[(usize, usize)]) -
                     at,
                 ),
             }
+        }
+        if super::shader_mem::enabled() {
+            super::shader_mem::set_view(&device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + crate::gpu::recomp::MEM_STATS_SLOT as u64 * inc as u64) as usize });
         }
         true
     };
