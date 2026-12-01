@@ -1704,7 +1704,11 @@ pub(super) fn in_views(va: u64) -> bool {
 
 /// `view_want::want` for an address the title gave the GPU: one compare for any other address.
 pub(super) fn want_view(path: super::view_want::Path, va: u64, len: u64) -> bool {
-    in_views(va) && super::view_want::want(path, va, len)
+    if !in_views(va) {
+        super::window_stats::given(path, va, len);
+        return false;
+    }
+    super::view_want::want(path, va, len)
 }
 
 /// The root views of `args` (packed by `layout`) in the view windows `span`, and the bytes asked
@@ -1718,10 +1722,16 @@ fn root_views_wanted<'a>(layout: &'a Layout, args: &'a [u8], span: (u64, u64)) -
 /// windows one compare a bind.
 pub(super) fn want_root_views(layout: Option<&Layout>, args: &[u8], path: super::view_want::Path) {
     let span = view_span();
-    if span.1 == 0 {
+    let stats = super::window_stats::enabled();
+    if span.1 == 0 && !stats {
         return;
     }
     let Some(l) = layout else { return };
+    if stats {
+        for va in console_list::root_views(l, args) {
+            super::window_stats::given(path, va, ROOT_VIEW_BYTES);
+        }
+    }
     for (va, len) in root_views_wanted(l, args, span) {
         super::view_want::want(path, va, len);
     }

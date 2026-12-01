@@ -4704,6 +4704,7 @@ impl State {
     /// chunk the CPU changed too.
     unsafe fn copy_back(&mut self, p: *mut u8, dst: usize, off: usize, len: usize, gen: u32, gpu_written: bool) {
         super::mem_map::sparse_read_back(dst, len);
+        super::window_stats::count(dst, super::window_stats::Traffic::Back, len as u64);
         let mut at = dst;
         let mut src_off = off;
         let end = dst + len;
@@ -5011,6 +5012,7 @@ impl State {
             return UploadStep::Done(PreparationOutcome::Ready);
         }
         super::mem_map::sparse_uploaded(runs);
+        super::window_stats::uploaded(runs);
         if !self.uploads_ordered {
             return UploadStep::Done(PreparationOutcome::ExecutedUntracked);
         }
@@ -7124,6 +7126,7 @@ impl State {
                 self.diag.back_bytes += ((PAGES_PER_TILE - holes.count_ones() as usize) * PAGE) as u64;
             }
         }
+        super::window_stats::count(w, super::window_stats::Traffic::Filled, 1);
         true
     }
 
@@ -7557,6 +7560,19 @@ impl State {
         }
         out
     }
+}
+
+/// Bytes of tiles with memory (not `LAZY`) by the start of their window (`XCL_WINDOW_STATS`).
+pub(super) fn mapped_by_window() -> BTreeMap<usize, u64> {
+    let g = lock_state();
+    let _held = holding(Holder::Other);
+    let mut out = BTreeMap::new();
+    for (&t, e) in g.as_ref().map(|s| &s.mapped).into_iter().flatten() {
+        if e.pool != LAZY {
+            *out.entry(t & !(crate::gpu::uma::WINDOW - 1)).or_default() += TILE as u64;
+        }
+    }
+    out
 }
 
 /// The sparse windows' tiles listed (with video memory, or to get it at their first use,

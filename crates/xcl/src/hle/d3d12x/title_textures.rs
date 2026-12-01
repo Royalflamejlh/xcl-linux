@@ -2175,6 +2175,7 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
         });
         dirty.sort_unstable();
         dirty.dedup();
+        super::window_stats::written(&dirty);
         dirty.len()
     });
     if look {

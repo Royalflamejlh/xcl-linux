@@ -748,6 +748,10 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
     `XMemVirtualAlloc` call also logs its decoded flags and result. The same variable
     also logs XCL's own allocations of 1 MB or more in the title's committed memory window, and
     the ones that fail.
+  - `XCL_WINDOW_STATS=<seconds>`: every that many seconds a line for each memory window (its kind,
+    range, bytes with GPU memory, and since the line before: bytes uploaded, pages written, bytes
+    read back, GPU-view tiles filled), and one with the addresses the title gave the GPU outside
+    every window, by path; the first 8 of each path are logged with what lies there.
   - `XCL_TRACE_IMPORTS`: logs the arguments and the result of every call of the imports it names.
     A comma-separated list: `1` or `hle` for every function XCL implements (also what a list with
     no word to add means), `all` for the system's functions too (short runs only), any other word

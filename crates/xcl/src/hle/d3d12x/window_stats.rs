@@ -1,0 +1,251 @@
+//! `XCL_WINDOW_STATS=<seconds>`: every that many seconds a line for each memory window
+//! (`gpu::uma`): what of it has memory on the GPU and what went up, was written, came back and
+//! was filled since the line before; and a line for the addresses the title gave the GPU that lie
+//! in no window, by path (`view_want::Path`), the first few of each logged where they are. Off by
+//! default: each counter is then one branch.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use super::view_want::{Path, NAMES, PATHS};
+use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS};
+
+fn seconds() -> Option<u64> {
+    static N: OnceLock<Option<u64>> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("XCL_WINDOW_STATS").ok()?.trim().parse::<u64>().ok()?.max(1);
+        crate::xlog_info!("D3D12.X: XCL_WINDOW_STATS={n} - each memory window's traffic, and the addresses given outside every window, every {n} s");
+        Some(n)
+    })
+}
+
+#[inline]
+pub(super) fn enabled() -> bool {
+    seconds().is_some()
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Traffic {
+    /// bytes copied up from the CPU
+    Up,
+    /// pages the write watch found written
+    Written,
+    /// bytes copied back to the CPU
+    Back,
+    /// GPU-view tiles given video memory and filled from the CPU view
+    Filled,
+}
+
+const TRAFFIC: usize = 4;
+/// the windows', and last what lies in none
+const SLOTS: usize = MAX_HEAP_WINDOWS + 1;
+/// addresses outside every window logged for each path
+const FIRST: u64 = 8;
+
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO: AtomicU64 = AtomicU64::new(0);
+#[allow(clippy::declare_interior_mutable_const)]
+const ZEROS: [AtomicU64; TRAFFIC] = [ZERO; TRAFFIC];
+static COUNTS: [[AtomicU64; TRAFFIC]; SLOTS] = [ZEROS; SLOTS];
+static OUTSIDE: [AtomicU64; PATHS] = [ZERO; PATHS];
+
+#[inline]
+pub(super) fn count(va: usize, what: Traffic, n: u64) {
+    if !enabled() {
+        return;
+    }
+    let Some(u) = crate::gpu::uma::get() else { return };
+    COUNTS[u.window_of(va).unwrap_or(MAX_HEAP_WINDOWS)][what as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn uploaded(runs: &[(usize, usize)]) {
+    if enabled() {
+        for &(a, n) in runs {
+            count(a, Traffic::Up, n as u64);
+        }
+    }
+}
+
+#[inline]
+pub(super) fn written(pages: &[usize]) {
+    if enabled() {
+        for &p in pages {
+            count(p, Traffic::Written, 1);
+        }
+    }
+}
+
+/// The title gave the GPU `[va, va + len)` on `path`: counted when it lies in no window, and
+/// the first `FIRST` of each path logged.
+#[inline]
+pub(super) fn given(path: Path, va: u64, len: u64) {
+    if va == 0 || !enabled() {
+        return;
+    }
+    let Some(u) = crate::gpu::uma::get() else { return };
+    if place(u, va as usize).is_some() {
+        return;
+    }
+    if OUTSIDE[path as usize].fetch_add(1, Ordering::Relaxed) < FIRST {
+        crate::xlog_info!("{}", outside_address(path, va, len, region(va as usize)));
+    }
+}
+
+/// What the title has at `va`, an address in no window.
+fn region(va: usize) -> &'static str {
+    if crate::hle::kernelx::mirrors::source(va).is_some() {
+        "a GPU view of the title's memory"
+    } else if crate::hle::kernelx::in_graphics_reservation(va) {
+        "a graphics reservation of the title's"
+    } else if crate::gpu::shader::readable(va, 1) {
+        "the title's plain memory"
+    } else {
+        "no memory committed"
+    }
+}
+
+fn outside_address(path: Path, va: u64, len: u64, region: &str) -> String {
+    format!("D3D12.X: XCL_WINDOW_STATS: {} at {va:#x} ({len} bytes) lies in no memory window: {region}", NAMES[path as usize])
+}
+
+/// Window `k` of `u`: its kind, or None when the layout has no window there.
+fn kind(u: &Uma, k: usize) -> Option<&'static str> {
+    match () {
+        _ if u.is_sparse_window(k) => Some("sparse"),
+        _ if u.is_committed_window(k) => Some("coherent"),
+        _ if u.is_view_window(k) => Some("view"),
+        _ => None,
+    }
+}
+
+/// The window `va` lies in and its kind (None: no window).
+fn place(u: &Uma, va: usize) -> Option<(usize, &'static str)> {
+    let k = u.window_of(va)?;
+    Some((k, kind(u, k)?))
+}
+
+#[derive(Clone, Copy)]
+struct Totals {
+    counts: [[u64; TRAFFIC]; SLOTS],
+    outside: [u64; PATHS],
+}
+
+fn totals() -> Totals {
+    Totals {
+        counts: std::array::from_fn(|k| std::array::from_fn(|i| COUNTS[k][i].load(Ordering::Relaxed))),
+        outside: std::array::from_fn(|i| OUTSIDE[i].load(Ordering::Relaxed)),
+    }
+}
+
+fn delta(now: &[u64; TRAFFIC], before: &[u64; TRAFFIC]) -> [u64; TRAFFIC] {
+    std::array::from_fn(|i| now[i].wrapping_sub(before[i]))
+}
+
+fn window_line(k: usize, kind: &str, (start, len): (usize, usize), mapped: u64, t: [u64; TRAFFIC]) -> String {
+    format!(
+        "D3D12.X: window {k} ({kind}, {start:#x}..{:#x}): {} MB mapped; since the last line {} KB up, {} pages written, {} KB read back, {} tiles filled",
+        start + len,
+        mapped >> 20,
+        t[Traffic::Up as usize] >> 10,
+        t[Traffic::Written as usize],
+        t[Traffic::Back as usize] >> 10,
+        t[Traffic::Filled as usize]
+    )
+}
+
+fn outside_line(outside: &[u64; PATHS], written: u64) -> String {
+    let parts: Vec<String> = (0..PATHS).filter(|&i| outside[i] != 0).map(|i| format!("{} {}", outside[i], NAMES[i])).collect();
+    let total: u64 = outside.iter().sum();
+    let by_path = if parts.is_empty() { String::new() } else { format!(" ({})", parts.join(", ")) };
+    format!("D3D12.X: outside every window: since the last line {total} addresses given to the GPU{by_path}, {written} pages written")
+}
+
+fn log(now: &Totals, before: &Totals) {
+    let Some(u) = crate::gpu::uma::get() else { return };
+    let mapped = super::sparse::mapped_by_window();
+    for k in 0..MAX_HEAP_WINDOWS {
+        let Some(kind) = kind(u, k) else { continue };
+        let (start, len) = u.window(k);
+        let bytes = if u.is_committed_window(k) { len as u64 } else { mapped.get(&start).copied().unwrap_or(0) };
+        let t = delta(&now.counts[k], &before.counts[k]);
+        if bytes != 0 || t.iter().any(|&n| n != 0) {
+            crate::xlog_info!("{}", window_line(k, kind, (start, len), bytes, t));
+        }
+    }
+    let outside: [u64; PATHS] = std::array::from_fn(|i| now.outside[i].wrapping_sub(before.outside[i]));
+    let written = delta(&now.counts[MAX_HEAP_WINDOWS], &before.counts[MAX_HEAP_WINDOWS])[Traffic::Written as usize];
+    crate::xlog_info!("{}", outside_line(&outside, written));
+}
+
+/// Starts the lines (`XCL_WINDOW_STATS`).
+pub fn start() {
+    let Some(every) = seconds() else { return };
+    let _ = std::thread::Builder::new().name("xcl-window-stats".into()).spawn(move || {
+        let mut before = totals();
+        loop {
+            std::thread::sleep(Duration::from_secs(every));
+            let now = totals();
+            log(&now, &before);
+            before = now;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::uma::WINDOW;
+
+    /// With 16 windows an address is in its sparse, coherent or view window; below the base,
+    /// past a coherent window's committed bytes and past the last window it is in none.
+    #[test]
+    fn an_address_is_placed_in_its_window_or_none() {
+        let u = Uma::for_runtime_windows(16 << 20, 512 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let b = u.base();
+        assert_eq!(place(&u, b + 0x2001_0000), Some((0, "sparse")));
+        assert_eq!(place(&u, b + 3 * WINDOW + 5), Some((3, "sparse")));
+        assert_eq!(place(&u, b + 4 * WINDOW), Some((4, "coherent")));
+        assert_eq!(place(&u, b + 4 * WINDOW + (512 << 20)), None, "past the committed bytes");
+        assert_eq!(place(&u, b + 5 * WINDOW + 0x1000), Some((5, "view")));
+        assert_eq!(place(&u, b + 10 * WINDOW + WINDOW - 1), Some((10, "view")));
+        assert_eq!(place(&u, b + 11 * WINDOW), None, "the empty windows after the views");
+        assert_eq!(place(&u, b - 1), None, "below the base");
+        assert_eq!(place(&u, b + MAX_HEAP_WINDOWS * WINDOW), None, "past the last window");
+    }
+
+    /// With 4 windows there are no view windows: an address where 16 would have them lies in
+    /// none.
+    #[test]
+    fn a_view_address_with_four_windows_is_in_no_window() {
+        let u = Uma::for_runtime_windows(16 << 20, 512 << 20, 4).expect("4-window aperture");
+        let b = u.base();
+        assert_eq!(place(&u, b), Some((0, "sparse")));
+        assert_eq!(place(&u, b + 3 * WINDOW), Some((3, "coherent")));
+        assert_eq!(place(&u, b + 5 * WINDOW + 0x1000), None);
+        assert!(!u.is_view(b + 5 * WINDOW + 0x1000));
+    }
+
+    #[test]
+    fn the_lines_name_the_window_and_the_paths_outside() {
+        let t = [3 << 20, 1200, 64 << 10, 52];
+        assert_eq!(
+            window_line(5, "view", (0x50_0000_0000, WINDOW), 1536 << 20, t),
+            "D3D12.X: window 5 (view, 0x5000000000..0x5100000000): 1536 MB mapped; since the last line 3072 KB up, 1200 pages written, 64 KB read back, 52 tiles filled"
+        );
+        let mut outside = [0u64; PATHS];
+        assert_eq!(outside_line(&outside, 0), "D3D12.X: outside every window: since the last line 0 addresses given to the GPU, 0 pages written");
+        outside[Path::RootView as usize] = 12;
+        outside[Path::MeshStage as usize] = 3;
+        assert_eq!(
+            outside_line(&outside, 40),
+            "D3D12.X: outside every window: since the last line 15 addresses given to the GPU (12 root views, 3 mesh stage views), 40 pages written"
+        );
+        assert_eq!(
+            outside_address(Path::MeshStage, 0x7f12_3400_0000, 0x1_0000, "a GPU view of the title's memory"),
+            "D3D12.X: XCL_WINDOW_STATS: mesh stage views at 0x7f1234000000 (65536 bytes) lies in no memory window: a GPU view of the title's memory"
+        );
+        assert_eq!(delta(&[5, 0, 0, 0], &[2, 0, 0, 0]), [3, 0, 0, 0]);
+    }
+}

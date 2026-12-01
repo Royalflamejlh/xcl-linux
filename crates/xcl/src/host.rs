@@ -90,6 +90,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::state::set_boot(boot.clone());
     crate::ram_budget::start();
     crate::hle::d3d12x::mem_map::start();
+    crate::hle::d3d12x::window_stats::start();
     if let Err(e) = crate::hle::d3d12x::present::preparation::before_guest(&boot) {
         crate::xlog_error!("Shader preparation: {e}");
         eprintln!("xcl: {e}");
