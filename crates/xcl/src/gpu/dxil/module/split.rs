@@ -155,7 +155,7 @@ impl Shader {
         {
             return None;
         }
-        if self.m.blocks.iter().map(|b| self.m.dispatch_block_cost(b)).sum::<usize>() <= limit { return None; }
+        if self.m.dispatch_cost() <= limit { return None; }
         let mut prefix = Vec::new();
         if let Some(tid) = split_tid {
             let end = self.m.blocks[0].iter().position(|&i| Value::Inst(i) == tid)?;
@@ -717,6 +717,11 @@ impl Module {
             globals: self.globals.clone(),
             ..Self::new()
         }
+    }
+
+    /// What a dispatch chain weighs against its piece limit.
+    pub(crate) fn dispatch_cost(&self) -> usize {
+        self.blocks.iter().map(|b| self.dispatch_block_cost(b)).sum()
     }
 
     // Budget for counter retry loops that the driver may inline at every call site.

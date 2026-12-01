@@ -109,11 +109,12 @@ pub fn compact_mode() -> Option<bool> {
     }
 }
 
-/// Non-default `XCL_DIRECT_COMPACT_NEST` and `XCL_WAVE64_IDIOMS=0` cache tag for the translated cache identity.
+/// Non-default `XCL_DIRECT_COMPACT_NEST`, `XCL_WAVE64_IDIOMS=0` and `XCL_WAVE64_LANE_LOOP` cache tags for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
     let tags = [
         super::compact::nest_mode().cache_tag(),
         (!super::idioms::enabled()).then(|| "xcl-wave64-idioms-0".to_string()),
+        super::lane_loop::cache_tag(),
     ];
     let tags: Vec<String> = tags.into_iter().flatten().collect();
     (!tags.is_empty()).then(|| tags.join("-"))
@@ -557,35 +558,7 @@ fn translate_on_this_thread(
         }
         let end = if es_block { switch.unwrap() } else { exit };
         if cfg.headers.contains(&b) {
-            if let Some((cap, inside)) = &passes {
-                // this entry of the loop has a pass less (`Em::loop_guard`'s `xcl_n<k>`), and the
-                // loops directly inside it start afresh. In a reducible CFG every path that enters
-                // a loop, first or again, passes the head of the loop around it, which lies outside
-                // the inner one: a reset there is one on each entry. A loop that runs out leaves to
-                // `end` and ends the lane's program, where the HLSL path's break goes on after the
-                // loop: both end a loop that ran away, neither gives a right result.
-                let var = VAR_LOOP_PASSES + b as u32;
-                let n = lw.rd(var);
-                let none = lw.cmpc(Pred::Eq, n, 0);
-                let cont = lw.block(Some(1));
-                lw.cond_br(none, end, cont);
-                lw.s.m.set_block(cont);
-                let one = lw.c(1);
-                let n = lw.sub(n, one);
-                lw.wr(var, n);
-                for &c in inside.get(&b).into_iter().flatten() {
-                    lw.wr(VAR_LOOP_PASSES + c as u32, *cap);
-                }
-            }
-            // a lane's loop iterations are capped (the recompiler's LOOP_GUARD)
-            let left = lw.rd(VAR_BUDGET);
-            let none = lw.cmpc(Pred::Eq, left, 0);
-            let cont = lw.block(Some(1));
-            lw.cond_br(none, end, cont);
-            lw.s.m.set_block(cont);
-            let one = lw.c(1);
-            let l = lw.sub(left, one);
-            lw.wr(VAR_BUDGET, l);
+            loop_head(&mut lw, b, passes.as_ref(), end);
         }
         for &i in &cfg.blocks[b].insts {
             lw.reload = reloads.get(b, i);
@@ -811,6 +784,7 @@ impl Lw {
             mask_override: None,
             local_masks: false,
             writes_lds: split && crate::gpu::recomp::emit::lds_order_wanted() && crate::gpu::recomp::emit::writes_lds(insts),
+            lane_loop: None,
             exchange_error: None,
             pc: 0,
         };
@@ -1288,12 +1262,46 @@ pub fn compute_gate(lw: &mut Lw, st: &ComputeStart, leave: bool) -> Value {
     lw.land(st.runs, st.inside)
 }
 
+/// The head of loop `b` of a compute program: a pass less of its count (`loop_passes`) and of
+/// the lane's budget, to `end` when either has run out.
+pub(super) fn loop_head(lw: &mut Lw, b: usize, passes: Option<&(Value, BTreeMap<usize, Vec<usize>>)>, end: Block) {
+    if let Some((cap, inside)) = passes {
+        // this entry of the loop has a pass less (`Em::loop_guard`'s `xcl_n<k>`), and the
+        // loops directly inside it start afresh. In a reducible CFG every path that enters
+        // a loop, first or again, passes the head of the loop around it, which lies outside
+        // the inner one: a reset there is one on each entry. A loop that runs out leaves to
+        // `end` and ends the lane's program, where the HLSL path's break goes on after the
+        // loop: both end a loop that ran away, neither gives a right result.
+        let var = VAR_LOOP_PASSES + b as u32;
+        let n = lw.rd(var);
+        let none = lw.cmpc(Pred::Eq, n, 0);
+        let cont = lw.block(Some(1));
+        lw.cond_br(none, end, cont);
+        lw.s.m.set_block(cont);
+        let one = lw.c(1);
+        let n = lw.sub(n, one);
+        lw.wr(var, n);
+        for &c in inside.get(&b).into_iter().flatten() {
+            lw.wr(VAR_LOOP_PASSES + c as u32, *cap);
+        }
+    }
+    // a lane's loop iterations are capped (the recompiler's LOOP_GUARD)
+    let left = lw.rd(VAR_BUDGET);
+    let none = lw.cmpc(Pred::Eq, left, 0);
+    let cont = lw.block(Some(1));
+    lw.cond_br(none, end, cont);
+    lw.s.m.set_block(cont);
+    let one = lw.c(1);
+    let l = lw.sub(left, one);
+    lw.wr(VAR_BUDGET, l);
+}
+
 /// A compute program's count of passes for each entry of a loop (the HLSL compute mode's
 /// `xcl_cap`): the dispatch's share for a group (`IO_LOOP_BUDGET`, loaded once in the entry
 /// block; 0 = not known: `LOOP_BUDGET`) among its `threads`, between `DISPATCH_LOOP_PASSES_MIN`
 /// and `LOOP_BUDGET`, set there for every loop. Returns it and the loops directly inside each
 /// loop (`cfg::loop_parents`), whose counts that loop's head sets back to it.
-fn loop_passes(lw: &mut Lw, cfg: &Cfg, threads: u32) -> (Value, BTreeMap<usize, Vec<usize>>) {
+pub(super) fn loop_passes(lw: &mut Lw, cfg: &Cfg, threads: u32) -> (Value, BTreeMap<usize, Vec<usize>>) {
     use crate::gpu::recomp::{DISPATCH_LOOP_PASSES_MIN, IO_LOOP_BUDGET};
     let cur = lw.cur();
     let before = lw.s.m.set_insert_before_term(true);

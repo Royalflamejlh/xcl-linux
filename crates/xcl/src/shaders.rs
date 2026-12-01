@@ -37,7 +37,7 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "XCL_HEAP_WINDOWS" | "XCL_LDS_TOP" | "XCL_LINK_MEM" | "XCL_MEM_ACCESSORS" |
         "XCL_MW" | "XCL_PAGE_ALIAS" | "XCL_PER_LANE" | "XCL_PIXEL" |
         "XCL_RECOMP_DXIL" | "XCL_RECOMP_NO_STRUCTURED" | "XCL_SAFE_BARRIER" |
-        "XCL_SPLIT_WAVE64" | "XCL_WAVE64_IDIOMS" | "XCL_WAVE64_SPIN" | "XCL_WT" | "XCL_X64_ALL_MASKS" |
+        "XCL_SPLIT_WAVE64" | "XCL_WAVE64_IDIOMS" | "XCL_WAVE64_LANE_LOOP" | "XCL_WAVE64_SPIN" | "XCL_WT" | "XCL_X64_ALL_MASKS" |
         "XCL_XC" | "XCL_XS" | "XCL_XW" | "XCL_X_FAIL" | "XCL_X_LDS_ORDER" |
         "XCL_X_LDS_TOP" | "XCL_X_SLOT" | "XCL_X_SPIN" | "XCL_X_THREADS" | "XCL_X_WAVES")
 }
@@ -146,6 +146,14 @@ fn warm_settings_keep_the_wave64_idioms_switch_on_both_backends() {
     let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
     assert_ne!(key(&[]), key(&[("XCL_WAVE64_IDIOMS", "0")]));
     assert_ne!(key(&[("XCL_DIRECT_DXIL", "1")]), key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_WAVE64_IDIOMS", "0")]));
+}
+
+#[cfg(test)]
+#[test]
+fn warm_settings_keep_the_wave64_lane_loop_switch_on_both_backends() {
+    let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+    assert_ne!(key(&[]), key(&[("XCL_WAVE64_LANE_LOOP", "1")]));
+    assert_ne!(key(&[("XCL_DIRECT_DXIL", "1")]), key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_WAVE64_LANE_LOOP", "1")]));
 }
 
 #[cfg(test)]

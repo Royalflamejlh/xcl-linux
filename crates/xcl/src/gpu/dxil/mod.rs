@@ -18,6 +18,7 @@ pub mod container;
 pub mod coverage;
 pub mod graphics;
 pub mod kernel;
+pub(crate) mod lane_loop;
 mod lanes;
 mod idioms;
 mod mask_exchange;

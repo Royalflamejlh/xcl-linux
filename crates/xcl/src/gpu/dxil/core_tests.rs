@@ -1298,7 +1298,8 @@ fn endless_storing_loop() -> Vec<u8> {
 /// The direct translator's compute loops on the GPU (the HLSL path's
 /// `gpu_compute_loop_passes_follow_the_dispatch`): an entry of a loop runs the passes the
 /// dispatch's share gives a thread (`IO_LOOP_BUDGET` among the group's threads, between 1024
-/// and 65 536; 0: the lane's 65 536), the same in every thread, in wave32 and split wave64. A
+/// and 65 536; 0: the lane's 65 536), the same in every thread, in wave32, split wave64 and the
+/// lane loop. A
 /// loop that runs out ends the thread's program (the HLSL path goes on after it): the last
 /// store shows where. Each entry of an inner loop has a fresh count: three entries of 1024
 /// passes run under a share of 1024, and a 1025th pass in one entry ends the program.
@@ -1312,26 +1313,27 @@ fn gpu_direct_compute_loop_passes_follow_the_dispatch() {
     }
     let threads = 64u32;
     let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
-    for wave64 in [false, true] {
+    for (wave64, lane_loop) in [(false, false), (true, false), (true, true)] {
         let o = KernelOptions { wave64, split: wave64, mem_windows: 1, sampler_base: 0 };
         let run = |code: &[u8], slot: u32| -> u32 {
-            let k = super::kernel::translate_compute(code, o, &cs).unwrap_or_else(|e| panic!("{e}"));
+            let k = if lane_loop { super::lane_loop::translate(code, o, &cs, &[]) } else { super::kernel::translate_compute(code, o, &cs) };
+            let k = k.unwrap_or_else(|e| panic!("{e}"));
             let mut io = vec![0u32; KERNEL_SGPRS];
             io[IO_LOOP_BUDGET] = slot;
             let mem = runner::dispatch(&k.dxil, [1, 1, 1], &io, &vec![0xFFFF_FFFFu32; threads as usize]).expect("GPU run");
             for (t, &got) in mem.iter().take(threads as usize).enumerate() {
-                assert_eq!(got, mem[0], "wave64 {wave64}, slot {slot}: thread {t}");
+                assert_eq!(got, mem[0], "wave64 {wave64}, lane loop {lane_loop}, slot {slot}: thread {t}");
             }
             mem[0]
         };
         // (the slot, passes): not known; 5000 a thread; shares below and above the bounds
         for (slot, passes) in [(0u32, 65_536u32), (threads * 5000, 5000), (1, 1024), (u32::MAX, 65_536)] {
-            assert_eq!(run(&endless_storing_loop(), slot), passes, "wave64 {wave64}, slot {slot}");
+            assert_eq!(run(&endless_storing_loop(), slot), passes, "wave64 {wave64}, lane loop {lane_loop}, slot {slot}");
         }
-        assert_eq!(run(&counted_loops(1024, 3), 1), 3 * 1024, "wave64 {wave64}: three entries of 1024");
-        assert_eq!(run(&counted_loops(1025, 3), 1), 1024, "wave64 {wave64}: a 1025th pass");
-        assert_eq!(run(&counted_loops(1025, 3), 0), 3 * 1025, "wave64 {wave64}: no share");
-        assert_eq!(run(&counted_loops(0, 1), 1), 1024, "wave64 {wave64}: an endless inner loop");
+        assert_eq!(run(&counted_loops(1024, 3), 1), 3 * 1024, "wave64 {wave64}, lane loop {lane_loop}: three entries of 1024");
+        assert_eq!(run(&counted_loops(1025, 3), 1), 1024, "wave64 {wave64}, lane loop {lane_loop}: a 1025th pass");
+        assert_eq!(run(&counted_loops(1025, 3), 0), 3 * 1025, "wave64 {wave64}, lane loop {lane_loop}: no share");
+        assert_eq!(run(&counted_loops(0, 1), 1), 1024, "wave64 {wave64}, lane loop {lane_loop}: an endless inner loop");
     }
 }
 
