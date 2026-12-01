@@ -158,7 +158,7 @@ destination, 0 in every lane), which are the same in both halves either way.
 
 Sequences around a whole-wave value that are exact without its exchange (`gpu/dxil/idioms.rs`,
 the direct translator's compute and mesh programs without LDS; `XCL_WAVE64_IDIOMS=0` turns them
-off, and is part of the translated cache's identity).
+off, and is part of the translated cache's identity and the warm pipeline library's settings).
 
 **A local vote.** `s_cbranch_execz` forward over lane work: the `if` of a shader
 (`v_cmp`, `s_and_saveexec_b64`, `s_cbranch_execz`, the body, `s_or_b64 exec, exec, saved`). A
