@@ -82,7 +82,14 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   threads waiting for that lock in the same call (`linux/prof a` and `linux/prof a --off`). The title's
   `VirtualQuery` is XCL's (`hle/kernelx.rs`), whose shortcut covers a committed coherent window only; XCL's own
   `readable` checks and the title's physical-page calls (0.3 to 1.5 s of every 2 s late in a run) go the same way.
-  Upstream has open work on it: xcl-dev/xcl#3575, #3021, #647, issue #2389. Not fixed here yet.
+  Upstream has open work on it: xcl-dev/xcl#3575 (merged here), #3021, #647, issue #2389.
+  **`XCL_LOOK_STATS=2` names the caller** (a line every 10 s for each call site that asks the system about
+  memory): in one run of 1,026 s, one site of XCL's own, the Wine path of the function that reads a title's
+  memory for a texture (`title_textures::read_committed_into`), made 150,000 to 195,000 `VirtualQuery` calls a
+  second for 2.3 to 3.6 s of thread time a second. On Windows that function makes one `ReadProcessMemory` for the
+  range; under Wine it asks region by region, and with per-level texture pages the regions are small. Then: the
+  write-watch reads (0.44 s a second), the sum of the process's commit over the whole address space (0.6 s a
+  walk, 0.25 s a second), the title's physical-page calls (0.18 s a second). Not fixed here yet.
 - **A run without a time limit ended at 1,030 s** (frame 2,150): the GPU stood at 100 % for over 30 s on work
   that did not finish (XCL: "the queue has not reached fence value ... after 5000 ms", three times), nothing was
   presented, and the title's own stall watchdog ended it. No device removal, no NVIDIA message; RAM peaked at
