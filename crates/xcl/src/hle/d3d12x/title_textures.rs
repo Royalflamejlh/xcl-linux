@@ -3554,7 +3554,9 @@ pub(super) unsafe fn read_committed_into(at: usize, out: &mut [u8]) {
     let Some(limit) = at.checked_add(len) else { return out.fill(0) };
     // (the coherent window is committed as a whole: no `VirtualQuery`, which sizes a region by
     // walking it)
-    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len)) {
+    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len))
+        || super::sparse::known_readable(at, limit)
+    {
         std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), len);
         return;
     }
