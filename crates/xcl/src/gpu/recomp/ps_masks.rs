@@ -464,8 +464,8 @@ fn run(insts: &[Decoded], succ: &[Vec<usize>], indirect: &[bool], z: &[u128], re
 
 /// The forward `s_cbranch_execz` skips over image samples with implicit derivatives that a pixel
 /// shader runs through with EXEC 0 instead: the region writes no EXEC, exports nothing, runs
-/// nothing EXEC does not mask, is left only at its end, and no SGPR or SCC it writes is read
-/// after it before being written again.
+/// nothing EXEC does not mask, branches only forward and is left only at its end, and no SGPR
+/// or SCC it writes is read after it before being written again.
 pub fn flat_skips(insts: &[Decoded], wave64: bool) -> BTreeSet<u64> {
     let exec = exec_mask(wave64);
     let pcs: BTreeMap<u64, usize> = insts.iter().enumerate().map(|(i, d)| (d.pc, i)).collect();
@@ -486,7 +486,7 @@ pub fn flat_skips(insts: &[Decoded], wave64: bool) -> BTreeSet<u64> {
             scc |= writes_scc(nk);
             derivatives |= (nk.starts_with("IMAGE_SAMPLE") || nk.starts_with("IMAGE_GATHER4") || nk == "IMAGE_GET_LOD") && !nk.contains("_L") && !nk.contains("_D");
             !indirect[k]
-                && succ[k].iter().all(|&s| s > b && s <= t)
+                && succ[k].iter().all(|&s| s > k && s <= t)
                 && writes(dk, wave64) & exec == 0
                 && !matches!(nk, "EXP" | "S_ENDPGM" | "V_WRITELANE_B32")
                 && !nk.starts_with("S_SENDMSG")
@@ -695,5 +695,20 @@ mod tests {
         let load = ("S_LOAD_DWORDX8", "ENC_SMEM", vec![("SDATA", 16), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]);
         assert_eq!(flat_of(&with(&[load, sample.clone()], &[sample_lz.clone()])), [false]);
         assert_eq!(flat_of(&with(&[sop1("S_MOV_B32", 24, 129), sample.clone()], &[sample_lz])), [false]);
+    }
+
+    #[test]
+    fn execz_skips_over_a_loop_keep_the_branch() {
+        let cmpx = ("V_CMPX_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 2)]);
+        let sample = ("IMAGE_SAMPLE", "ENC_MIMG", vec![("VDATA", 4), ("VADDR", 2), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)]);
+        let words = |p: &[I]| -> u64 { p.iter().map(|(n, e, f)| encode(n, e, f, None).unwrap().len() as u64 / 4).sum() };
+        let body: Vec<I> = vec![sample, ("V_CMP_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 4)])];
+        let back = branch("S_CBRANCH_VCCZ", (-(words(&body) as i64 + 1)) as u16 as u64);
+        let mut region = body;
+        region.push(back);
+        let mut prog = vec![sop1("S_MOV_B64", 20, 126), cmpx, branch("S_CBRANCH_EXECZ", words(&region))];
+        prog.extend(region);
+        prog.push(sop1("S_MOV_B64", 126, 20));
+        assert_eq!(flat_of(&prog), [false]);
     }
 }
