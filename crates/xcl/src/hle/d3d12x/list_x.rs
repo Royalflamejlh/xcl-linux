@@ -103,7 +103,18 @@ fn once(counter: &AtomicU64, n: u64) -> bool {
 /// whole target with the pipeline `pso` under the root signature `rs`, its texture at `table` in
 /// the view heap `heap`. Past the hooks of a title's calls: nothing of it is kept as the
 /// title's, and what the title had set is set again (`restore_after_own_pass`).
+///
+/// A predicate the title set with SetPredicationBufferX would decide these draws too: it is
+/// taken off for the pass and set again after it from the list's own copy of its value
+/// (`pred_buf`), which is what the title's call latched, whatever the title's memory holds by
+/// then (found by thehollowedone, xcl-dev/xcl#3089). A predicate the title sets by the PC's own
+/// call, which XCL does not follow, still decides them.
 pub(super) unsafe fn depth_only_pass(list: *mut c_void, heap: usize, rs: usize, pso: usize, table: u64, draws: &[(usize, u32, u32, [u32; 2])]) {
+    let predicate = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(list as usize))).and_then(|s| Some((s.predication?, s.pred_buf.as_ref()?.as_raw() as usize)).filter(|_| s.pred_in_state));
+    let set_predication = pc::<unsafe extern "system" fn(*mut c_void, usize, u64, D3D12_PREDICATION_OP)>(list, PC_SET_PREDICATION);
+    if predicate.is_some() {
+        set_predication(list, 0, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    }
     pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize)>(list, PC_SET_DESCRIPTOR_HEAPS)(list, 1, &heap);
     pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_GRAPHICS_ROOT_SIGNATURE)(list, rs);
     pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, pso);
@@ -119,6 +130,9 @@ pub(super) unsafe fn depth_only_pass(list: *mut c_void, heap: usize, rs: usize, 
         pc::<unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32)>(list, PC_DRAW_INSTANCED)(list, 3, 1, 0, 0);
     }
     restore_after_own_pass(list);
+    if let Some((op, buffer)) = predicate {
+        set_predication(list, buffer, 0, op);
+    }
 }
 
 /// After a graphics pass of XCL's own on `list` that set a view heap, a root signature, a
