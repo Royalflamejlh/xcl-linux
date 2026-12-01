@@ -1374,7 +1374,11 @@ pub(crate) fn direct_compute(blob: &[u8], sampler_base: u32, windows: u32, split
             }
         }
     }
-    let k = crate::gpu::dxil::kernel::translate_compute_rodata(code, o, &cs, &rodata)?;
+    let lane_loop = crate::gpu::dxil::lane_loop::choose(code, o, &cs, &rodata, crate::gpu::dxil::lane_loop::mode());
+    let k = match lane_loop {
+        Some(k) => k,
+        None => crate::gpu::dxil::kernel::translate_compute_rodata(code, o, &cs, &rodata)?,
+    };
     dump_direct(blob, &k.dxil);
     Ok(Compiled { dispatch_chain: k.dispatch_chain, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
 }

@@ -158,6 +158,7 @@ pub fn compact_nest_tag() -> Option<String> {
         (!super::lane_spill::enabled()).then(|| "xcl-spill-forward-0".to_string()),
         exchange_counts().then(|| "xcl-exchange-counts".to_string()),
         (spin_log2() != 20).then(|| format!("xcl-wave64-spin-{}", spin_log2())),
+        super::lane_loop::cache_tag(),
     ];
     let tags: Vec<String> = tags.into_iter().flatten().collect();
     (!tags.is_empty()).then(|| tags.join("-"))
@@ -196,7 +197,7 @@ thread_local! {
 /// (`docs/wave64-on-wave32.md`). A compute or mesh group with an upper half (more than 32
 /// threads; a smaller one has no partner in the split form either) that nothing keeps in the
 /// split form (`split_reasons`). Every other program keeps the split form.
-fn lone_halves(entry: &Entry, insts: &[Decoded]) -> bool {
+pub(super) fn lone_halves(entry: &Entry, insts: &[Decoded]) -> bool {
     let (threads, compute): (u32, bool) = match entry {
         Entry::Compute(cs) => (cs.threads.iter().product(), true),
         Entry::Mesh(ms) => (ms.threads, false),
@@ -925,6 +926,7 @@ impl Lw {
             mask_override: None,
             local_masks: false,
             writes_lds: split && !lone && crate::gpu::recomp::emit::lds_order_wanted() && crate::gpu::recomp::emit::writes_lds(insts),
+            lane_loop: None,
             exchange_error: None,
             pc: 0,
         };

@@ -263,6 +263,29 @@ and reason.
   mask's number only lane by lane, would be exact as lone halves (its lanes are the console's)
   and stays split.
 
+## The lane loop
+
+A split compute program can instead run with nothing to synchronise (`gpu/dxil/lane_loop.rs`):
+one thread executes a whole console wave. A group of N threads is declared as `ceil(N / 64)`
+threads, thread `x` being console wave `x`; each VGPR the program names is 64 dwords local to
+the thread, EXEC / VCC and the other masks are the scalars they already were, and a vector
+instruction is a loop over the 64 lanes around its ordinary lowering, with the lane's bit of
+EXEC as the guard. A mask is gathered bit by bit and a lane read (`v_readlane`,
+`v_readfirstlane`, DPP, `ds_swizzle`, `v_permlane(x)16`, `ds_bpermute`) reads the register's
+array, so both are whole once the last lane has run, and the scalar results are taken there.
+An instruction that reads other lanes of a register it writes keeps its results aside until
+every lane has read. Lanes past the group's threads or the dispatch's thread limits never run,
+whatever the program does to EXEC. LDS stays group-shared and its accesses are in the console's
+order, instruction by instruction, with no meeting.
+
+It costs up to 64 lanes of arithmetic in one thread and 256 bytes of thread-local memory per
+VGPR, so it is a fallback: `direct_compute` (`recomp/pso.rs`) takes it for a split program of
+at most `lane_loop::MAX_WORDS` (512) code dwords, `XCL_WAVE64_LANE_LOOP=1` for every one the
+form takes and `=0` for none. The form refuses, and the split form runs: `s_barrier` in a group
+of several console waves (the wave threads would need a barrier that survives a wave leaving
+early), `v_movrel*`, scratch memory, image stores and atomics, and a lane read of anything but
+a VGPR as the instruction found it. Not measured on a GPU yet.
+
 ## Vertex and pixel shaders
 
 The driver picks the wave size of a VS or PS (HLSL has no `[WaveSize]` for them), and on a

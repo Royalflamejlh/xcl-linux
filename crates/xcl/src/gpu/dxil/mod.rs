@@ -20,6 +20,7 @@ pub mod container;
 pub mod coverage;
 pub mod graphics;
 pub mod kernel;
+pub(crate) mod lane_loop;
 mod lane_spill;
 mod lanes;
 mod mask_exchange;
