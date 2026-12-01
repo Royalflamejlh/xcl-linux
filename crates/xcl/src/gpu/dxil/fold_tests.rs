@@ -556,8 +556,39 @@ fn gpu_folded_wave64_matches_the_console_wave() {
             for (k, (w, g)) in want.iter().zip(&got).enumerate() {
                 assert_eq!(g, w, "{what}, {:?}, lane s3 = {}: thread {} dword {}", cs.threads, sgprs[3], k / SLOT, k % SLOT);
             }
+            let split = kernel::translate_compute(&code, o, &cs).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let by_split = runner::dispatch(&split.dxil, [1; 3], &io, &vec![0; want.len()]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(got == by_split, "{what}, {:?}, lane s3 = {}: the split form", cs.threads, sgprs[3]);
         }
     }
+}
+
+/// `global_store_dword_addtid` and a buffer store through an ADD_TID V# address by the
+/// console lane in both halves.
+#[test]
+fn gpu_folded_wave64_counts_the_console_lane_in_add_tid_accesses() {
+    match runner::wave32_supported() {
+        Ok(true) => {}
+        Ok(false) => return runner::skip_test("no wave32"),
+        Err(_) => return runner::skip_test("no GPU"),
+    }
+    let ident = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let code = asm(&[
+        i("S_MOV_B32", "ENC_SOP1", &[("SDST", 20), ("SSRC0", 128)]),
+        i("S_MOV_B32", "ENC_SOP1", &[("SDST", 21), ("SSRC0", 128)]),
+        i("GLOBAL_STORE_DWORD_ADDTID", "ENC_FLAT_GLBL", &[("DATA", 0), ("SADDR", 20)]),
+        lit("S_MOV_B32", "ENC_SOP1", &[("SDST", 24), ("SSRC0", 255)], 0x100),
+        lit("S_MOV_B32", "ENC_SOP1", &[("SDST", 25), ("SSRC0", 255)], 4 << 16),
+        i("S_MOV_B32", "ENC_SOP1", &[("SDST", 26), ("SSRC0", 128 + 64)]),
+        lit("S_MOV_B32", "ENC_SOP1", &[("SDST", 27), ("SSRC0", 255)], ident | 20 << 12 | 1 << 23),
+        i("BUFFER_STORE_DWORD", "ENC_MUBUF", &[("VDATA", 0), ("SRSRC", 6), ("SOFFSET", 128)]),
+        i("S_ENDPGM", "ENC_SOPP", &[]),
+    ]);
+    let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    let k = kernel::translate_folded(&code, o, &cs64(), &[]).unwrap();
+    let got = runner::dispatch(&k.dxil, [1; 3], &[0; 128], &[0; 128]).unwrap();
+    let want: Vec<u32> = (0..128).map(|t| t % 64).collect();
+    assert_eq!(got[..128], want[..]);
 }
 
 /// A dispatch with thread limits: the lanes past a limit run nothing, in either half.
@@ -648,10 +679,37 @@ fn a_compare_into_the_sgpr_it_reads_runs_its_upper_half_first() {
 fn what_the_rewrite_does_not_cover_is_refused_with_its_reason() {
     let refused = |list: &[I]| fold(&asm(list), &cs64()).err();
     assert_eq!(refused(&[i("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 6), ("ADDR", 4), ("DATA0", 1)])]), Some("ds_(b)permute"));
-    assert_eq!(refused(&[i("V_MOV_B32", "ENC_VOP1", &[("VDST", 128), ("SRC0", 128)])]), Some("too many VGPRs for two lanes per host lane"));
+    assert_eq!(refused(&[i("V_MOV_B32", "ENC_VOP1", &[("VDST", 127), ("SRC0", 128)])]), Some("too many VGPRs for two lanes per host lane"));
     assert_eq!(refused(&[i("S_SETPC_B64", "ENC_SOP1", &[("SSRC0", 4)])]), Some("a call or an indirect jump"));
     assert_eq!(refused(&[i("S_MOV_B32", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 252)])]), Some("vccz, execz or lds_direct as an operand"));
-    assert!(refused(&[i("V_MOV_B32", "ENC_VOP1", &[("VDST", 127), ("SRC0", 128)])]).is_none());
+    assert!(refused(&[i("V_MOV_B32", "ENC_VOP1", &[("VDST", 126), ("SRC0", 128)])]).is_none());
+    assert_eq!(refused(&[i("S_SUBVECTOR_LOOP_BEGIN", "ENC_SOPK", &[("SDST", 4), ("SIMM16", 0)])]), Some("s_subvector_loop"));
+}
+
+fn decoded(code: &[u8]) -> Vec<Decoded> {
+    let mut list = Vec::new();
+    let mut off = 0;
+    while off < code.len() {
+        let d = rdna2::decode(&code[off..], off as u64).unwrap();
+        off += d.len;
+        list.push(d);
+    }
+    list
+}
+
+#[test]
+fn an_sgpr_named_only_by_an_sdwa_operand_is_not_spare() {
+    let ext = 104 << 8 | 1 << 15 | 6 << 16 | 6 << 24;
+    let list = decoded(&asm(&[lit("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 0xF9), ("VSRC1", 1)], ext), i("S_ENDPGM", "ENC_SOPP", &[])]));
+    assert_eq!(list[0].variant, Variant::Sdwa);
+    let (pairs, rest) = spare_sgprs(&list).unwrap();
+    assert!(!pairs.iter().any(|&p| p == 104) && !rest.iter().any(|&r| r == 104 || r == 105), "{pairs:?} {rest:?}");
+}
+
+#[test]
+fn an_image_load_with_lwe_counts_its_status_dword() {
+    let list = decoded(&asm(&[i("IMAGE_LOAD", "ENC_MIMG", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("DMASK", 1), ("DIM", 1), ("UNORM", 1), ("LWE", 1)])]));
+    assert_eq!(vgprs(&list), 12);
 }
 
 /// A branch over more code than `s_branch` reaches becomes the compiler's far jump, and
