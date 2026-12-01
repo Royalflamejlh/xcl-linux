@@ -36,7 +36,14 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   With both, a dot grid covered part of the lit picture until #3209 (the console's pixel-shader export patches:
   a 32-bit target got its values as FP16) and #3188 were merged; the run with them showed none. #3209 is on by
   default and changes pixel shaders' translation, so the first launch after it translates them again.
-  #3340 / #3491 (`XCL_CAST_LIST=1`, one texture with both formats instead of the copy) are being tried.
+  #3340 / #3491 (`XCL_CAST_LIST=1`, one texture with both formats instead of the copy) are in too, off by default:
+  with them the light looked right but a fine checkerboard covered the sky (1 run), so the copy stays the default.
+- **Buildings, cars and poles draw with `XCL_UMA_WINDOWS=16 XCL_HEAP_WINDOWS=1`** (#3565, 1 run, 2026-12-01). With the
+  default 4 memory windows there are no view windows, so the title's GPU views of its CPU memory read 0, the mesh
+  programs read empty meshlet lists and draw nothing: only the sky, clouds and lights showed. With 16 (and the
+  alias copy, pair pages and #3209) everything drew, with visible glitches still to name; that run reached frame
+  1,520 and ended at 884 s on a breakpoint in the title (`+0x3bf4`, its own assertion), no NVIDIA messages.
+  `XCL_HEAP_WINDOWS` changes how every shader is translated: the first launch with it translates them again.
 - It boots and gets into the title, about 4,300 frames in a 15 minute run, at 3 to 5 frames a second in the world. It is not
   playable. A black ellipse over the middle of one night shot came from one pixel shader on the direct translator:
   32-lane waves whose pixels all took one side of a branch drew the other side's values on NVIDIA (a synthetic
