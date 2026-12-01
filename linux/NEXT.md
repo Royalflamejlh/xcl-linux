@@ -29,7 +29,9 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
 
 ## Where it stands (RTX 4060 Ti 16 GB and RTX 4070 12 GB, Wine 11.21, NVIDIA 615.71, 2026-11-30)
 
-- It boots and gets into the title, about 1,500 to 1,800 frames, at 1 to 5 frames a second. It is not playable.
+- It boots and gets into the title, about 1,800 to 2,100 frames in a 15 to 20 minute run, at 1 to 5 frames a second.
+  It is not playable. A black dome covers the middle of the picture since vertex and pixel shaders went to the
+  direct translator or the lone halves came in (not separated yet).
 - **How far it gets depends on the driver's shader cache more than on anything in this branch.** With
   `XCL_PSO_WAIT_MS` set, a pipeline that is not built when it is first used has its draws and dispatches left out,
   and on a cold cache that was tens of thousands of each in every run (XCL prints the two counts apart and at
@@ -57,9 +59,27 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
     HLSL path, and every run here had it. Without it (the default: all three stages direct), with the spin limit
     at 2^14 and the lone halves below, 1 run went past frame 2,060 with no work reported unfinished, the furthest
     here. It shows a black dome over the middle of the picture that the HLSL path did not; not traced.
-- This branch carries `XCL_WAVE64_SPIN_LOG2` (the split halves' spin limit, default 20) and Prime1997's lone
-  halves (a wave64 compute program proved independent of how its waves are cut runs as two halves that never
-  meet; `XCL_NATIVE_WAVE32=0` turns it off).
+- **A wave64 compute program on a 32-lane card takes the first of four forms that fits** (`docs/wave64-on-wave32.md`;
+  one cold pass on 2026-12-01, 2,682 compute records, 1,151 of them wave64):
+  1. lone halves (Prime1997's: proved independent of how its waves are cut, the halves never meet;
+     `XCL_NATIVE_WAVE32=0` turns it off): 351 programs;
+  2. folded (ported from VIctory-NVIDIA: one host lane runs two console lanes, nothing is exchanged;
+     `XCL_WAVE64_FOLD=0`): 734 programs, their DXIL 1.11 times the split form's at the median;
+  3. the lane loop (one thread runs a wave's 64 lanes; small programs the fold refuses; `XCL_WAVE64_LANE_LOOP`):
+     none in that pass;
+  4. split, its exchanges cut down where a vote or a first-lane read needs none (`XCL_WAVE64_IDIOMS=0`): 66.
+  `XCL_WAVE64_SPIN_LOG2` sets the split halves' spin limit (default 20; the runs here use 14).
+  With all of it on, 1 run of 855 s reached frame 1,820 with no crash, no device removal and no work reported
+  unfinished. GPU time of the folded form against the split form is not measured here; a port of the same idea
+  upstream measured 1.27 times the split form's time (xcl-dev/xcl#3529).
+- `XCL_PSO_TRACE=1` follows every shader through the log: its translation (stage, record, form, sizes), each cache
+  decision, each pipeline handed to the driver by the title or a launch-pass worker and what came back.
+  `linux/psotrace <log>` sums it up; `linux/README.md`, "Following a shader through the log". It found a folded
+  program of 4.35 MB of DXIL that the driver's compiler did not finish in ten minutes: folding had cost it its
+  compact form. Such a program is no longer folded.
+- The launch pass's driver compiles are long: in that cold pass 1,362 compute pipelines took 9,297 s in all across
+  16 workers (median 1.0 s, 95th percentile 29.5 s, the slowest 117 s). A chained program is built whole first and
+  in pieces only if that fails.
 - Runs end in one of three ways, none solved (the notes are in `linux/README.md`, "Finding a GPU hang"):
   - indirect compute dispatches whose group counts grow every frame (one from 248 to 274,608 groups in 36 s, 2.7 ms
     to over 2 s), until XCL's queue watchdog ends the run. This is the default. `XCL_INDIRECT_MAX_GROUPS=32768`
