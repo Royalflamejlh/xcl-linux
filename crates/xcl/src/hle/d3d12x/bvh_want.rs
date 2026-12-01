@@ -95,28 +95,35 @@ const REHYDRATED_MOST: u64 = 64 << 20;
 /// for them – the structure's own nodes, as a top level's build and a ray read them, were not
 /// the rehydration. The root node is laid out last, so its tile ends the structure. The size
 /// is read from the streamed (compressed) header, at its CPU view.
-pub fn rehydration(pso: usize, args: &[u8]) {
-    let Some(dest) = args.get(84..92).map(|b| u64::from_le_bytes(b.try_into().unwrap())) else { return };
+///
+/// Returns the range, which the caller has come back to the CPU view after the list (the
+/// rehydration is the GPU's only: the CPU view kept the streamed bytes, and every later fill of
+/// a tile from it – one given back and asked for again, linked again by a page mapping – put
+/// them back over the rehydrated structure, as an upload of a chunk found changed did).
+pub fn rehydration(pso: usize, args: &[u8]) -> Option<(u64, u64)> {
+    let dest = args.get(84..92).map(|b| u64::from_le_bytes(b.try_into().unwrap()))?;
     if !view_want::is_view(dest) {
-        return;
+        return None;
     }
     if super::real::pso_shaders(pso).map(|s| s.0) != Some(DECOMPRESS_HEADER) {
-        return;
+        return None;
     }
     let source = args.get(76..84).map_or(dest, |b| u64::from_le_bytes(b.try_into().unwrap()));
     let mut h = [0u8; 64];
     if !read_title(source, &mut h) {
-        return;
+        return None;
     }
     let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap());
     // (a compressed structure: word 0 bit 24, which DecompressHeader clears)
     if word(0) & 0x0100_0000 == 0 {
-        return;
+        return None;
     }
     let len = ((u64::from(word(0x30) & 0x3FFF_FFFF) & !7) << 3) + 128;
-    if len <= REHYDRATED_MOST {
-        view_want::want(Path::Bvh, dest, len);
+    if len > REHYDRATED_MOST {
+        return None;
     }
+    view_want::want(Path::Bvh, dest, len);
+    Some((dest, len))
 }
 
 fn ask(tiles: &[(u64, u64)]) {
