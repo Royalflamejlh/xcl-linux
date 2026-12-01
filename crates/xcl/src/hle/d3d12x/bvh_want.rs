@@ -79,6 +79,46 @@ fn read_title(va: u64, out: &mut [u8]) -> bool {
     unsafe { crate::hle::dstorage::read_own(c as usize, out.as_mut_ptr(), out.len()) }
 }
 
+/// XboxBvhBuilder's DecompressHeader, the first program of a rehydration (19 constants, then UAV
+/// u0 the compressed structure, u1 its destination)
+const DECOMPRESS_HEADER: u64 = 0x999c_5fa5_f4f5_d83c;
+/// the most a rehydration is asked for (the game's largest streamed bottom level: 3.75 MiB)
+const REHYDRATED_MOST: u64 = 64 << 20;
+
+/// A dispatch of pipeline `pso` with root arguments `args` on its way to the GPU: when it is a
+/// rehydration's DecompressHeader with its destination in a GPU view, the destination's tiles
+/// up to its root node are asked for. A retail title rehydrates the bottom levels it streams in
+/// place there (a retail title: destination = source), and the passes after DecompressHeader (Leaf,
+/// Box16, Box32Rehydration) write all of the structure. Their root views name only its address,
+/// which asks for 64 KiB (`bind::ROOT_VIEW_BYTES`): the rest had no video memory when they ran,
+/// their writes there were lost, and those tiles showed the streamed bytes once something asked
+/// for them – the structure's own nodes, as a top level's build and a ray read them, were not
+/// the rehydration. The root node is laid out last, so its tile ends the structure. The size
+/// is read from the streamed (compressed) header, at its CPU view.
+pub fn rehydration(pso: usize, args: &[u8]) {
+    let Some(dest) = args.get(84..92).map(|b| u64::from_le_bytes(b.try_into().unwrap())) else { return };
+    if !view_want::is_view(dest) {
+        return;
+    }
+    if super::real::pso_shaders(pso).map(|s| s.0) != Some(DECOMPRESS_HEADER) {
+        return;
+    }
+    let source = args.get(76..84).map_or(dest, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    let mut h = [0u8; 64];
+    if !read_title(source, &mut h) {
+        return;
+    }
+    let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap());
+    // (a compressed structure: word 0 bit 24, which DecompressHeader clears)
+    if word(0) & 0x0100_0000 == 0 {
+        return;
+    }
+    let len = ((u64::from(word(0x30) & 0x3FFF_FFFF) & !7) << 3) + 128;
+    if len <= REHYDRATED_MOST {
+        view_want::want(Path::Bvh, dest, len);
+    }
+}
+
 fn ask(tiles: &[(u64, u64)]) {
     for &(at, len) in tiles {
         view_want::want(Path::Bvh, at, len);
