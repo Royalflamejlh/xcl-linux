@@ -313,6 +313,7 @@ pub struct Lw {
     pub xc: Option<(super::ops::GroupShared, u32)>,
     /// `kernel::exchange_counts`: halves that met, polls before the partner came, halves that failed
     pub xcount: Option<RawUav>,
+    pub exchange_sites: u32,
     /// hardware waves of a compute or mesh thread group (None: another kind of entry), as the
     /// HLSL emitter's `compute_or_mesh_hw_waves`
     pub barrier_waves: Option<u32>,

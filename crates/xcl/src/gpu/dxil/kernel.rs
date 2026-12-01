@@ -86,6 +86,8 @@ pub struct Kernel {
     pub dxil: Vec<u8>,
     pub static_samplers: Vec<([u32; 4], bool)>,
     pub dispatch_chain: Option<std::sync::Arc<DispatchChain>>,
+    /// places where the halves of a split wave64 program meet
+    pub exchange_sites: u32,
 }
 
 pub use super::module::split::DispatchChain;
@@ -129,12 +131,13 @@ thread_local! {
 
 /// Non-default `XCL_DIRECT_COMPACT_NEST` cache tag for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
-    // (with a table limit other than the default too, `compact::table_words_tag`, `XCL_SPILL_FORWARD=0` and `XCL_EXCHANGE_COUNTS=1`)
+    // (with a table limit other than the default too, `compact::table_words_tag`, `XCL_SPILL_FORWARD=0`, `XCL_EXCHANGE_COUNTS=1` and `XCL_WAVE64_IDIOMS=0`)
     let tags = [
         super::compact::nest_mode().cache_tag(),
         super::compact::table_words_tag(),
         (!super::lane_spill::enabled()).then(|| "xcl-spill-forward-0".to_string()),
         exchange_counts().then(|| "xcl-exchange-counts".to_string()),
+        (!super::idioms::enabled()).then(|| "xcl-wave64-idioms-0".to_string()),
     ];
     let tags: Vec<String> = tags.into_iter().flatten().collect();
     (!tags.is_empty()).then(|| tags.join("-"))
@@ -290,6 +293,8 @@ fn translate_entry_with(
     let quad_op = super::lanes::QUAD_OP_IN_TEST.with(|c| c.get());
     #[cfg(test)]
     let exchange_counts = EXCHANGE_COUNTS_IN_TEST.with(|c| c.get());
+    #[cfg(test)]
+    let idioms = super::idioms::IDIOMS_IN_TEST.with(|c| c.get());
     std::thread::Builder::new()
         .name("xcl-dxil-translate".into())
         .stack_size(256 << 20)
@@ -302,6 +307,8 @@ fn translate_entry_with(
             super::lanes::QUAD_OP_IN_TEST.with(|c| c.set(quad_op));
             #[cfg(test)]
             EXCHANGE_COUNTS_IN_TEST.with(|c| c.set(exchange_counts));
+            #[cfg(test)]
+            super::idioms::IDIOMS_IN_TEST.with(|c| c.set(idioms));
             translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask)
         })
         .map_err(|e| format!("translator thread: {e}"))?
@@ -800,6 +807,7 @@ impl Lw {
             xw: None,
             xc: None,
             xcount,
+            exchange_sites: 0,
             barrier_waves: None,
             safe_bar: None,
             waves: 1,
@@ -911,6 +919,9 @@ impl Lw {
         if let Some(e) = self.exchange_error.take() {
             return Err(e);
         }
+        if self.split && exchange_counts() {
+            crate::xlog_info!("[SHADER] split wave64: the halves meet at {} places", self.exchange_sites);
+        }
         let stage = self.s.stage;
         let mut dispatch_chain = None;
         let total = numthreads.iter().try_fold(1u32, |a, &b| a.checked_mul(b)).unwrap_or(0);
@@ -948,7 +959,7 @@ impl Lw {
                 return Err(format!("direct DXIL failed validation: {e}\n--- disassembly ---\n{dis}"));
             }
         }
-        Ok(Kernel { dxil: c, static_samplers: self.static_used.iter().map(|&(w, c, _)| (w, c)).collect(), dispatch_chain })
+        Ok(Kernel { dxil: c, static_samplers: self.static_used.iter().map(|&(w, c, _)| (w, c)).collect(), dispatch_chain, exchange_sites: self.exchange_sites })
     }
 }
 

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use super::cfg::{Cfg, Term};
 use crate::gpu::{rdna2::{self, Decoded, Variant}, recomp::x64_masks};
 
-const EXEC: u128 = 3 << 126;
-const SCC: u128 = 1 << 125; // NULL in the ISA operands, SCC in the lowering
+pub(super) const EXEC: u128 = 3 << 126;
+pub(super) const SCC: u128 = 1 << 125; // NULL in the ISA operands, SCC in the lowering
 const VCC: u128 = 3 << 106;
 
 #[derive(Default)]
@@ -19,18 +19,18 @@ pub(super) struct Plan {
     pub words: u32,
 }
 
-#[derive(Clone, Copy)]
-struct Uses {
-    read: u128,
-    written: u128,
+#[derive(Clone, Copy, Default)]
+pub(super) struct Uses {
+    pub read: u128,
+    pub written: u128,
     // Transfer inputs whose whole value is required only when these outputs are observed.
-    if_live: u128,
-    inputs: u128,
-    save: u128,
+    pub if_live: u128,
+    pub inputs: u128,
+    pub save: u128,
 }
 
 impl Uses {
-    fn before(self, live: u128) -> u128 {
+    pub(super) fn before(self, live: u128) -> u128 {
         let mut before = self.read | (live & !self.written);
         if live & self.if_live != 0 { before |= self.inputs; }
         if live & self.save != 0 { before |= EXEC; }
@@ -38,7 +38,7 @@ impl Uses {
     }
 }
 
-fn uses(d: &Decoded) -> Uses {
+pub(super) fn uses(d: &Decoded) -> Uses {
     let (mut read, regs) = x64_masks::uses(d);
     // A multiword SGPR destination can span NULL (125). write64 skips that
     // dword. Only a real SCC definition may kill demand for SCC here.
@@ -101,15 +101,15 @@ fn uses(d: &Decoded) -> Uses {
     u
 }
 
-fn cmp_dst(d: &Decoded, u: Uses) -> Option<u128> {
+pub(super) fn cmp_dst(d: &Decoded, u: Uses) -> Option<u128> {
     if d.inst.name.starts_with("V_CMPX_") && d.variant == Variant::Plain && u.written == EXEC { return Some(EXEC); }
     let r = u.written.trailing_zeros();
     (d.inst.name.starts_with("V_CMP_") && d.variant == Variant::Plain &&
         r <= 122 && r % 2 == 0 && u.written == 3u128 << r).then_some(u.written)
 }
 
-pub(super) fn plan(cfg: &Cfg) -> Plan {
-    let info: Vec<_> = cfg.insts.iter().map(uses).collect();
+/// Whole demand at each block's entry and after each instruction.
+pub(super) fn demand(cfg: &Cfg, info: &[Uses]) -> (Vec<u128>, Vec<u128>) {
     let mut entry = vec![0; cfg.blocks.len()];
     let mut after = vec![0; cfg.insts.len()];
     loop {
@@ -132,6 +132,12 @@ pub(super) fn plan(cfg: &Cfg) -> Plan {
         }
         if !changed { break; }
     }
+    (entry, after)
+}
+
+pub(super) fn plan(cfg: &Cfg) -> Plan {
+    let mut info: Vec<_> = cfg.insts.iter().map(uses).collect();
+    let after = super::idioms::local_votes(cfg, &mut info);
     let mut p = Plan::default();
     for &b in &cfg.rpo {
         let mut group = Vec::with_capacity(3);

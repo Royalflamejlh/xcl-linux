@@ -22,6 +22,7 @@ pub mod graphics;
 pub mod kernel;
 mod lane_spill;
 mod lanes;
+mod idioms;
 mod mask_exchange;
 pub mod lower;
 mod lower_geom;

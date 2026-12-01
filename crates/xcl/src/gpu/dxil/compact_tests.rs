@@ -778,6 +778,8 @@ fn a_compute_program_from_the_compact_size_takes_the_compact_form() {
         return;
     }
     use crate::gpu::recomp::CsInterface;
+    // the plain form's size is its exchanges: each copy's vote is a local one otherwise
+    super::idioms::IDIOMS_IN_TEST.with(|c| c.set(Some(false)));
     let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1, ..Default::default() };
     let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
     // 100 copies: 900 instructions, below the automatic thresholds
