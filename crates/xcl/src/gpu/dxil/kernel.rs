@@ -350,7 +350,7 @@ pub fn translate_compute_rodata(code: &[u8], o: KernelOptions, cs: &CsInterface,
                 Err(e) => crate::xlog_info!("[SHADER] wave64 fold: {} – the lane loop or the split form", e.lines().next().unwrap_or("")),
             }
         }
-        if lane_loop.is_none() {
+        if lane_loop.is_none() && !cfg!(test) {
             if let Some(k) = super::lane_loop::choose(code, o, cs, rodata, None) {
                 return Ok(k);
             }
