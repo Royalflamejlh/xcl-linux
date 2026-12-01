@@ -200,6 +200,41 @@ What is left is readlane / readfirstlane, `ds_bpermute`, coherent scalar loads a
 read whole. Not measured on real compute shaders (none on that machine); Minecraft's 273
 wave64 programs, translated as compute, have 38 mask writes, all only read lane by lane.
 
+## The folded form (compute)
+
+Since 2026-11-30 the direct translator first tries another form for a wave64 compute program
+on a GPU of 32-lane waves (`gpu/dxil/fold.rs`, ported from VIctory-NVIDIA, see
+`THIRD_PARTY.md`): host lane t of one 32-lane wave runs console lanes t and t + 32, so one
+host wave is one console wave and nothing is exchanged: no counters, no spin, no meeting
+before an LDS access. The program is rewritten before translation into a wave32 program:
+
+- VGPR v of console lane t + 32 is VGPR v + N of host lane t (N: the program's VGPR count,
+  at most 128). A run of vector instructions is written twice, under EXEC = E.lo on the
+  registers as they are and under EXEC = E.hi on the twins; E is a spare SGPR pair that
+  holds the console's EXEC.
+- A mask is the first copy's 32-bit ballot in its low dword and the second copy's in its
+  high dword, so the console's scalar code on masks runs unchanged with EXEC renamed to E.
+  `s_*_saveexec_b64`, `s_*_wrexec_b64` and the branches on EXEC or VCC being zero are spelled
+  out on the dwords.
+- `v_readlane`, `v_writelane` and `v_readfirstlane` name the twin that holds the lane;
+  `v_mbcnt` counts the whole low dword for the upper half. DPP and `ds_swizzle` stay inside a
+  32-lane half on the console too.
+- The host group is one-dimensional with ceil(threads / 64) × 32 threads; the entry
+  (`fold::init`) gives both lanes their thread ids and E the threads that exist and are inside
+  the dispatch's thread limits.
+
+Not covered, and left to the split form above: more than 128 VGPRs, `ds_bpermute` /
+`ds_permute`, `ds_append` / `ds_consume` and the GDS, loads into LDS, scratch, `s_movrel*` /
+`v_movrel*`, calls and indirect jumps, `src_vccz` / `src_execz` / `lds_direct` as operands,
+EXEC or VCC as a memory instruction's operand, and a vector instruction whose two copies
+each write a scalar the other reads. `XCL_WAVE64_FOLD=0` turns the form off (the translated
+cache keys on it). `wave64_fold_census` (an ignored test, `XCL_SAMPLE_RPF`) counts a pack's
+wave64 compute programs by what happens to them.
+
+It assumes what the wave32 path assumes of a one-dimensional group: a hardware wave holds 32
+consecutive threads. The cost is two console lanes of ALU work and registers per host lane,
+in half the threads.
+
 ## Vertex and pixel shaders
 
 The driver picks the wave size of a VS or PS (HLSL has no `[WaveSize]` for them), and on a
