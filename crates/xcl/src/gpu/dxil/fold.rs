@@ -45,14 +45,14 @@ const SCC: u8 = 253;
 const HOST_REGISTERS: u32 = 255;
 
 /// Whether a wave64 compute program takes the folded form where the GPU has 32-lane waves
-/// only: yes unless `XCL_WAVE64_FOLD=0` (the translated cache keys on it).
+/// only: with `XCL_WAVE64_FOLD=1` (the translated cache keys on it).
 pub fn enabled() -> bool {
     #[cfg(test)]
     return ON_IN_TEST.with(|c| c.get());
     #[cfg(not(test))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("XCL_WAVE64_FOLD").map_or(true, |v| v.trim() != "0"))
+        *ON.get_or_init(|| std::env::var("XCL_WAVE64_FOLD").is_ok_and(|v| v.trim() == "1"))
     }
 }
 

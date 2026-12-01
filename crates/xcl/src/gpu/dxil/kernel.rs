@@ -109,12 +109,12 @@ pub fn compact_mode() -> Option<bool> {
     }
 }
 
-/// Non-default `XCL_DIRECT_COMPACT_NEST`, `XCL_WAVE64_IDIOMS=0` and `XCL_WAVE64_FOLD=0` cache tag for the translated cache identity.
+/// Non-default `XCL_DIRECT_COMPACT_NEST`, `XCL_WAVE64_IDIOMS=0` and `XCL_WAVE64_FOLD=1` cache tag for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
     let tags = [
         super::compact::nest_mode().cache_tag(),
         (!super::idioms::enabled()).then(|| "xcl-wave64-idioms-0".to_string()),
-        (!super::fold::enabled()).then(|| "xcl-wave64-fold-0".to_string()),
+        super::fold::enabled().then(|| "xcl-wave64-fold-1".to_string()),
     ];
     let tags: Vec<String> = tags.into_iter().flatten().collect();
     (!tags.is_empty()).then(|| tags.join("-"))

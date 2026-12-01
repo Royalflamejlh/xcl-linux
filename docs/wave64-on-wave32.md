@@ -293,7 +293,8 @@ Not covered, and left to the split form above: more than 127 VGPRs, `ds_bpermute
 EXEC or VCC as a memory instruction's operand, a vector instruction whose two copies
 each write a scalar the other reads, and a program whose compact form's tables pass their
 limit once folded (each copy of a repeated memory access is a block of its own in that
-form). `XCL_WAVE64_FOLD=0` turns the form off (the translated cache keys on it).
+form). The form is taken only with `XCL_WAVE64_FOLD=1` (the translated cache keys on it):
+its GPU time against the split form is not measured.
 `wave64_fold_census` (an ignored test, `XCL_SAMPLE_RPF`) counts a pack's
 wave64 compute programs by what happens to them.
 
