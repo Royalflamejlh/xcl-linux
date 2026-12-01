@@ -69,9 +69,15 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
      none in that pass;
   4. split, its exchanges cut down where a vote or a first-lane read needs none (`XCL_WAVE64_IDIOMS=0`): 66.
   `XCL_WAVE64_SPIN_LOG2` sets the split halves' spin limit (default 20; the runs here use 14).
-  With all of it on, 1 run of 855 s reached frame 1,820 with no crash, no device removal and no work reported
-  unfinished. GPU time of the folded form against the split form is not measured here; a port of the same idea
+  With all of it on and `XCL_GPU_PROFILE=1`, 1 run of 855 s reached frame 1,820 with no crash, no device removal
+  and no work reported unfinished. GPU time of the folded form against the split form is not measured here; a port of the same idea
   upstream measured 1.27 times the split form's time (xcl-dev/xcl#3529).
+- **Every long run here had `XCL_GPU_PROFILE=1`, and that switch is not passive**: its timestamp pairs make a queue
+  run its draws and dispatches one after the other. On the same build (2026-12-01) the title died at the world
+  start without it (device removed at frames 1,400 and 1,460, 2 of 2 runs, with the folded form on and off) and
+  ran its 10 minutes with it (1 of 1). So what the notes above say got the title past the world start (the spin
+  limit, pixel shaders on the direct translator) was only ever seen with the GPU's work serialized, and which
+  overlapping work hangs is not known. Set `XCL_GPU_PROFILE=1` to get into the world for now.
 - `XCL_PSO_TRACE=1` follows every shader through the log: its translation (stage, record, form, sizes), each cache
   decision, each pipeline handed to the driver by the title or a launch-pass worker and what came back.
   `linux/psotrace <log>` sums it up; `linux/README.md`, "Following a shader through the log". It found a folded
