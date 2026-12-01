@@ -1092,6 +1092,17 @@ pub fn view_heap_remaining_slots(addr: usize) -> Option<usize> {
     Some((h.n as usize).saturating_sub(k))
 }
 
+/// Copy view slots at `addr` into `out` under `HEAPS` (false: not all inside one registered view
+/// heap, and nothing copied).
+pub fn copy_view_heap_slots(addr: usize, out: &mut [u8]) -> bool {
+    let heaps = HEAPS.lock().unwrap();
+    if !heaps.iter().any(|h| !h.sampler && addr >= h.shadow && addr + out.len() <= h.shadow + (h.n as usize) * (SLOT as usize)) {
+        return false;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
+    true
+}
+
 /// The slot behind a console CPU handle (None: not one of XCL's console heaps). A view slot
 /// of a heap in the shared heap gets its page's place there now if the page has none yet; one
 /// whose page finds no room there gets index 0, the null SRV / UAV pair.
@@ -1740,6 +1751,20 @@ mod tests {
             assert_eq!(marks_passed(used, 1000), marks, "{used} of 1000");
         }
         assert_eq!(marks_passed(1 << 21, 1 << 21), 3, "no overflow at the largest heap");
+    }
+
+    #[test]
+    fn view_heap_slots_are_copied_only_while_the_heap_is_registered() {
+        let slots = vec![0xA5u8; 4 * SLOT as usize];
+        let shadow = slots.as_ptr() as usize;
+        let generation = NEXT_HEAP_GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        HEAPS.lock().unwrap().push(Heap { generation, obj: shadow, shadow, n: 4, pc_cpu: 0, pc_gpu: 0, inc: 32, sampler: false, pages: Vec::new(), visible: true, memory: Memory::Uma });
+        let mut out = [0u8; 2 * SLOT as usize];
+        assert!(copy_view_heap_slots(shadow + SLOT as usize, &mut out));
+        assert_eq!(out, [0xA5; 2 * SLOT as usize]);
+        assert!(!copy_view_heap_slots(shadow + 3 * SLOT as usize, &mut out), "past the heap's end");
+        detach(shadow).unwrap();
+        assert!(!copy_view_heap_slots(shadow, &mut out));
     }
 
     #[test]
