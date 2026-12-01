@@ -6797,7 +6797,7 @@ fn driver_compile<R>(kind: &str, bytes: usize, gate: bool, build: impl FnOnce() 
 }
 
 /// `XCL_PSO_TRACE=1`: every driver compile is logged, not only huge ones.
-fn pso_trace() -> bool {
+pub(crate) fn pso_trace() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("XCL_PSO_TRACE").is_ok_and(|v| v.trim() == "1"))
 }

@@ -3152,6 +3152,7 @@ impl Pipelines {
         // (a blob is written where this process may write it: it claimed the pipeline, or the
         // blob there was handed to the driver)
         let persist_path = path.as_deref().filter(|_| _claim.is_some() || cached.is_some());
+        let trace = crate::hle::d3d12x::real::pso_trace();
         let build = build_with_blob(
             cached.as_deref().map(Vec::as_slice),
             persist_path.is_some(),
@@ -3161,12 +3162,31 @@ impl Pipelines {
                 #[cfg(test)]
                 self.native_creates.fetch_add(1, Ordering::Relaxed);
                 let _budget = blob.is_none().then(|| crate::compile_budget::enter(Some(&library_name), dxil.len(), true));
-                unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }
+                if !trace {
+                    return unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
+                }
+                let supplied = blob.map_or_else(|| "absent".to_string(), |b| format!("{} B supplied", b.len()));
+                eprintln!("xcl: Shader preparation: driver compile start: compute PSO {library_name}, {} B DXIL, driver blob {supplied}", dxil.len());
+                let started = std::time::Instant::now();
+                let made = unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
+                let answer = made.as_ref().map_or_else(|e| format!("refused: {e}"), |_| "made".to_string());
+                eprintln!("xcl: Shader preparation: driver compile finish: compute PSO {library_name}, {} B DXIL, {} ms, {answer}", dxil.len(), started.elapsed().as_millis());
+                made
             },
             |pso| {
                 DriverBlob::of(unsafe { pso.GetCachedBlob() }.ok()?)
             },
         );
+        if trace {
+            let got = match &build {
+                BlobBuild::Made { reused: true, .. } => "the blob handed over was used".to_string(),
+                BlobBuild::Made { replacement: Some(b), .. } => format!("a new blob of {} B", b.as_ref().len()),
+                BlobBuild::Made { .. } => "no blob".to_string(),
+                BlobBuild::Refused(_) => "nothing: refused".to_string(),
+                BlobBuild::Capped => "nothing: over the size cap, not compiled".to_string(),
+            };
+            eprintln!("xcl: Shader preparation: driver gave back for compute PSO {library_name}: {got}");
+        }
         // A stale blob is not a usable cache hit: remove the file object that supplied it.
         if cached.is_some() && !matches!(build, BlobBuild::Made { reused: true, .. }) {
             if let Some(loaded) = loaded.take() {
