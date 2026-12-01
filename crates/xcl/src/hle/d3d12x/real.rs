@@ -6996,7 +6996,7 @@ unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, desc: *const 
             crate::gpu::recomp::pso::wave_form::made(record, cs);
             PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (record, 0));
             if super::gpu_profile::on() || super::gpu_times::enabled() {
-                super::gpu_profile::note_compute(record, cs, dxil.len(), wave32_only(this));
+                super::gpu_profile::note_compute(record, cs, dxil.len(), wave32_only(this), true);
             }
             TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
             return Some(Ok(0));
@@ -7041,7 +7041,7 @@ unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, desc: *const 
     crate::gpu::recomp::pso::wave_form::made(record, cs);
     PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (record, 0));
     if super::gpu_profile::on() || super::gpu_times::enabled() {
-        super::gpu_profile::note_compute(record, cs, dxil.len(), wave32_only(this));
+        super::gpu_profile::note_compute(record, cs, dxil.len(), wave32_only(this), false);
     }
     crate::xlog_info!(
         "D3D12.X: compute PSO with the translated console CS ({} B DXIL, {} ms{})",

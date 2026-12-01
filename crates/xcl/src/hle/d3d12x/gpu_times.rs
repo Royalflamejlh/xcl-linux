@@ -43,6 +43,8 @@ const BLOCK: u32 = 64;
 const MIN_CALLS: u64 = 100;
 /// programs the table lists
 const TOP: usize = 60;
+/// the top programs whose split wave64 form the report describes (`gpu_profile::form_of`)
+const FORMS_TOP: usize = 20;
 /// how long the report waits for the GPU to write the frames' stamps
 const READ_WAIT: Duration = Duration::from_secs(10);
 
@@ -508,6 +510,16 @@ fn report(frames: Vec<Taken>, c: Config, full: bool) {
         .collect();
     for line in lines(&reads, &c, full, heap.count, &super::gpu_profile::wave_of) {
         crate::xlog_info!("D3D12.X: GPU times: {line}");
+    }
+    // the wave64 compute programs split in halves among the top ones: what in them can wait
+    // or loop (`gpu_profile::form_of`)
+    let (totals, _) = summarize(&reads);
+    for (i, (p, _)) in ranked(&totals, TOP).iter().enumerate().take(FORMS_TOP) {
+        if matches!(p.kind, Kind::Compute) && p.a != 0 {
+            if let Some(form) = super::gpu_profile::form_of(p.a) {
+                crate::xlog_info!("D3D12.X: GPU times: {:>2}. cs {:016x} split in halves: {form}", i + 1, p.a);
+            }
+        }
     }
 }
 
