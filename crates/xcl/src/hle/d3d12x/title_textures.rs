@@ -3321,6 +3321,11 @@ pub(super) unsafe fn read_committed(at: usize, len: usize) -> Vec<u8> {
 
 /// `read_committed` of `out.len()` bytes at `at` into `out` (every byte of it written).
 pub(super) unsafe fn read_committed_into(at: usize, out: &mut [u8]) {
+    read_committed_into_as(at, out, crate::util::under_wine())
+}
+
+/// `read_committed_into` as it reads on Windows or, with `wine`, under Wine.
+unsafe fn read_committed_into_as(at: usize, out: &mut [u8], wine: bool) {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -3343,11 +3348,10 @@ pub(super) unsafe fn read_committed_into(at: usize, out: &mut [u8]) {
     if len == 0 {
         return;
     }
-    let wine = crate::util::under_wine();
     if !wine && ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out.as_mut_ptr() as *mut c_void, len, &mut read) != 0 {
         return;
     }
-    if wine && ((limit - 1) >> 12) - (at >> 12) < 16 && crate::gpu::shader::pages_readable(at, limit) == Some(true) {
+    if wine && ((limit - 1) >> 12) - (at >> 12) < crate::gpu::shader::SMALL_RANGE_PAGES && crate::gpu::shader::pages_readable(at, limit) == Some(true) {
         copy_committed_region(at, out.as_mut_ptr(), len);
         return;
     }
@@ -7213,18 +7217,22 @@ pub(super) mod tests {
     #[test]
     fn a_few_resident_pages_are_read_without_asking_their_regions() {
         use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        let few = crate::gpu::shader::SMALL_RANGE_PAGES << 12;
         unsafe {
-            let base = VirtualAlloc(std::ptr::null(), 32 << 12, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            let base = VirtualAlloc(std::ptr::null(), 2 * few, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
             assert_ne!(base, 0);
-            std::ptr::write_bytes(base as *mut u8, 0x5A, 32 << 12);
+            std::ptr::write_bytes(base as *mut u8, 0x5A, 2 * few);
+            let under_wine = |at: usize, len: usize| {
+                let mut out = vec![0u8; len];
+                read_committed_into_as(at, &mut out, true);
+                out
+            };
             let asked = || REGION_QUERIES.with(|n| n.get());
             let before = asked();
-            let mut slot = [0u8; 32];
-            read_committed_into(base + 0x1F0, &mut slot);
-            assert!(slot.iter().all(|&b| b == 0x5A));
-            assert_eq!(read_committed(base + 0x1000, 16 << 12), vec![0x5A; 16 << 12]);
+            assert_eq!(under_wine(base + 0x1F0, 32), vec![0x5A; 32]);
+            assert_eq!(under_wine(base + 0x1000, few), vec![0x5A; few]);
             assert_eq!(asked(), before, "no region asked about");
-            assert_eq!(read_committed(base, 32 << 12), vec![0x5A; 32 << 12]);
+            assert_eq!(under_wine(base, 2 * few), vec![0x5A; 2 * few]);
             VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
         }
     }
