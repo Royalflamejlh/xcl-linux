@@ -191,11 +191,12 @@ pub(super) fn gpu_part(rw: [u64; 2]) -> String {
 /// in the other place against what it costs here, a counted access standing for `WAVE_BYTES`,
 /// a written page for its 4 KiB, with a margin of 4. Coherent memory the GPU reads over PCIe
 /// more than the CPU would upload: "video memory"; sparse or view memory uploaded more than the
-/// GPU would read over PCIe: "coherent".
+/// GPU would read over PCIe: "coherent". Under 100 accesses nothing is said: what views read
+/// (textures, vertex and constant buffers) is not counted.
 pub(super) fn suggest(kind: &str, gpu: u64, written: u64, up: u64) -> &'static str {
     match kind {
         "coherent" if gpu >= 100 && gpu * WAVE_BYTES > 4 * written * 4096 => "video memory",
-        "sparse" | "view" if up >= 1 << 20 && up > 4 * gpu * WAVE_BYTES => "coherent",
+        "sparse" | "view" if gpu >= 100 && up > 4 * gpu * WAVE_BYTES => "coherent",
         _ => "",
     }
 }
@@ -290,9 +291,9 @@ mod tests {
         assert_eq!(suggest("coherent", 10_000, 10, 0), "video memory");
         assert_eq!(suggest("coherent", 10_000, 1_000, 0), "");
         assert_eq!(suggest("coherent", 50, 0, 0), "", "too few accesses to say");
-        assert_eq!(suggest("sparse", 10, 0, 64 << 20), "coherent");
+        assert_eq!(suggest("sparse", 1_000, 0, 64 << 20), "coherent");
         assert_eq!(suggest("view", 100_000, 0, 64 << 20), "");
-        assert_eq!(suggest("sparse", 0, 0, 512 << 10), "", "too little uploaded to say");
+        assert_eq!(suggest("sparse", 0, 0, 512 << 20), "", "views' reads are not counted");
         assert_eq!(
             row(0x50_0000_0000, 0x10_0000, "VirtualAlloc (graphics, coherent window)", "4", "coherent", [900, 100, 2, 8192]),
             "0x5000000000\t1048576\tVirtualAlloc (graphics, coherent window)\t4\tcoherent\t900\t100\t2\t8\tvideo memory\n"

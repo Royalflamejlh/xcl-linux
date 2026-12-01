@@ -756,8 +756,10 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
     With each line and at exit, `placement_<n>.tsv` in the logs folder lists the title's
     allocations with those GPU accesses, the CPU pages written, the KB uploaded and a suggestion
     (`video memory` for coherent memory the GPU reads over PCIe more than the CPU writes, `coherent`
-    for video memory uploaded more than the GPU reads it). Measurement only: nothing is moved. It
-    changes every translation, so shaders are translated again.
+    for video memory uploaded more than the GPU reads it). Only memory instructions are counted:
+    what textures, vertex and constant buffers read through views is not. Measurement only:
+    nothing is moved. It changes every translation, so every pipeline is translated and compiled
+    again, and the bigger programs take the driver longer to compile.
   - `XCL_TRACE_IMPORTS`: logs the arguments and the result of every call of the imports it names.
     A comma-separated list: `1` or `hle` for every function XCL implements (also what a list with
     no word to add means), `all` for the system's functions too (short runs only), any other word
