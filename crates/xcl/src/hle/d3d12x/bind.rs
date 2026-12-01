@@ -5558,6 +5558,10 @@ unsafe fn bind_abi_with_root_resolved(
     let prepared = prepare_abi_state(this, u, gfx, user_sgprs)?;
     let PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator, heaps } = prepared;
     want_root_views(layout.as_deref(), &args, super::view_want::Path::RootView);
+    // (a bottom level rehydrated in a GPU view: all of it, not the root views' 64 KiB)
+    if !gfx {
+        super::bvh_want::rehydration(pso, &args);
+    }
     super::texture_release::bound(u, layout.as_deref(), &args);
     if super::placements::any_superseded() {
         note_superseded_in_tables(u, layout.as_deref(), &args);
