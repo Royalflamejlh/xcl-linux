@@ -50,7 +50,7 @@ pub(super) fn uses(d: &Decoded) -> Uses {
     let opaque = || Uses { read: !0, written: 0, if_live: 0, inputs: 0, save: 0 };
     if name.contains("MOVREL") || name.contains("SETREG") || name.contains("WREXEC")
         || (name.contains("SAVEEXEC") && name != "S_AND_SAVEEXEC_B64")
-        || name.starts_with("DS_") || d.enc.name == "ENC_SOPK" {
+        || name.starts_with("DS_") || (d.enc.name == "ENC_SOPK" && !super::idioms::plain_sopk(name)) {
         return opaque();
     }
     let field = |f| rdna2::field_value(d.enc, &d.words, f);
