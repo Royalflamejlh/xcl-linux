@@ -98,18 +98,26 @@ fn from_previous<T>(name: &str, f: impl FnOnce(&NativeLibrary) -> windows::core:
 }
 
 pub(crate) fn load_compute(name: &str, desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC) -> Option<ID3D12PipelineState> {
-    from_previous(name, |library| library.load_compute(name, desc))
-        .or_else(|| with_name(name, |active| active.compute.as_ref().map(|library| library.load_compute(name, desc))))
+    traced("compute", name, from_previous(name, |library| library.load_compute(name, desc))
+        .or_else(|| with_name(name, |active| active.compute.as_ref().map(|library| library.load_compute(name, desc)))))
 }
 
 pub(crate) fn load_graphics(name: &str, desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Option<ID3D12PipelineState> {
-    from_previous(name, |library| library.load_graphics(name, desc))
-        .or_else(|| with_name(name, |active| active.graphics.as_ref().map(|library| library.load_graphics(name, desc))))
+    traced("graphics", name, from_previous(name, |library| library.load_graphics(name, desc))
+        .or_else(|| with_name(name, |active| active.graphics.as_ref().map(|library| library.load_graphics(name, desc)))))
 }
 
 pub(crate) fn load_stream(name: &str, desc: &D3D12_PIPELINE_STATE_STREAM_DESC) -> Option<ID3D12PipelineState> {
-    from_previous(name, |library| library.load_stream(name, desc))
-        .or_else(|| with_name(name, |active| active.graphics.as_ref().map(|library| library.load_stream(name, desc))))
+    traced("graphics", name, from_previous(name, |library| library.load_stream(name, desc))
+        .or_else(|| with_name(name, |active| active.graphics.as_ref().map(|library| library.load_stream(name, desc)))))
+}
+
+/// `found`, with a line for it under `XCL_PSO_TRACE=1`.
+fn traced(kind: &str, name: &str, found: Option<ID3D12PipelineState>) -> Option<ID3D12PipelineState> {
+    if found.is_some() && crate::hle::d3d12x::real::pso_trace() {
+        crate::xlog_info!("pipeline library had {kind} PSO {name}");
+    }
+    found
 }
 
 pub(crate) fn building() -> bool { BUILD.lock().unwrap().is_some() }
