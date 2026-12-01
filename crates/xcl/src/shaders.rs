@@ -2477,7 +2477,7 @@ mod pipeline_cap_tests {
         pipelines.cache_dir = Some(kept.0.clone());
         pipelines.max_dxil = 0;
         for prewarm_indirect in [false, true] {
-            pipelines.prepare_compiled_compute(&compiled, prewarm_indirect).expect("prepared");
+            pipelines.prepare_compiled_compute(&compiled, prewarm_indirect, None).expect("prepared");
             assert_eq!(blobs(&kept.0), [driver_cache::name_for(&whole, 0, false)], "the whole only (indirect: {prewarm_indirect})");
         }
 
@@ -2486,7 +2486,7 @@ mod pipeline_cap_tests {
         pipelines.cache_dir = Some(capped.0.clone());
         pipelines.max_dxil = piece0.len().max(piece1.len());
         assert!(whole.len() > pipelines.max_dxil);
-        pipelines.prepare_compiled_compute(&compiled, false).expect("prepared with its chain");
+        pipelines.prepare_compiled_compute(&compiled, false, None).expect("prepared with its chain");
         let mut want = vec![driver_cache::name_for(&piece0, 0, true), driver_cache::name_for(&piece1, 0, true)];
         want.sort();
         assert_eq!(blobs(&capped.0), want, "the pieces only");
@@ -2586,12 +2586,12 @@ impl Pipelines {
     fn prepare_compute(&self, blob: &[u8], windows: u32, prewarm_indirect: bool) -> Result<(), String> {
         let split = recomp::pso::wave32_only_for_device(&self.dev);
         let program = recomp::pso::console_to_dxil_in(blob, recomp::pso::Stage::Compute, 0, split, windows)?;
-        self.prepare_compiled_compute(&program, prewarm_indirect)
+        self.prepare_compiled_compute(&program, prewarm_indirect, Some(shader::fnv64(blob)))
     }
 
-    fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled, prewarm_indirect: bool) -> Result<(), String> {
+    fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled, prewarm_indirect: bool, record: Option<u64>) -> Result<(), String> {
         let make = |dxil: &[u8], root| {
-            self.make_required(dxil, &program.samplers, root, None, true)
+            self.make_required(dxil, &program.samplers, root, None, true, record)
         };
         let whole = make(&program.dxil, PipelineRoot::Whole);
         let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) else { return whole };
@@ -2603,7 +2603,7 @@ impl Pipelines {
             crate::xlog_info!("Shader preparation: {e}; the program's dispatch chain is prepared instead");
         }
         for &root in split_piece_roots(prewarm_indirect) {
-            self.make_chain_pieces_required(&chain.pieces, &program.samplers, root)?;
+            self.make_chain_pieces_required(&chain.pieces, &program.samplers, root, record)?;
             // (a whole refused or over the cap under the ABI root is that under a chain root too)
             if whole.is_ok() {
                 make(&program.dxil, root)?;
@@ -2633,12 +2633,12 @@ impl Pipelines {
     }
 
     fn make_chain_pieces_required(&self, pieces: &[Vec<u8>], samplers: &[recomp::pso::StaticSampler],
-                                  root: PipelineRoot) -> Result<(), String> {
+                                  root: PipelineRoot, record: Option<u64>) -> Result<(), String> {
         let largest = pieces.iter().map(Vec::len).max().unwrap_or(0);
         let workers = crate::hle::d3d12x::real::piece_builds_at_once(pieces.len(), largest);
         if workers <= 1 {
             for piece in pieces {
-                self.make_required(piece, samplers, root, None, true)?;
+                self.make_required(piece, samplers, root, None, true, record)?;
             }
             return Ok(());
         }
@@ -2652,7 +2652,7 @@ impl Pipelines {
                     if failure.lock().unwrap_or_else(|e| e.into_inner()).is_some() { break }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(piece) = pieces.get(i) else { break };
-                    if let Err(error) = self.make_required(piece, samplers, root, None, true) {
+                    if let Err(error) = self.make_required(piece, samplers, root, None, true, record) {
                         let mut first = failure.lock().unwrap_or_else(|e| e.into_inner());
                         if first.is_none() { *first = Some(error) }
                         break;
@@ -2685,11 +2685,11 @@ impl Pipelines {
     }
 
     fn make_one(&self, dxil: &[u8], samplers: &[recomp::pso::StaticSampler], root: PipelineRoot, path_override: Option<PathBuf>) {
-        let _ = self.make_required(dxil, samplers, root, path_override, false);
+        let _ = self.make_required(dxil, samplers, root, path_override, false, None);
     }
 
     fn make_required(&self, dxil: &[u8], samplers: &[recomp::pso::StaticSampler], root: PipelineRoot,
-                     path_override: Option<PathBuf>, required: bool) -> Result<(), String> {
+                     path_override: Option<PathBuf>, required: bool, record: Option<u64>) -> Result<(), String> {
         use windows::Win32::Graphics::Direct3D12::*;
         let sampler_words: Vec<u32> = samplers
             .iter()
@@ -2846,11 +2846,12 @@ impl Pipelines {
                     return unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
                 }
                 let supplied = blob.map_or_else(|| "absent".to_string(), |b| format!("{} B supplied", b.len()));
-                crate::xlog_info!("Shader preparation: driver compile start: compute PSO {library_name}, {} B DXIL, driver blob {supplied}", dxil.len());
+                let record = record.map_or_else(String::new, |r| format!(", record {r:016x}"));
+                crate::xlog_info!("Shader preparation: driver compile start: compute PSO {library_name}, {} B DXIL{record}, driver blob {supplied}", dxil.len());
                 let started = std::time::Instant::now();
                 let made = unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
                 let answer = made.as_ref().map_or_else(|e| format!("refused: {e}"), |_| "made".to_string());
-                crate::xlog_info!("Shader preparation: driver compile finish: compute PSO {library_name}, {} B DXIL, {} ms, {answer}", dxil.len(), started.elapsed().as_millis());
+                crate::xlog_info!("Shader preparation: driver compile finish: compute PSO {library_name}, {} B DXIL{record}, {} ms, {answer}", dxil.len(), started.elapsed().as_millis());
                 made
             },
             |pso| {
@@ -4507,10 +4508,10 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
         if let Some((p, pool)) = &pool {
             for k in 0..p.most {
                 worker_thread(format!("xcl-pipeline-{k}")).spawn_scoped(s, || {
-                    while let Some((name, program, prewarm_indirect)) = pool.take(crate::compile_budget::room) {
+                    while let Some((name, record, program, prewarm_indirect)) = pool.take(crate::compile_budget::room) {
                         if startup.is_some_and(|p| p.cancel.load(Ordering::Relaxed)) { continue; }
                         let program: recomp::pso::Compiled = program;
-                        if let Err(e) = p.prepare_compiled_compute(&program, prewarm_indirect) {
+                        if let Err(e) = p.prepare_compiled_compute(&program, prewarm_indirect, Some(record)) {
                             failed.fetch_add(1, Ordering::Relaxed);
                             let mut logs = errors.lock().unwrap();
                             if logs.len() < 10 { logs.push(format!("{name}: {e}")); }
@@ -4596,12 +4597,12 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                             if let Some(p) = pipelines {
                                 let prewarm_indirect = indirect.is_some_and(|i| used_indirect_split(&blob, i));
                                 if let Some((p, pool)) = &pool {
-                                    pool.put(p.whole_cost(&c), (name, c, prewarm_indirect));
+                                    pool.put(p.whole_cost(&c), (name, shader::fnv64(&blob), c, prewarm_indirect));
                                     compiled.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                                 if mandatory {
-                                    if let Err(e) = p.prepare_compiled_compute(&c, prewarm_indirect) {
+                                    if let Err(e) = p.prepare_compiled_compute(&c, prewarm_indirect, Some(shader::fnv64(&blob))) {
                                         failed.fetch_add(1, Ordering::Relaxed);
                                         let mut logs = errors.lock().unwrap();
                                         if logs.len() < 10 { logs.push(format!("{name}: {e}")); }
@@ -4638,12 +4639,12 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                         Ok(c) => {
                             if let Some(p) = pipelines {
                                 if let Some((p, pool)) = &pool {
-                                    pool.put(p.whole_cost(&c), (name, c, false));
+                                    pool.put(p.whole_cost(&c), (name, shader::fnv64(&blob), c, false));
                                     compiled.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                                 if mandatory {
-                                    if let Err(e) = p.prepare_compiled_compute(&c, false) {
+                                    if let Err(e) = p.prepare_compiled_compute(&c, false, Some(shader::fnv64(&blob))) {
                                         failed.fetch_add(1, Ordering::Relaxed);
                                         let mut logs = errors.lock().unwrap();
                                         if logs.len() < 10 { logs.push(format!("{name}: {e}")); }
