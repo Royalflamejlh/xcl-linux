@@ -135,6 +135,7 @@ pub fn compact_nest_tag() -> Option<String> {
         super::compact::table_words_tag(),
         (!super::lane_spill::enabled()).then(|| "xcl-spill-forward-0".to_string()),
         exchange_counts().then(|| "xcl-exchange-counts".to_string()),
+        super::lane_loop::cache_tag(),
     ];
     let tags: Vec<String> = tags.into_iter().flatten().collect();
     (!tags.is_empty()).then(|| tags.join("-"))
@@ -826,6 +827,7 @@ impl Lw {
             mask_override: None,
             local_masks: false,
             writes_lds: split && crate::gpu::recomp::emit::lds_order_wanted() && crate::gpu::recomp::emit::writes_lds(insts),
+            lane_loop: None,
             exchange_error: None,
             pc: 0,
         };

@@ -850,6 +850,9 @@ impl Lw {
 
     /// The program's ballot of `cond` → (lo, hi) mask words.
     pub fn ballot(&mut self, cond: Value) -> (Value, Value) {
+        if self.lane_loop.is_some() {
+            return self.lane_loop_ballot(cond);
+        }
         if self.is_pixel() {
             return self.ballot_ps(cond);
         }
@@ -1023,6 +1026,9 @@ impl Lw {
     /// of the reader's own quad through quad reads (they see helper lanes, wave reads do
     /// not), and a helper lane of another quad through a live lane of that quad.
     pub fn rla(&mut self, v: Value, l: Value) -> Value {
+        if self.lane_loop.is_some() {
+            return self.lane_loop_read(v, l);
+        }
         let h = self.hw_lane(l);
         let w = self.s.wave_read_lane_at(v, h);
         if !self.is_pixel() {

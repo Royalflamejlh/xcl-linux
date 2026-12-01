@@ -370,6 +370,8 @@ pub struct Lw {
     /// split form: the program writes LDS (`recomp::emit::writes_lds`), so its LDS reads and
     /// atomics keep the console wave's order (`VAR_XLW`)
     pub writes_lds: bool,
+    /// one thread runs the console wave's 64 lanes in turn (`lane_loop`)
+    pub lane_loop: Option<super::lane_loop::LaneLoop>,
 }
 
 impl Lw {
