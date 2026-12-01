@@ -30,20 +30,22 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
 ## Where it stands (RTX 4060 Ti 16 GB and RTX 4070 12 GB, Wine 11.21, NVIDIA 615.71, 2026-11-30)
 
 - It boots and gets into the title, about 1,500 to 1,800 frames, at 1 to 5 frames a second. It is not playable.
-- **How far it gets depends on the driver's shader cache more than on anything in this branch.** In 6 of 6 runs it
-  skipped 25 to 75 % of the title's draws and 55 to 70 % of its compute dispatches, because their pipelines were
-  still being built when they were first used (`XCL_PSO_WAIT_MS=8`: a late pipeline's work is left out). An older
-  build that had skipped under 0.1 % in the morning skipped 23 % and 29 % in the afternoon, unchanged: of the large
-  pipelines the title builds as it runs, the driver had 90 % ready in the morning and 38 % in the afternoon, after
-  about ten different builds had shared one cache folder (`__GL_SHADER_DISK_CACHE_PATH`) up to its size limit.
-  Give each build its own folder.
+- **How far it gets depends on the driver's shader cache more than on anything in this branch.** With
+  `XCL_PSO_WAIT_MS` set, a pipeline that is not built when it is first used has its draws and dispatches left out,
+  and on a cold cache that was tens of thousands of each in every run (XCL prints the two counts apart and at
+  powers of two, so no exact share: for example 19,594 draws left out beside 83,798 drawn). An older build that
+  left out 6 draws in the morning left out 19,594 in the afternoon, unchanged: of the large pipelines the title
+  builds as it runs, the driver had 90 % ready in the morning and 38 % in the afternoon, after about ten
+  different builds had shared one cache folder (`__GL_SHADER_DISK_CACHE_PATH`) up to its size limit. Give each
+  build its own folder. Without `XCL_PSO_WAIT_MS` nothing is left out and the title waits instead (1 run: 0 of
+  65,536 draws left out, 24 waits of up to 5.9 s).
 - **Only what the title's own process compiled in an earlier run is ready the next time** (NVIDIA 615.71, 6 runs): of
   the large compute pipelines an earlier title run had compiled, 731 of 763 took under 0.3 s; of those met for the
   first time, 57 of 297, also right after the launch pass or the offline pass (`xcl shaders --precompile`) had
-  built every one of them. So a build needs several runs before nothing is skipped: 30 % of dispatches skipped in
-  the first of four runs, 0.0 % in the fourth.
-- **With nothing skipped, a run ends in a GPU hang** (NVIDIA Xid 109, then device removal) at frames 1,430 to 1,730,
-  3 of 3 runs. That is the open problem.
+  built every one of them. The driver keeps one cache file a process (`linux/README.md`, "What is sent to the
+  driver").
+- **Runs still end at frames 1,340 to 1,730**: on XCL's GPU-queue watchdog, or in a GPU hang (NVIDIA Xid 109, then
+  device removal; 3 runs, each with most of its pipelines ready). That is the open problem.
 - Runs end in one of three ways, none solved (the notes are in `linux/README.md`, "Finding a GPU hang"):
   - indirect compute dispatches whose group counts grow every frame (one from 248 to 274,608 groups in 36 s, 2.7 ms
     to over 2 s), until XCL's queue watchdog ends the run. This is the default. `XCL_INDIRECT_MAX_GROUPS=32768`

@@ -3287,8 +3287,8 @@ impl AsRef<[u8]> for DriverBlob {
 /// to write it to).
 ///
 /// A driver that cannot use the blob may compile from the DXIL itself and still succeed (#1774):
-/// that pipeline is made, so it is not created a second time (#2939). It is a hit only when it
-/// carries a blob of the size handed over; otherwise its own blob replaces the stale one. A
+/// that pipeline is made, so it is not created a second time (#2939). It is a hit only when the
+/// blob it carries says so (`handed_back`); otherwise its own blob replaces the stale one. A
 /// refused blob is compiled again without it. Over the cap a blob that was not used is a miss,
 /// as before: that compile takes tens of minutes and gigabytes and is left to the runtime.
 fn build_with_blob<P, B: AsRef<[u8]>, E>(cached: Option<&[u8]>, keep: bool, over_cap: bool, mut create: impl FnMut(Option<&[u8]>) -> Result<P, E>, blob_of: impl Fn(&P) -> Option<B>) -> BlobBuild<P, B, E> {
@@ -3385,12 +3385,12 @@ mod build_with_blob_tests {
 
     #[test]
     fn under_wine_the_metadata_blob_of_a_pipeline_loaded_from_a_full_one_is_a_hit() {
-        let full = vkd3d_blob(&[(5, 16), (4, 32), (1, 1000), (0, 4000)]);
-        let loaded = vkd3d_blob(&[(5, 16), (4, 32)]);
+        let full = vkd3d_blob(&[(5, 56), (0, 4000), (1, 1000), (4, 32)]);
+        let loaded = vkd3d_blob(&[(5, 56)]);
         assert_eq!(loaded.len(), 112);
         assert!(super::handed_back(&full, &loaded, true));
         assert!(!super::handed_back(&full, &loaded, false), "a Windows driver's shorter blob is another compile");
-        let rebuilt = vkd3d_blob(&[(5, 16), (4, 32), (1, 900), (0, 3000)]);
+        let rebuilt = vkd3d_blob(&[(5, 56), (0, 3000), (1, 900), (4, 32)]);
         assert!(!super::handed_back(&full, &rebuilt, true), "a full blob of another size is another compile");
         assert!(!super::handed_back(&loaded, &loaded[..100], true));
         assert!(super::handed_back(&loaded, &loaded, true));

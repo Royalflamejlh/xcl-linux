@@ -194,10 +194,10 @@ What they showed on NVIDIA 615.71 (RTX 4070, 2026-11-30):
 - Processes running at once each get their own cache file, and a process reads only the one it holds: an entry in
   the first file was not found by a process given the second. XCL's launch pass runs 16 worker processes, so the
   title finds almost none of what the pass built; with `XCL_PREPARE=0` two title runs gave the same hit rates as
-  with the pass (26 % then 80 % against 25 % then 83 %) and a cache of 0.3 GB against 3 GB.
+  with the pass (26 % then 80 % of large in-title compiles under 0.3 s, against 25 % then 83 %).
 - The same shader with a different pipeline layout is compiled again.
 - With vkd3d-proton's descriptor-heap path (its default here), a pipeline whose root signature has a static sampler
-  with a min or max reduction is not reused from XCL's driver blobs in another process: 24 of 112 large compute
+  with a min or max reduction is not reused from XCL's driver blobs in another process: 29 of 117 large compute
   pipelines of a slice, the same ones on each of three loads. With `VKD3D_CONFIG=no_descriptor_heap` all 114 were
   (driver time 446 s, then 1.7 s). The embedded sampler carries a pointer (`pNext`) into vkd3d-proton's memory; that
   the driver's key takes it in is our reading, not shown directly.
