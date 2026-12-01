@@ -23,7 +23,7 @@
 
 use crate::gpu::rdna2::{self, Decoded, Variant, F_CONDITIONAL, F_INDIRECT, F_TERMINATOR};
 use super::x64_masks;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn vcc_mask(wave64: bool) -> u128 {
     if wave64 { 3 << 106 } else { 1 << 106 }
@@ -222,16 +222,11 @@ pub enum Form {
     Uniform,
 }
 
-pub fn forms(insts: &[Decoded], wave64: bool) -> BTreeMap<u64, Form> {
+/// Each instruction's successors (indices), and whether it jumps somewhere not known.
+fn successors(insts: &[Decoded], pcs: &BTreeMap<u64, usize>) -> (Vec<Vec<usize>>, Vec<bool>) {
     let n = insts.len();
-    let mut out = BTreeMap::new();
-    if n == 0 {
-        return out;
-    }
-    let exec = exec_mask(wave64);
-    let pcs: std::collections::BTreeMap<u64, usize> = insts.iter().enumerate().map(|(i, d)| (d.pc, i)).collect();
     let mut indirect = vec![false; n];
-    let succ: Vec<Vec<usize>> = insts
+    let succ = insts
         .iter()
         .enumerate()
         .map(|(i, d)| {
@@ -255,6 +250,18 @@ pub fn forms(insts: &[Decoded], wave64: bool) -> BTreeMap<u64, Form> {
             v
         })
         .collect();
+    (succ, indirect)
+}
+
+pub fn forms(insts: &[Decoded], wave64: bool) -> BTreeMap<u64, Form> {
+    let n = insts.len();
+    let mut out = BTreeMap::new();
+    if n == 0 {
+        return out;
+    }
+    let exec = exec_mask(wave64);
+    let pcs: BTreeMap<u64, usize> = insts.iter().enumerate().map(|(i, d)| (d.pc, i)).collect();
+    let (succ, indirect) = successors(insts, &pcs);
     let z = live_subsets(insts, &succ, wave64);
     // conditional branches: the region whose execution may differ between copies
     let mut region: Vec<Option<Region>> = (0..n).map(|_| None).collect();
@@ -455,6 +462,68 @@ fn run(insts: &[Decoded], succ: &[Vec<usize>], indirect: &[bool], z: &[u128], re
     Ok(())
 }
 
+/// The forward `s_cbranch_execz` skips that a pixel shader runs through with EXEC 0 instead: the
+/// region writes no EXEC, exports nothing, runs nothing EXEC does not mask, branches only forward
+/// and is left only at its end, and no SGPR or SCC it writes is read after it before being
+/// written again.
+pub fn flat_skips(insts: &[Decoded], wave64: bool) -> BTreeSet<u64> {
+    let exec = exec_mask(wave64);
+    let pcs: BTreeMap<u64, usize> = insts.iter().enumerate().map(|(i, d)| (d.pc, i)).collect();
+    let (succ, indirect) = successors(insts, &pcs);
+    let bits = |v: Vec<u64>| v.into_iter().fold(0u128, |m, r| m | 1 << r);
+    let reads = |d: &Decoded| x64_masks::uses_for_width(d, wave64).0 | bits(rdna2::sgpr_uses(d).0) | per_lane(d, wave64);
+    let mut out = BTreeSet::new();
+    for (b, d) in insts.iter().enumerate() {
+        if d.inst.name != "S_CBRANCH_EXECZ" {
+            continue;
+        }
+        let Some(t) = rdna2::branch_target(d).and_then(|t| pcs.get(&t).copied()).filter(|&t| t > b + 1) else { continue };
+        let (mut w, mut scc) = (0u128, false);
+        let ok = (b + 1..t).all(|k| {
+            let dk = &insts[k];
+            let nk = dk.inst.name;
+            w |= writes(dk, wave64) | bits(rdna2::sgpr_uses(dk).1);
+            scc |= writes_scc(nk);
+            !indirect[k]
+                && !succ[k].is_empty()
+                && succ[k].iter().all(|&s| s > k && s <= t)
+                && writes(dk, wave64) & exec == 0
+                && !matches!(nk, "EXP" | "V_WRITELANE_B32")
+                && !nk.starts_with("S_SENDMSG")
+                && !(dk.enc.name == "ENC_SMEM" && (nk.contains("STORE") || nk.contains("ATOMIC")))
+        });
+        if !ok {
+            continue;
+        }
+        // what the region writes, followed from its end until written again
+        let mut pending: Vec<Option<(u128, bool)>> = vec![None; insts.len()];
+        let mut work = vec![(t, w, scc)];
+        let mut read = false;
+        while let Some((j, r, c)) = work.pop() {
+            let (r, c) = match pending[j] {
+                Some((pr, pc)) if r & !pr == 0 && (!c || pc) => continue,
+                Some((pr, pc)) => (r | pr, c || pc),
+                None => (r, c),
+            };
+            pending[j] = Some((r, c));
+            let dj = &insts[j];
+            let nj = dj.inst.name;
+            if reads(dj) & r != 0 || c && (reads_scc(nj) || nj.starts_with("S_CBRANCH_SCC")) || indirect[j] {
+                read = true;
+                break;
+            }
+            let (r, c) = (r & !x64_masks::uses_for_width(dj, wave64).1, c && !writes_scc(nj));
+            if r != 0 || c {
+                work.extend(succ[j].iter().map(|&s| (s, r, c)));
+            }
+        }
+        if !read {
+            out.insert(d.pc);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,5 +643,81 @@ mod tests {
             sop1("S_MOV_B32", 126, 22),
         ];
         assert_eq!(forms_of_width(&prog_local, false), [Some(Form::Local), Some(Form::Own)]);
+    }
+
+    /// Whether each `s_cbranch_execz` of `prog` (`S_ENDPGM` appended) is run through.
+    fn flat_of(prog: &[I]) -> Vec<bool> {
+        let mut code: Vec<u8> = prog.iter().flat_map(|(n, e, f)| encode(n, e, f, None).unwrap_or_else(|err| panic!("{n}: {err}"))).collect();
+        code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        let mut insts = Vec::new();
+        let mut off = 0;
+        while off < code.len() {
+            let d = rdna2::decode(&code[off..], off as u64).unwrap();
+            off += d.len;
+            insts.push(d);
+        }
+        rdna2::resolve_far_jumps(&mut insts);
+        let flat = flat_skips(&insts, true);
+        insts.iter().filter(|d| d.inst.name == "S_CBRANCH_EXECZ").map(|d| flat.contains(&d.pc)).collect()
+    }
+
+    #[test]
+    fn execz_skips_run_through_when_nothing_after_reads_what_they_skip() {
+        let cmpx = ("V_CMPX_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 2)]);
+        let skip = |words| branch("S_CBRANCH_EXECZ", words);
+        let mov = ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 1), ("SRC0", V + 2)]);
+        let sample = ("IMAGE_SAMPLE", "ENC_MIMG", vec![("VDATA", 4), ("VADDR", 2), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)]);
+        let sample_lz: I = ("IMAGE_SAMPLE_LZ", "ENC_MIMG", vec![("VDATA", 4), ("VADDR", 2), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)]);
+        let set_s4 = sop1("S_MOV_B32", 4, 129);
+        let cmp_s4 = ("S_CMP_EQ_U32", "ENC_SOPC", vec![("SSRC0", 4), ("SSRC1", 128)]);
+        let restore = sop1("S_MOV_B64", 126, 20);
+        let head = [sop1("S_MOV_B64", 20, 126), cmpx];
+        let with = |region: &[I], tail: &[I]| -> Vec<I> {
+            let mut p = head.to_vec();
+            p.push(skip(region.iter().map(|(n, e, f)| encode(n, e, f, None).unwrap().len() as u64 / 4).sum()));
+            p.extend_from_slice(region);
+            p.push(restore.clone());
+            p.extend_from_slice(tail);
+            p
+        };
+        // an SGPR and SCC the region writes, written again before anything reads them
+        assert_eq!(flat_of(&with(&[set_s4.clone(), cmp_s4.clone(), sample.clone()], &[set_s4.clone(), cmp_s4.clone()])), [true]);
+        assert_eq!(flat_of(&with(&[set_s4.clone(), cmp_s4.clone(), sample_lz.clone(), mov], &[set_s4.clone(), cmp_s4.clone()])), [true]);
+        // ... read after it
+        assert_eq!(flat_of(&with(&[set_s4.clone(), sample.clone()], &[cmp_s4.clone()])), [false]);
+        assert_eq!(flat_of(&with(&[cmp_s4.clone(), sample.clone()], &[branch("S_CBRANCH_SCC1", 0)])), [false]);
+        // a region that writes EXEC, or exports
+        assert_eq!(flat_of(&with(&[sop1("S_AND_SAVEEXEC_B64", 22, 106), sample.clone()], &[])), [false]);
+        let exp = ("EXP", "ENC_EXP", vec![("TGT", 0), ("EN", 0xF), ("VSRC0", 1), ("VSRC1", 1), ("VSRC2", 1), ("VSRC3", 1), ("DONE", 1), ("VM", 1)]);
+        assert_eq!(flat_of(&with(&[sample.clone(), exp], &[])), [false]);
+        // descriptors the region loads or sets, sampled with after it
+        let load = ("S_LOAD_DWORDX8", "ENC_SMEM", vec![("SDATA", 16), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]);
+        assert_eq!(flat_of(&with(&[load, sample.clone()], &[sample_lz.clone()])), [false]);
+        assert_eq!(flat_of(&with(&[sop1("S_MOV_B32", 24, 129), sample.clone()], &[sample_lz])), [false]);
+    }
+
+    #[test]
+    fn execz_skips_over_a_program_end_keep_the_branch() {
+        let cmpx = ("V_CMPX_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 2)]);
+        let sample = ("IMAGE_SAMPLE", "ENC_MIMG", vec![("VDATA", 4), ("VADDR", 2), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)]);
+        for end in ["S_ENDPGM", "S_ENDPGM_SAVED", "S_ENDPGM_ORDERED_PS_DONE"] {
+            let prog = vec![sop1("S_MOV_B64", 20, 126), cmpx.clone(), branch("S_CBRANCH_EXECZ", 3), sample.clone(), (end, "ENC_SOPP", vec![]), sop1("S_MOV_B64", 126, 20)];
+            assert_eq!(flat_of(&prog), [false], "{end}");
+        }
+    }
+
+    #[test]
+    fn execz_skips_over_a_loop_keep_the_branch() {
+        let cmpx = ("V_CMPX_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 2)]);
+        let sample = ("IMAGE_SAMPLE", "ENC_MIMG", vec![("VDATA", 4), ("VADDR", 2), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)]);
+        let words = |p: &[I]| -> u64 { p.iter().map(|(n, e, f)| encode(n, e, f, None).unwrap().len() as u64 / 4).sum() };
+        let body: Vec<I> = vec![sample, ("V_CMP_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 4)])];
+        let back = branch("S_CBRANCH_VCCZ", (-(words(&body) as i64 + 1)) as u16 as u64);
+        let mut region = body;
+        region.push(back);
+        let mut prog = vec![sop1("S_MOV_B64", 20, 126), cmpx, branch("S_CBRANCH_EXECZ", words(&region))];
+        prog.extend(region);
+        prog.push(sop1("S_MOV_B64", 126, 20));
+        assert_eq!(flat_of(&prog), [false]);
     }
 }

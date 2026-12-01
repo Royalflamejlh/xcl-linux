@@ -385,12 +385,18 @@ mod translated {
         } else { id };
         // `XCL_X_LDS_ORDER=0`: the split wave64 form without its LDS order, in both translators
         let id = if crate::gpu::recomp::emit::lds_order_wanted() { id } else { identity_for(&id.to_string(), "xcl-x-lds-order-0") };
+        let id = ps_skip_tagged(id, Backend::current() == Backend::DirectAll && crate::gpu::dxil::kernel::ps_skip_run_through());
         // `XCL_PER_LANE=1` (direct compute only): its entries under their own identity
         if Backend::current() != Backend::Hlsl && crate::gpu::recomp::lower_dxil::enabled() {
             identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))
         } else {
             id
         }
+    }
+
+    /// `id` for pixel shaders whose execz skips run through (`kernel::ps_skip_run_through`).
+    pub(super) fn ps_skip_tagged(id: u64, run_through: bool) -> u64 {
+        if run_through { identity_for(&id.to_string(), "xcl-ps-skip-run-through") } else { id }
     }
 
     /// a second hash of the bytes, independent of `fnv64`'s
@@ -2171,6 +2177,13 @@ mod shader_cache_tests {
         assert_eq!(a, translated::identity_for("source-a", "dxc-a"));
         assert_ne!(a, translated::identity_for("source-b", "dxc-a"));
         assert_ne!(a, translated::identity_for("source-a", "dxc-b"));
+    }
+
+    #[test]
+    fn translated_identity_tracks_the_ps_skip_run_through() {
+        let a = translated::identity_for("source-a", "dxc-a");
+        assert_eq!(translated::ps_skip_tagged(a, false), a);
+        assert_ne!(translated::ps_skip_tagged(a, true), a);
     }
 
     #[test]
