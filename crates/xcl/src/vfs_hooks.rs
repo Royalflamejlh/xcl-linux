@@ -578,6 +578,7 @@ unsafe extern "system" fn hk_read_file(h: *mut c_void, buf: *mut c_void, n: u32,
     let orig = orig!(O_READ_FILE as F);
     if !buf.is_null() {
         crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
+        crate::hle::write_log::record("ReadFile", buf as usize, n as usize);
     }
     let r = orig(h, buf, n, read, ov);
     let error = windows_sys::Win32::Foundation::GetLastError();
@@ -593,6 +594,7 @@ unsafe extern "system" fn hk_read_file_ex(h: *mut c_void, buf: *mut c_void, n: u
     let orig = orig!(O_READ_FILE_EX as F);
     if !buf.is_null() {
         crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
+        crate::hle::write_log::record("ReadFileEx", buf as usize, n as usize);
     }
     orig(h, buf, n, ov, done)
 }

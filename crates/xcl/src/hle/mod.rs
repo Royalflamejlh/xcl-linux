@@ -29,6 +29,7 @@ mod spatial_audio;
 pub mod user;
 pub mod vm_stats;
 pub mod waits;
+pub mod write_log;
 pub mod xaudio2;
 pub mod xma2;
 pub mod xg;

@@ -1343,6 +1343,7 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
             return u.free(a) as BOOL;
         }
         if t & 0x4000 != 0 && size > 0 {
+            crate::hle::write_log::record("kernelx: decommit in a committed window (zeros)", addr as usize, size);
             std::ptr::write_bytes(addr as *mut u8, 0, size);
         }
         return 1;
@@ -2324,6 +2325,7 @@ pub unsafe fn write_physical_pages(pages: &[usize], offset: usize, src: &[u8]) -
     for addr in addrs {
         let chunk = (PHYS_PAGE - page_off).min(src.len() - done);
         pagelog::note("DirectStorage write by page number", addr + page_off, 0, chunk);
+        crate::hle::write_log::record("DirectStorage write by page number", addr + page_off, chunk);
         std::ptr::copy_nonoverlapping(src.as_ptr().add(done), (addr + page_off) as *mut u8, chunk);
         crate::hle::d3d12x::title_textures::note_known_write(addr + page_off, chunk);
         done += chunk;
@@ -2593,6 +2595,7 @@ unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usi
             own.and_then(|h| home_again(h))
         };
         if let Some(home) = home {
+            crate::hle::write_log::record("kernelx: unmapped page copied home", home, PHYS_PAGE);
             std::ptr::copy_nonoverlapping(at as *const u8, home as *mut u8, PHYS_PAGE);
             #[cfg(test)]
             tests::HOME_COPIES.with(|c| c.set(c.get() + 1));
@@ -2620,6 +2623,7 @@ pub(super) unsafe fn commit_left(at: usize) -> bool {
         return false;
     }
     if let Some(from) = from {
+        crate::hle::write_log::record("kernelx: address a page moved on from, used again (commit_left)", at, PHYS_PAGE);
         std::ptr::copy_nonoverlapping(from as *const u8, at as *mut u8, PHYS_PAGE);
     }
     true
@@ -2667,6 +2671,7 @@ unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma:
     if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
         crate::hle::d3d12x::sparse::committed(at, PHYS_PAGE);
     }
+    crate::hle::write_log::record("kernelx: page moved from its other mapping", at, PHYS_PAGE);
     std::ptr::copy_nonoverlapping(old as *const u8, at as *mut u8, PHYS_PAGE);
     page_placed(page, at, false, true);
     if !crate::gpu::uma::get().is_some_and(|u| u.is_committed(old)) {
@@ -2928,6 +2933,7 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
             if in_sparse {
                 crate::hle::d3d12x::sparse::committed(at, PHYS_PAGE);
             }
+            crate::hle::write_log::record("kernelx: page mapped (copied from home)", at, PHYS_PAGE);
             std::ptr::copy_nonoverlapping(home as *const u8, at as *mut u8, PHYS_PAGE);
             // (before the home can be given back)
             page_placed(p, at, false, true);
@@ -2940,6 +2946,7 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
             }
         } else {
             if !fresh {
+                crate::hle::write_log::record("kernelx: page mapped (zeros)", at, PHYS_PAGE);
                 std::ptr::write_bytes(at as *mut u8, 0, PHYS_PAGE); // a page never used: zeros
             }
             if in_sparse {

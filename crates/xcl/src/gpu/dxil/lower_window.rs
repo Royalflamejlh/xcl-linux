@@ -11,10 +11,19 @@ use crate::gpu::rdna2::Decoded;
 /// The shader memory statistics buffer (`recomp::MEM_STATS`), in dwords: `STAT_FAULTS` slots
 /// that take the 64 KiB page number (+ 1) of an access outside every window, by a hash of the
 /// page; then a (reads, writes) pair for each 64 KiB page of the windows, and a last pair for
-/// the accesses outside them.
+/// the accesses outside them; then the same pages' last `STAT_SLOTS` writers (`program_id`),
+/// newest first.
 pub const STAT_FAULTS: u32 = 4096;
 pub const STAT_PAGES: u32 = (crate::gpu::uma::MAX_HEAP_WINDOWS as u32) << 16;
-pub const STAT_DWORDS: u32 = STAT_FAULTS + 2 * (STAT_PAGES + 1);
+pub const STAT_SLOTS: u32 = 4;
+pub const STAT_WRITERS: u32 = STAT_FAULTS + 2 * (STAT_PAGES + 1);
+pub const STAT_DWORDS: u32 = STAT_WRITERS + STAT_SLOTS * (STAT_PAGES + 1);
+
+/// The number a program counting its accesses (`recomp::MEM_STATS`) writes in a page's writers:
+/// of its console code; never 0, an empty slot.
+pub fn program_id(code: &[u8]) -> u32 {
+    (crate::gpu::shader::fnv64(code) as u32).max(1)
+}
 
 /// A term of a 64-bit effective address (`window_at`).
 #[derive(Clone, Copy)]
@@ -215,6 +224,30 @@ impl Lw {
             let at = lw.shlc(i, 2);
             let one = lw.c(1);
             lw.s.raw_atomic(stats, AtomicOp::Add, at, one);
+            if write && lw.program != 0 {
+                let p4 = lw.shlc(p, 2);
+                let i = lw.addc(p4, STAT_WRITERS);
+                let at = lw.shlc(i, 2);
+                let id = lw.c(lw.program);
+                lw.note_writer(stats, at, id, STAT_SLOTS - 1);
+            }
+            Ok(())
+        });
+    }
+
+    /// Puts `v` in the writer slot at `at` and moves what was there one slot on, as far as the
+    /// slot that held this program (or none), `left` slots more.
+    fn note_writer(&mut self, stats: RawUav, at: Value, v: Value, left: u32) {
+        let old = self.s.raw_atomic(stats, AtomicOp::Exchange, at, v);
+        if left == 0 {
+            return;
+        }
+        let other = self.cmpc(Pred::Ne, old, self.program);
+        let some = self.cmpc(Pred::Ne, old, 0);
+        let go = self.land(other, some);
+        let next = self.addc(at, 4);
+        let _ = self.guarded(go, &mut |lw| {
+            lw.note_writer(stats, next, old, left - 1);
             Ok(())
         });
     }

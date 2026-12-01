@@ -879,6 +879,19 @@ mod translated {
     }
 }
 
+/// `MEM_STATS`: the programs of the console shader `blob` (`[SHADER]` `hash`) by the number they
+/// note their stores with (`shader_mem::writers`).
+fn name_programs(blob: &[u8], hash: u64) {
+    let Some(sh) = xbox::parse(blob) else { return };
+    for f in &sh.fssm {
+        for p in &f.programs {
+            if let Some(code) = f.data.get(p.offset..p.offset + p.len) {
+                crate::hle::d3d12x::shader_mem::named(crate::gpu::dxil::lower_window::program_id(code), hash);
+            }
+        }
+    }
+}
+
 /// A compute program whose HLSL DXC would compile unoptimised (`dxc::UNOPTIMISED_ABOVE`)
 /// goes to the direct DXIL translator. A retail title's fully unrolled probe pass (88 863
 /// instructions): 30 MB of HLSL, 29 MB of DXIL at -O0 (14.7 MB at -O1 after 10 min of DXC),
@@ -1254,6 +1267,9 @@ fn cached_shader(
     blob: &[u8],
     compile_one: impl FnOnce() -> Result<Compiled, String>,
 ) -> Result<Arc<Compiled>, String> {
+    if key.windows & super::MEM_STATS != 0 {
+        name_programs(blob, key.hash);
+    }
     if let Some(shader) = cache.lock().unwrap().get(&key, blob) {
         dxc::note_memory_hit();
         return Ok(shader);

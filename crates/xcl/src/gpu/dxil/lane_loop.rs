@@ -114,6 +114,9 @@ fn translate_on_this_thread(code: &[u8], o: KernelOptions, cs: &CsInterface, rod
     }
     let leaders: BTreeSet<u64> = cfg.blocks.iter().filter_map(|b| b.insts.first().map(|&i| cfg.insts[i].pc)).collect();
     let mut lw = Lw::new(&cfg.insts, &leaders, KernelOptions { split: false, ..o }, &Entry::Compute(cs.clone()));
+    if lw.mem_stats {
+        lw.program = super::lower_window::program_id(code);
+    }
     if !lw.img_writes.is_empty() {
         return Err("lane loop: image writes".into());
     }

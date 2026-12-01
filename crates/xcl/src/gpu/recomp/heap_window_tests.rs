@@ -675,7 +675,7 @@ fn heap_windows_graphics_stages_validate() {
 #[test]
 fn gpu_mem_stats_name_only_the_page_outside_the_windows() {
     use crate::gpu::dxil::kernel::{translate, KernelOptions};
-    use crate::gpu::dxil::lower_window::{STAT_FAULTS, STAT_PAGES};
+    use crate::gpu::dxil::lower_window::{STAT_FAULTS, STAT_PAGES, STAT_WRITERS};
 
     if !gpu_kernel_ready() {
         return;
@@ -705,5 +705,46 @@ fn gpu_mem_stats_name_only_the_page_outside_the_windows() {
     assert_eq!(count(1 << 16 | 2, 0), 1, "lane 0's read of window 1");
     assert_eq!(count(0, 1), 1, "lane 0's write of window 0");
     assert_eq!(count(STAT_PAGES, 0), 0, "lane 0 read inside the windows");
-    assert_eq!(stats[STAT_FAULTS as usize..].iter().map(|&n| n as u64).sum::<u64>(), 2);
+    assert_eq!(stats[STAT_FAULTS as usize..STAT_WRITERS as usize].iter().map(|&n| n as u64).sum::<u64>(), 2);
+}
+
+/// `MEM_STATS`: a program's store puts it first among its page's writers and moves the others
+/// on as far as the slot it held; a page it only reads keeps its writers.
+#[test]
+fn gpu_mem_stats_name_the_last_writers_of_a_page() {
+    use crate::gpu::dxil::kernel::{translate, KernelOptions};
+    use crate::gpu::dxil::lower_window::{program_id, STAT_DWORDS, STAT_SLOTS, STAT_WRITERS};
+
+    if !gpu_kernel_ready() {
+        return;
+    }
+    let e = |n: &str, enc: &str, f: &[(&str, u64)]| crate::gpu::rdna2::encode(n, enc, f, None).unwrap();
+    let mut code = Vec::new();
+    code.extend(e("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 4), ("ADDR", 0), ("SADDR", 0x7D), ("OFFSET", 0)]));
+    code.extend(e("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 5), ("SADDR", 0x7D), ("OFFSET", 0)]));
+    code.extend(e("S_ENDPGM", "ENC_SOPP", &[]));
+    let id = program_id(&code);
+    let arena = crate::gpu::uma::Uma::with_windows(2, 1 << 20).unwrap();
+    let base_hi = (arena.window(0).0 as u64 >> 32) as u32;
+    let mut st = super::runner::KernelState::default();
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        r[0] = 0x2_0000 + 4 * l as u32;
+        r[1] = base_hi + 1;
+        r[2] = 0x1_0000 + 4 * l as u32;
+        r[3] = base_hi;
+    }
+    let opt = KernelOptions { wave64: true, split: super::runner::split_wave64(), mem_windows: 2 | super::HEAP_WINDOWS | super::MEM_STATS, sampler_base: 0 };
+    let dxil = translate(&code, opt).unwrap();
+    let writers = |page: u32| (STAT_WRITERS + STAT_SLOTS * page) as usize;
+    let (stored, read) = (writers(1), writers(1 << 16 | 2));
+    let mut stats = vec![0u32; STAT_DWORDS as usize];
+    stats[stored..stored + 4].copy_from_slice(&[0x11, 0x22, id, 0x33]);
+    stats[read..read + 4].copy_from_slice(&[0x44, 0x55, 0, 0]);
+    super::runner::run_in_arena_counted(&dxil, &st, &arena, &mut stats).unwrap();
+    assert_eq!(stats[stored..stored + 4], [id, 0x11, 0x22, 0x33]);
+    assert_eq!(stats[read..read + 4], [0x44, 0x55, 0, 0]);
+    let mut stats = vec![0u32; STAT_DWORDS as usize];
+    stats[stored..stored + 4].copy_from_slice(&[0x11, 0x22, 0x33, 0x66]);
+    super::runner::run_in_arena_counted(&dxil, &st, &arena, &mut stats).unwrap();
+    assert_eq!(stats[stored..stored + 4], [id, 0x11, 0x22, 0x33], "the oldest writer goes");
 }
