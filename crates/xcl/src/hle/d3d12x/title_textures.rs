@@ -701,6 +701,7 @@ pub(super) unsafe fn register_gpu_owned(
     let size = usize::try_from(tex.size()).map_err(|_| "texture size does not fit the title address space")?;
     va.checked_add(size).ok_or("texture address range overflows")?;
     let src = mirror_source(va);
+    let cap = super::vram::pair_capped_bytes(res as usize).map(|b| b as usize).filter(|&b| b < size);
     let e = Entry {
         device: device as usize,
         committed_bytes: 0,
