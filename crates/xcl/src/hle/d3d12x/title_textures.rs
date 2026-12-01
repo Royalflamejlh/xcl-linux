@@ -994,12 +994,15 @@ pub(super) fn publish_submission_effects(queue: Option<WriterQueueId>, writes: &
         return;
     }
     let mut newly_written = Vec::new();
+    // (what an alias copy went into is written by the GPU, and is not read back into the title's
+    // memory: asked before `TEXTURES` is held)
+    let copied_into: Vec<bool> = if super::alias_copy::on() { writes.iter().map(|w| super::alias_copy::is_copy_destination(w.res)).collect() } else { Vec::new() };
     {
         let mut t = TEXTURES.lock().unwrap();
         // (the stamp is for the queue's page mappings: with them off, a publish takes no call count)
         let call = crate::hle::kernelx::mirrors::page_mappings().then(crate::hle::kernelx::mirrors::calls);
         if let Some(queue) = queue {
-            for &write in writes {
+            for (k, &write) in writes.iter().enumerate() {
                 let Some(e) = t.get_mut(write.res).filter(|e| e.generation == write.generation) else { continue };
                 let n = subresource_count(&e.tex);
                 if write.subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && !(n <= 1 && write.subresource == 0) && write.subresource as usize >= n {
@@ -1007,7 +1010,10 @@ pub(super) fn publish_submission_effects(queue: Option<WriterQueueId>, writes: &
                 }
                 let epoch = NEXT_GPU_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
                 let writer = GpuWriter { epoch, queue };
-                apply_gpu_writer(&mut e.gpu_writers, n, write.subresource, writer);
+                // (no writer: `prepare_downloads` finds nothing of it to read back)
+                if !copied_into.get(k).copied().unwrap_or(false) {
+                    apply_gpu_writer(&mut e.gpu_writers, n, write.subresource, writer);
+                }
                 // (what its pages held at its last upload is no longer what the PC texture holds,
                 // also once the GPU's bytes are copied back: a page mapped again with the old
                 // bytes must not look the same, `mapping_changed`)

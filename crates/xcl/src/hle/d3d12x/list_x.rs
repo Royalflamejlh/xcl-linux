@@ -6874,6 +6874,9 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
     if uav_transition && !any_uav {
         out.push([2, 0, 0, 0, 0, 0, 0, 0]);
     }
+    // (a sampled texture in the memory of a written one of another format: copied from it after
+    // these, where they take the written one out of a written state)
+    let alias_jobs = if super::alias_copy::on() { super::alias_copy::plan(&out) } else { Vec::new() };
     // depth buffers whose depth plane can have a twin: in PARK where the title has them in
     // UNORDERED_ACCESS, the twin copied around the transitions (`depth_uav`)
     let plane_copies = super::depth_uav::any_kept().then(|| {
@@ -6914,6 +6917,32 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
         plane_copies_on(this, &p.to_twin, true);
         stencil_copies_on(this, &p.stencil_to_twin, true);
     }
+    super::alias_copy::record(this, &alias_jobs);
+}
+
+/// The texels of the texture `from` into the texture `to` through `buffer`, on the PC list past
+/// the hooks of a title's calls (`alias_copy::record`): the barriers `before`, each level and
+/// layer of `from` into the buffer by the first footprint of its `parts`, the barrier `between`,
+/// each out of the buffer into `to` by the second, the barriers `after`. `to` is noted as written
+/// by the GPU on this list.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn texture_through_buffer(
+    list: *mut c_void, from: usize, to: usize, buffer: usize, parts: &[(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)], before: &[[u32; 8]], between: &[u32; 8], after: &[[u32; 8]],
+) {
+    let barriers = |b: &[[u32; 8]]| pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(list, PC_RESOURCE_BARRIER)(list, b.len() as u32, b.as_ptr());
+    let copy = pc::<unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)>(list, PC_COPY_TEXTURE_REGION);
+    let part = |res: usize, k: usize| D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: k as u32 } };
+    let rows = |f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&buffer), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *f } };
+    barriers(before);
+    for (k, (written, _)) in parts.iter().enumerate() {
+        copy(list, &rows(written), 0, 0, 0, &part(from, k), std::ptr::null());
+    }
+    barriers(std::slice::from_ref(between));
+    for (k, (_, read)) in parts.iter().enumerate() {
+        copy(list, &part(to, k), 0, 0, 0, &rows(read), std::ptr::null());
+    }
+    barriers(after);
+    note_texture_write(list as usize, to, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
 }
 
 /// The copies between stencil planes and their twins around a title's barriers
