@@ -1454,7 +1454,7 @@ pub(crate) unsafe fn native_queue_wait(queue: &ID3D12CommandQueue, fence: &ID3D1
 }
 
 pub(crate) unsafe fn native_fence_completed(fence: &ID3D12Fence) -> u64 {
-    let raw = fence.as_raw();
+    let raw = unwrap_fence(fence.as_raw());
     let slot = std::mem::offset_of!(ID3D12Fence_Vtbl, GetCompletedValue) / std::mem::size_of::<usize>();
     type F = unsafe extern "system" fn(*mut c_void) -> u64;
     let f: F = std::mem::transmute(if is_ext(vt(raw) as usize) { orig_fn(raw, slot) } else { *vt(raw).add(slot) });
@@ -1563,6 +1563,11 @@ pub(crate) struct UnadoptGuard {
 impl UnadoptGuard {
     pub(crate) unsafe fn new(obj: *mut c_void) -> Option<Self> {
         if !crate::util::under_wine() || obj.is_null() || (obj as usize) & 7 != 0 || !crate::gpu::shader::readable(obj as usize, 8) {
+            return None;
+        }
+        // (a native table may be another guard's: that one is counted under the lock)
+        let cur = (*(obj as *const AtomicUsize)).load(Ordering::Acquire);
+        if !is_known_native(cur) && skips_guard(cur) {
             return None;
         }
         let mut g = UNADOPTED.lock().unwrap();
@@ -4909,12 +4914,12 @@ fn overrides(kind: Kind) -> Vec<(&'static str, usize)> {
             ("Close", cl_close as usize),
             ("Reset", cl_reset as usize),
         ]),
-        Kind::CommandQueue => v.extend_from_slice(&[
-            ("Release", q_release as usize),
-            ("ExecuteCommandLists", q_execute_command_lists as usize),
-            ("Signal", q_signal_pc as usize),
-            ("Wait", q_wait_pc as usize),
-        ]),
+        Kind::CommandQueue => {
+            v.extend_from_slice(&[("Release", q_release as usize), ("ExecuteCommandLists", q_execute_command_lists as usize)]);
+            if crate::util::under_wine() {
+                v.extend_from_slice(&[("Signal", q_signal_pc as usize), ("Wait", q_wait_pc as usize)]);
+            }
+        }
         Kind::CommandAllocator => v.extend_from_slice(&[("Release", alloc_release as usize), ("Reset", alloc_reset as usize)]),
         Kind::Resource => v.extend_from_slice(&[
             ("Release", res_release as usize),
@@ -5778,9 +5783,10 @@ struct FenceProxy {
     pc: *mut c_void,
 }
 
+static FENCE_PROXY_VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
 fn fence_proxy_vtable() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
+    *FENCE_PROXY_VT.get_or_init(|| {
         const SLOTS: usize = 32;
         let mut v = vec![0usize; SLOTS];
         for slot in 0..12 {
@@ -5793,7 +5799,9 @@ fn fence_proxy_vtable() -> usize {
         }
         v[0] = fence_proxy_qi as usize;
         v[2] = fence_proxy_release as usize;
-        v[10] = fence_proxy_signal as usize;
+        v[8] = fence_get_completed_value as usize;
+        v[9] = fence_set_event_on_completion as usize;
+        v[10] = fence_signal as usize;
         v[12] = super::fence_x::completed_value_address as usize;
         for slot in 13..SLOTS {
             let (addr, _) = stubs::make_stub_info(DLL, &format!("ID3D12Fence1::#{slot} (not on PC)"), 0);
@@ -5828,12 +5836,14 @@ unsafe extern "system" fn fence_proxy_release(this: *mut c_void) -> u32 {
     n
 }
 
-unsafe extern "system" fn fence_proxy_signal(this: *mut c_void, value: u64) -> HRESULT {
-    let pc = (*(this as *const FenceProxy)).pc;
-    let f: unsafe extern "system" fn(*mut c_void, u64) -> HRESULT = std::mem::transmute(*vt(pc).add(10));
-    let hr = f(pc, value);
-    super::fence_x::note_cpu_signal(this as usize);
-    hr
+/// The fence a fence hook calls and its PC method `slot`: the runtime's fence behind a proxy, or
+/// the adopted fence's original.
+unsafe fn fence_pc_fn(this: *mut c_void, slot: usize) -> (*mut c_void, usize) {
+    if FENCE_PROXY_VT.get() == Some(&(vt(this) as usize)) {
+        let pc = (*(this as *const FenceProxy)).pc;
+        return (pc, *vt(pc).add(slot));
+    }
+    (this, orig_fn(this, slot))
 }
 
 unsafe fn wrap_fence_proxy(pc: *mut c_void) -> *mut c_void {
@@ -5916,7 +5926,7 @@ unsafe extern "system" fn dev_create_fence(this: *mut c_void, value: usize, flag
             let iid = pc_iid(Kind::Fence);
             hr = f(this, value, pc_flags, &iid, ppv);
         }
-        if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() && !is_own_object(Kind::Fence) {
             *ppv = wrap_fence_proxy(*ppv);
         }
         hr
@@ -14467,13 +14477,13 @@ queue_slots!(14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
 
 /// command queue #14 Signal (PC callers, e.g. XCL's own drain/present/sparse helpers)
 unsafe extern "system" fn q_signal_pc(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
-    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> HRESULT = std::mem::transmute(orig_fn(this, slot_of(this, "Signal")));
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> HRESULT = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12CommandQueue", "Signal")));
     f(this, unwrap_fence(fence), value)
 }
 
 /// command queue #15 Wait (PC callers)
 unsafe extern "system" fn q_wait_pc(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
-    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> HRESULT = std::mem::transmute(orig_fn(this, slot_of(this, "Wait")));
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> HRESULT = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12CommandQueue", "Wait")));
     f(this, unwrap_fence(fence), value)
 }
 
@@ -14571,7 +14581,7 @@ unsafe fn q_signal_x_serialized(this: *mut c_void, fence: *mut c_void, value: u6
 /// with every submitting thread behind it.
 pub(super) unsafe fn fence_completed(fence: &ID3D12Fence) -> u64 {
     const PC_GET_COMPLETED_VALUE: usize = 8;
-    let p = fence.as_raw();
+    let p = unwrap_fence(fence.as_raw());
     // (a fence XCL holds a reference to: no need to ask Windows whether it can be read, as
     // `is_adopted` does)
     let f: unsafe extern "system" fn(*mut c_void) -> u64 = if is_ext(vt(p) as usize) {
@@ -14585,8 +14595,9 @@ pub(super) unsafe fn fence_completed(fence: &ID3D12Fence) -> u64 {
 /// Fence::GetCompletedValue. What the title's lists wrote into its sparse memory comes back
 /// asynchronously (`sparse::readback_after_execute`): the copies back the value covers land first.
 unsafe extern "system" fn fence_get_completed_value(this: *mut c_void) -> u64 {
-    let f: unsafe extern "system" fn(*mut c_void) -> u64 = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12Fence", "GetCompletedValue")));
-    let v = f(this);
+    let (pc, f) = fence_pc_fn(this, pc_slot!("ID3D12Fence", "GetCompletedValue"));
+    let f: unsafe extern "system" fn(*mut c_void) -> u64 = std::mem::transmute(f);
+    let v = f(pc);
     super::sparse::settle_readbacks_try();
     super::title_textures::safe_fence_value(this as usize, v)
 }
@@ -14621,14 +14632,15 @@ unsafe extern "system" fn fence_wait_fired(ctx: *mut c_void, _timed_out: bool) {
 /// (a blocking wait) settles them after it.
 unsafe extern "system" fn fence_set_event_on_completion(this: *mut c_void, value: u64, event: *mut c_void) -> HRESULT {
     use windows_sys::Win32::System::Threading::{CreateEventW, RegisterWaitForSingleObject, UnregisterWaitEx, INFINITE, WT_EXECUTEONLYONCE};
-    let f: unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> HRESULT = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12Fence", "SetEventOnCompletion")));
+    let (pc, f) = fence_pc_fn(this, pc_slot!("ID3D12Fence", "SetEventOnCompletion"));
+    let f: unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> HRESULT = std::mem::transmute(f);
     if event.is_null() || !super::sparse::readbacks_async() {
         let hr = {
             let _t = crate::hle::api_cost::time_if(
                 event.is_null() && super::look_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
                 crate::hle::api_cost::Call::FenceWait,
             );
-            f(this, value, event)
+            f(pc, value, event)
         };
         if event.is_null() {
             super::sparse::settle_readbacks_try();
@@ -14637,17 +14649,17 @@ unsafe extern "system" fn fence_set_event_on_completion(this: *mut c_void, value
     }
     let own = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
     if own.is_null() {
-        return f(this, value, event);
+        return f(pc, value, event);
     }
     let w = Box::into_raw(Box::new(FenceWait { own, title: event, wait: AtomicUsize::new(0) }));
     let mut wh = std::ptr::null_mut();
     if RegisterWaitForSingleObject(&mut wh, own, Some(fence_wait_fired), w as *const c_void, INFINITE, WT_EXECUTEONLYONCE) == 0 {
         windows_sys::Win32::Foundation::CloseHandle(own);
         drop(Box::from_raw(w));
-        return f(this, value, event);
+        return f(pc, value, event);
     }
     (*w).wait.store(wh as usize, Ordering::Release);
-    let hr = f(this, value, own);
+    let hr = f(pc, value, own);
     if hr < 0 {
         // the event will not be set: take the wait back (waiting for a running callback)
         if UnregisterWaitEx(wh, windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE) != 0 {
@@ -14660,10 +14672,11 @@ unsafe extern "system" fn fence_set_event_on_completion(this: *mut c_void, value
 
 /// Fence::Signal (CPU)
 unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT {
-    let f: unsafe extern "system" fn(*mut c_void, u64) -> HRESULT = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12Fence", "Signal")));
+    let (pc, f) = fence_pc_fn(this, pc_slot!("ID3D12Fence", "Signal"));
+    let f: unsafe extern "system" fn(*mut c_void, u64) -> HRESULT = std::mem::transmute(f);
     // (work that waits for it may use memory committed since it was submitted)
     super::sparse::send_pending();
-    let hr = f(this, value);
+    let hr = f(pc, value);
     super::fence_x::note_cpu_signal(this as usize);
     hr
 }
@@ -18916,6 +18929,122 @@ mod wine_vtable_tests {
             FENCES.write().unwrap().retain(|&f| f != raw as usize);
             fake_release(raw);
             assert_eq!(fake.refs.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    fn a_fence_proxy_runs_the_fence_hooks_on_the_runtime_fence() {
+        #[repr(C)]
+        struct FakeFence {
+            vt: *const usize,
+            completed: AtomicU64,
+            waited: AtomicU64,
+            asked_by: AtomicUsize,
+        }
+        unsafe extern "system" fn fake_completed(this: *mut c_void) -> u64 {
+            let f = &*(this as *const FakeFence);
+            f.asked_by.store(this as usize, Ordering::Relaxed);
+            f.completed.load(Ordering::Relaxed)
+        }
+        unsafe extern "system" fn fake_set_event(this: *mut c_void, value: u64, _event: *mut c_void) -> HRESULT {
+            (*(this as *const FakeFence)).waited.store(value, Ordering::Relaxed);
+            S_OK
+        }
+        unsafe extern "system" fn fake_signal(this: *mut c_void, value: u64) -> HRESULT {
+            (*(this as *const FakeFence)).completed.store(value, Ordering::Relaxed);
+            S_OK
+        }
+
+        let vt: &'static mut [usize] = Box::leak(vec![0usize; 16].into_boxed_slice());
+        vt[8] = fake_completed as usize;
+        vt[9] = fake_set_event as usize;
+        vt[10] = fake_signal as usize;
+        let fake = Box::new(FakeFence { vt: vt.as_ptr(), completed: AtomicU64::new(0), waited: AtomicU64::new(0), asked_by: AtomicUsize::new(0) });
+        let raw = &*fake as *const FakeFence as *mut c_void;
+
+        unsafe {
+            let proxy = wrap_fence_proxy(raw);
+            let t = *(proxy as *const *const usize);
+            assert_eq!(
+                [*t.add(8), *t.add(9), *t.add(10)],
+                [fence_get_completed_value as usize, fence_set_event_on_completion as usize, fence_signal as usize]
+            );
+            let signal: unsafe extern "system" fn(*mut c_void, u64) -> HRESULT = std::mem::transmute(*t.add(10));
+            let completed: unsafe extern "system" fn(*mut c_void) -> u64 = std::mem::transmute(*t.add(8));
+            let set_event: unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> HRESULT = std::mem::transmute(*t.add(9));
+            assert_eq!(signal(proxy, 7), S_OK);
+            assert_eq!(completed(proxy), 7);
+            assert_eq!(fake.asked_by.load(Ordering::Relaxed), raw as usize);
+            assert_eq!(set_event(proxy, 9, std::ptr::null_mut()), S_OK);
+            assert_eq!(fake.waited.load(Ordering::Relaxed), 9);
+            drop(Box::from_raw(proxy as *mut FenceProxy));
+        }
+    }
+
+    #[test]
+    fn xcl_signal_and_wait_on_a_queue_unwrap_a_fence_proxy_only_under_wine() {
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn fake_queue_call(_this: *mut c_void, fence: *mut c_void, _value: u64) -> HRESULT {
+            SEEN.store(fence as usize, Ordering::Relaxed);
+            S_OK
+        }
+
+        let names: Vec<_> = overrides(Kind::CommandQueue).into_iter().map(|e| e.0).collect();
+        assert_eq!(names.contains(&"Signal"), crate::util::under_wine());
+        assert_eq!(names.contains(&"Wait"), crate::util::under_wine());
+
+        let orig: &'static mut [usize] = Box::leak(vec![0usize; 16].into_boxed_slice());
+        orig[14] = fake_queue_call as usize;
+        orig[15] = fake_queue_call as usize;
+        let ext: &'static [usize] = Box::leak(vec![orig.as_ptr() as usize; 2].into_boxed_slice());
+        let queue = Box::into_raw(Box::new([ext.as_ptr() as usize + 8])) as *mut c_void;
+        let fence = Box::into_raw(Box::new([0usize; 2])) as *mut c_void;
+
+        unsafe {
+            let proxy = wrap_fence_proxy(fence);
+            let passed = if crate::util::under_wine() { fence } else { proxy } as usize;
+            assert_eq!(q_signal_pc(queue, proxy, 1), S_OK);
+            assert_eq!(SEEN.swap(0, Ordering::Relaxed), passed);
+            assert_eq!(q_wait_pc(queue, proxy, 1), S_OK);
+            assert_eq!(SEEN.swap(0, Ordering::Relaxed), passed);
+            drop(Box::from_raw(proxy as *mut FenceProxy));
+            drop(Box::from_raw(fence as *mut [usize; 2]));
+            drop(Box::from_raw(queue as *mut [usize; 1]));
+        }
+    }
+
+    #[test]
+    fn a_guard_on_an_object_another_guard_unadopted_keeps_the_native_table_until_both_drop() {
+        #[repr(C)]
+        struct FakeObj {
+            vt: AtomicUsize,
+            refs: AtomicU32,
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            (*(this as *const FakeObj)).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            (*(this as *const FakeObj)).refs.fetch_sub(1, Ordering::AcqRel) - 1
+        }
+        if !crate::util::under_wine() {
+            return;
+        }
+
+        let orig: &'static [usize] = Box::leak(vec![0, add_ref as usize, release as usize].into_boxed_slice());
+        let ext_buf: &'static [usize] = Box::leak(vec![orig.as_ptr() as usize, 0, add_ref as usize, release as usize].into_boxed_slice());
+        let ext = ext_buf.as_ptr() as usize + 8;
+        let obj = Box::into_raw(Box::new(FakeObj { vt: AtomicUsize::new(ext), refs: AtomicU32::new(1) }));
+        let p = obj as *mut c_void;
+
+        unsafe {
+            let first = UnadoptGuard::enter(p);
+            let second = UnadoptGuard::new(p).expect("counted, not skipped");
+            drop(first);
+            assert_eq!((*obj).vt.load(Ordering::Acquire), orig.as_ptr() as usize);
+            drop(second);
+            assert_eq!((*obj).vt.load(Ordering::Acquire), ext);
+            assert_eq!((*obj).refs.load(Ordering::Acquire), 1);
+            drop(Box::from_raw(obj));
         }
     }
 }
