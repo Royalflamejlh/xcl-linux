@@ -22,6 +22,7 @@ mod capture;
 pub mod console_heap;
 pub mod console_list;
 pub mod clamp;
+pub(crate) mod cast_list;
 mod depth_uav;
 mod gpu_awake;
 pub mod device_x;

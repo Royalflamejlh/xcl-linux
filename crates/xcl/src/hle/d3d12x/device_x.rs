@@ -1452,6 +1452,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                     super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
                     super::barrier_groups::note_created(*ppv as usize, state);
                     super::alias_copy::note_created(this, *ppv, va as usize, d.as_ptr(), state);
+                    super::cast_list::note_created(this as usize, *ppv as usize, va as usize, &std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC));
                     super::lut3d::created("CreatePlacedResourceX (GPU-owned: on the title's pages / an arena)", *ppv, Some(&x), Some(va as usize), false, state);
                 }
                 return hr;
@@ -1477,6 +1478,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                 super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
                 super::barrier_groups::note_created(*ppv as usize, state);
                 super::alias_copy::note_created(this, *ppv, va as usize, d.as_ptr(), state);
+                super::cast_list::note_created(this as usize, *ppv as usize, va as usize, &std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC));
                 super::lut3d::created(if placed_hr.is_some() { "CreatePlacedResourceX (sampled: on shared pages)" } else if small_hr.is_some() { "CreatePlacedResourceX (sampled: 4 KiB placement)" } else { "CreatePlacedResourceX (sampled: committed)" }, *ppv, Some(&x), Some(va as usize), true, state);
                 return hr;
             }
@@ -1506,6 +1508,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
             super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
             super::barrier_groups::note_created(*ppv as usize, state);
             super::alias_copy::note_created(this, *ppv, va as usize, d.as_ptr(), state);
+            super::cast_list::note_created(this as usize, *ppv as usize, va as usize, &std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC));
             super::lut3d::created("CreatePlacedResourceX (a resource of its own: not kept in step)", *ppv, Some(&x), Some(va as usize), false, state);
         }
     }

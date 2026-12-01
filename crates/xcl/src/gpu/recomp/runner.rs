@@ -2023,3 +2023,6 @@ unsafe fn submit_list(queue: &ID3D12CommandQueue, list: &ID3D12GraphicsCommandLi
     queue.ExecuteCommandLists(&[Some(cmd)]);
     Ok(())
 }
+
+#[cfg(test)]
+mod cast_tests;
