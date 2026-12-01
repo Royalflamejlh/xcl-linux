@@ -200,11 +200,11 @@ pub(super) fn uniform_reads(cfg: &Cfg) -> BTreeSet<u64> {
         for d in b.insts.iter().map(|&i| &cfg.insts[i]) {
             let name = d.inst.name;
             let (mut read, to) = rdna2::vgpr_uses(d);
-            if name.contains("MAC") {
+            if name.contains("MAC") || matches!(name, "V_DOT2C_F32_F16" | "V_DOT4C_I32_I8") || d.ienc.operands.iter().any(|o| o.field == Some("VDST") && o.size < 32) {
                 read.extend(&to);
             }
             let mask = |f: &str| field(d, f).is_some_and(|r| matches!(r, 128 | 193) || (r <= 126 && masks >> r & 1 == 1));
-            let select = name != "V_CNDMASK_B32" || if d.enc.field("SRC2").is_some() { mask("SRC2") } else { masks >> 106 & 1 == 1 };
+            let select = d.ienc.operands.iter().filter(|o| o.input && matches!(o.ty, "OPR_VCC" | "OPR_SREG")).all(|o| o.field.map_or(masks >> 106 & 1 == 1, |f| mask(f)));
             let w = written(d);
             let uniform = lane_arithmetic(d) && select && read.iter().all(|r| vgprs.contains(r));
             if name == "V_READFIRSTLANE_B32" && d.variant == Variant::Plain && read.iter().all(|r| vgprs.contains(r)) {
@@ -534,6 +534,12 @@ mod tests {
         assert!(!uniform(&select(ins("V_CMP_EQ_U32", "ENC_VOP3", &[("VDST", 8), ("SRC0", 130), ("SRC1", 256)]))), "a mask of some lanes");
         assert!(uniform(&select(ins("V_CMP_EQ_U32", "ENC_VOP3", &[("VDST", 8), ("SRC0", 130), ("SRC1", 3)]))), "a compare of scalars");
         assert!(!uniform(&[sop2("S_CSELECT_B64", 8, 126, 128), ins("S_BITSET1_B64", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 129)]), select(vec![])[1].clone()]), "a mask changed in one lane");
+        let fmas = ins("V_DIV_FMAS_F32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 129), ("SRC1", 130), ("SRC2", 131)]);
+        assert!(uniform(&[sop2("S_CSELECT_B64", 106, 126, 128), fmas.clone()]));
+        assert!(!uniform(&[cmp("V_CMP_GT_U32", 8), fmas]), "a mask of some lanes in VCC");
+        assert!(!uniform(&[cmp("V_CMP_GT_U32", 8), ins("V_ADD_CO_CI_U32", "VOP3_SDST_ENC", &[("VDST", 1), ("SDST", 125), ("SRC0", 129), ("SRC1", 130), ("SRC2", 106)])]), "a carry in of some lanes");
+        assert!(!uniform(&[vmov(1, 256), ins("V_CVT_F16_F32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 3)])]), "the half a 16-bit result keeps");
+        assert!(!uniform(&[vmov(1, 256), vmov(2, 3), ins("V_DOT2C_F32_F16", "ENC_VOP2", &[("VDST", 1), ("SRC0", 3), ("VSRC1", 2)])]), "an accumulator");
     }
 
     /// v1 = tid + 100; then for each of six masks: under it v1 = 2 * (33 + j), s[10 + j] =

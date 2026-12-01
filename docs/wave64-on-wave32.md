@@ -185,11 +185,12 @@ scalar condition), done in a VGPR and read back. When both halves have a running
 each reads its own first one, the same value; when one has none the halves exchange as before
 (EXEC is still read whole, so both know). A value is known to be in every lane of EXEC when,
 in its block and after the last write of EXEC, it came from plain VALU instructions whose
-operands are scalars or such values again, and whose `v_cndmask_b32` masks have one bit for
-all of EXEC's lanes (`s_cselect_b64` of EXEC and constants, bitwise 64-bit operations and
-compares of such operands). Not a lane's rank or index (`v_mbcnt`), a cross-lane read, a
-carry, an SDWA / DPP form, nor a memory load: another wave may write that memory between the
-halves' loads.
+operands (an accumulator's or a 16-bit result's destination included) are scalars or such
+values again, and whose lane masks (`v_cndmask_b32`'s, a carry in, `v_div_fmas_f32`'s VCC)
+have one bit for all of EXEC's lanes (`s_cselect_b64` of EXEC and constants, bitwise 64-bit
+operations and compares of such operands). Not a lane's rank or index (`v_mbcnt`), a
+cross-lane read, a carry out, an SDWA / DPP form, nor a memory load: another wave may write
+that memory between the halves' loads.
 
 **A scalar constant.** `s_movk_i32`, `s_cmovk_i32`, `s_addk_i32`, `s_mulk_i32` and `s_cmpk_*`
 read and write the registers they name; the mask demand took every SOPK instruction for one
