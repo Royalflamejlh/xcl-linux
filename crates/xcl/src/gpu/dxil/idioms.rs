@@ -560,12 +560,12 @@ mod tests {
                 restore(),
             ]);
         }
-        for j in [11, 12, 13, 15] {
-            p.push(sop2("S_LSHL_B32", j, j, 136));
-            p.push(sop2("S_OR_B32", j, j, j - 1));
+        for (j, into, shift) in [(11, 10, 8), (12, 10, 16), (13, 10, 24), (15, 14, 8)] {
+            p.push(sop2("S_LSHL_B32", j, j, 128 + shift));
+            p.push(sop2("S_OR_B32", into, into, j));
         }
         p.extend([
-            vmov(4, 13), vmov(5, 15), vmov(7, 128),
+            vmov(4, 10), vmov(5, 14), vmov(7, 128),
             ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 131), ("VSRC1", 0)]),
             ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
             ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 132), ("VSRC1", 6)]),
