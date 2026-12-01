@@ -562,7 +562,7 @@ impl Lw {
 
                 lw.s.m.set_block(check_timeout);
                 let n1 = lw.addc(n, 1);
-                let out = lw.cmpc(Pred::UGe, n1, 1 << 20);
+                let out = lw.cmpc(Pred::UGe, n1, 1 << super::kernel::spin_log2());
                 let keep_polling = lw.cur();
                 lw.cond_br(out, timeout, lp);
                 lw.s.m.add_incoming(n, n1, keep_polling);
@@ -735,7 +735,7 @@ impl Lw {
                 lw.cond_br(won, ex, chk_timeout);
 
                 lw.s.m.set_block(chk_timeout);
-                let timed_out = lw.cmpc(Pred::UGe, n, 1 << 20);
+                let timed_out = lw.cmpc(Pred::UGe, n, 1 << super::kernel::spin_log2());
                 let n1 = lw.addc(n, 1);
                 let me = lw.cur();
                 lw.s.m.add_incoming(n, n1, me);

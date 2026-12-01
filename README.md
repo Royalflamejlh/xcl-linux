@@ -639,6 +639,9 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   `XCL_GPU_TIMES=<frames>[,<s>]` times every draw and dispatch of the next `frames` busy frames (from
   `s` seconds after the first present) with GPU timestamps and logs the 60 programs that took the
   most GPU time per frame (`D3D12.X: GPU times:` lines); the times are coarse, fine for ranking.
+  - `XCL_WAVE64_SPIN_LOG2=<n>` (8 to 24, 20 by default): on a GPU with 32-lane waves, a half of a wave64 compute
+    program that runs as two halves gives up waiting for the other after 2^n polls. Part of the translated cache's
+    identity when it is not 20.
   With `XCL_EXCHANGE_COUNTS=1` as well, a wave64 compute program that runs as two 32-lane halves
   (the direct DXIL translator's) counts each time its halves meet and each poll one half spends
   waiting for the other, and its line ends with `exchanges N/call, spins M/call, K failed`. The

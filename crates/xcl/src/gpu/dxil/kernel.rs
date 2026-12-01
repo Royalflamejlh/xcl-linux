@@ -127,14 +127,36 @@ thread_local! {
     pub(super) static EXCHANGE_COUNTS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `XCL_WAVE64_SPIN_LOG2=<n>` (8 to 24, 20 by default): a half of a split wave64 program gives up
+/// waiting for its partner after 2^n polls.
+pub fn spin_log2() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| spin_log2_of(std::env::var("XCL_WAVE64_SPIN_LOG2").ok().as_deref()))
+}
+
+fn spin_log2_of(v: Option<&str>) -> u32 {
+    v.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (8..=24).contains(n)).unwrap_or(20)
+}
+
+#[cfg(test)]
+#[test]
+fn the_spin_limit_is_twenty_unless_set_between_eight_and_twenty_four() {
+    assert_eq!(spin_log2_of(None), 20);
+    assert_eq!(spin_log2_of(Some(" 14 ")), 14);
+    assert_eq!(spin_log2_of(Some("7")), 20);
+    assert_eq!(spin_log2_of(Some("25")), 20);
+    assert_eq!(spin_log2_of(Some("many")), 20);
+}
+
 /// Non-default `XCL_DIRECT_COMPACT_NEST` cache tag for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
-    // (with a table limit other than the default too, `compact::table_words_tag`, `XCL_SPILL_FORWARD=0` and `XCL_EXCHANGE_COUNTS=1`)
+    // (with a table limit other than the default too, `compact::table_words_tag`, `XCL_SPILL_FORWARD=0`, `XCL_EXCHANGE_COUNTS=1` and `XCL_WAVE64_SPIN_LOG2`)
     let tags = [
         super::compact::nest_mode().cache_tag(),
         super::compact::table_words_tag(),
         (!super::lane_spill::enabled()).then(|| "xcl-spill-forward-0".to_string()),
         exchange_counts().then(|| "xcl-exchange-counts".to_string()),
+        (spin_log2() != 20).then(|| format!("xcl-wave64-spin-{}", spin_log2())),
     ];
     let tags: Vec<String> = tags.into_iter().flatten().collect();
     (!tags.is_empty()).then(|| tags.join("-"))
