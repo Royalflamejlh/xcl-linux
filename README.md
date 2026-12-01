@@ -335,7 +335,9 @@ instead of falling through to the defaults.
   (the AMD RX 580, for one) draws the pipelines that ask for it without it. On GPUs with 32-lane waves only
   (NVIDIA) console wave64 compute, geometry and mesh programs run as two 32-lane halves that exchange
   masks and lane values ([`docs/wave64-on-wave32.md`](docs/wave64-on-wave32.md)) – slower than
-  64-lane waves, most for groups of several waves; wave64 vertex and pixel shaders that read lanes 32–63
+  64-lane waves, most for groups of several waves. A compute or mesh program whose result does not
+  depend on how its waves are cut runs each half as a wave of its own instead, with no exchange
+  (`XCL_NATIVE_WAVE32=0` keeps the two-halves form); wave64 vertex and pixel shaders that read lanes 32–63
   can still differ there. Recognized compiler-pattern wave64 vertex and pixel min/max/and/or
   reductions and constant-lane scalar spill slots preserve missing partial-wave lanes; other
   missing-lane reads can still differ. With `XCL_PER_LANE=1`, compute groups
@@ -639,6 +641,9 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   `XCL_GPU_TIMES=<frames>[,<s>]` times every draw and dispatch of the next `frames` busy frames (from
   `s` seconds after the first present) with GPU timestamps and logs the 60 programs that took the
   most GPU time per frame (`D3D12.X: GPU times:` lines); the times are coarse, fine for ranking.
+  - `XCL_WAVE64_SPIN_LOG2=<n>` (8 to 24, 20 by default): on a GPU with 32-lane waves, a half of a wave64 compute
+    program that runs as two halves gives up waiting for the other after 2^n polls. Part of the translated cache's
+    identity when it is not 20.
   With `XCL_EXCHANGE_COUNTS=1` as well, a wave64 compute program that runs as two 32-lane halves
   (the direct DXIL translator's) counts each time its halves meet and each poll one half spends
   waiting for the other, and its line ends with `exchanges N/call, spins M/call, K failed`. The

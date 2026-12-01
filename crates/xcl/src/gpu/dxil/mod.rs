@@ -20,6 +20,7 @@ pub mod container;
 pub mod coverage;
 pub mod graphics;
 pub mod kernel;
+pub(crate) mod lane_loop;
 mod lane_spill;
 mod lanes;
 mod idioms;
@@ -55,6 +56,8 @@ mod ops_tests;
 mod bitreader_tests;
 #[cfg(test)]
 mod robustness_tests;
+#[cfg(test)]
+mod lone_tests;
 #[cfg(test)]
 mod fuzz_tests;
 #[cfg(test)]

@@ -390,6 +390,10 @@ mod translated {
         } else { id };
         // `XCL_X_LDS_ORDER=0`: the split wave64 form without its LDS order, in both translators
         let id = if crate::gpu::recomp::emit::lds_order_wanted() { id } else { identity_for(&id.to_string(), "xcl-x-lds-order-0") };
+        // `XCL_NATIVE_WAVE32=0`: the direct translator's lone halves keep the split form
+        let id = if Backend::current() != Backend::Hlsl && !crate::gpu::dxil::kernel::native_wave32_wanted() {
+            identity_for(&id.to_string(), "xcl-native-wave32-0")
+        } else { id };
         // `XCL_PER_LANE=1` (direct compute only): its entries under their own identity
         let id = if Backend::current() != Backend::Hlsl && crate::gpu::recomp::lower_dxil::enabled() {
             identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))
@@ -733,6 +737,7 @@ mod translated {
             None => id,
         };
         let id = identity_for(&id.to_string(), &format!("dispatch-split-{split_limit}"));
+        let id = if crate::gpu::dxil::kernel::native_wave32_wanted() { id } else { identity_for(&id.to_string(), "xcl-native-wave32-0") };
         if crate::gpu::recomp::lower_dxil::enabled() {
             identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))
         } else {
@@ -1369,7 +1374,11 @@ pub(crate) fn direct_compute(blob: &[u8], sampler_base: u32, windows: u32, split
             }
         }
     }
-    let k = crate::gpu::dxil::kernel::translate_compute_rodata(code, o, &cs, &rodata)?;
+    let lane_loop = crate::gpu::dxil::lane_loop::choose(code, o, &cs, &rodata, crate::gpu::dxil::lane_loop::mode());
+    let k = match lane_loop {
+        Some(k) => k,
+        None => crate::gpu::dxil::kernel::translate_compute_rodata(code, o, &cs, &rodata)?,
+    };
     dump_direct(blob, &k.dxil);
     Ok(Compiled { dispatch_chain: k.dispatch_chain, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
 }
