@@ -558,6 +558,19 @@ impl Uma {
         k < 32 && self.driver.load(std::sync::atomic::Ordering::Relaxed) & (1 << k) != 0
     }
 
+    /// The reservation of the sparse or view windows `p` lies in, as Windows has it: its base and
+    /// the protection it was reserved with. Each kind's windows are one reservation.
+    pub fn reservation_of(&self, p: usize) -> Option<(usize, u32)> {
+        let k = self.window_of(p)?;
+        let protect = match self.kinds[k] {
+            WindowKind::Sparse => PAGE_READWRITE,
+            WindowKind::View => PAGE_NOACCESS,
+            _ => return None,
+        };
+        let first = (0..=k).rev().take_while(|&j| self.kinds[j] == self.kinds[k]).last()?;
+        Some((self.base + first * WINDOW, protect))
+    }
+
     /// Whether `[p, p + len)` lies in a committed coherent window – memory that is committed and
     /// read-write as a whole, so it needs no `VirtualQuery` (which walks a region to its end to
     /// size it: on a 4 GiB window ~40 ms a call, a retail game's DirectStorage requests crawled).
@@ -1755,6 +1768,30 @@ mod tests {
 
     /// GPU views go to the view windows, window-aligned: one of 24 GiB fills them, and its
     /// release gives the range back whole. The CPU view never goes there.
+    #[test]
+    fn the_sparse_and_view_windows_are_the_reservations_windows_has() {
+        use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+        let u = Uma::for_runtime_windows(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let mut kinds = 0;
+        for k in 0..MAX_HEAP_WINDOWS {
+            let (start, len) = u.window(k);
+            for p in [start, start + 0x12_3456, start + len.saturating_sub(1)] {
+                let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                let n = unsafe { VirtualQuery(p as *const _, &mut m, std::mem::size_of_val(&m)) };
+                match u.reservation_of(p) {
+                    Some((base, protect)) => {
+                        assert!(u.is_sparse(p) || u.is_view(p), "{p:#x}");
+                        assert_ne!(n, 0);
+                        assert_eq!((m.AllocationBase as usize, m.AllocationProtect), (base, protect), "window {k} at {p:#x}");
+                        kinds |= 1 << u.is_view(p) as u32;
+                    }
+                    None => assert!(!u.is_sparse(p) && !u.is_view(p), "{p:#x}"),
+                }
+            }
+        }
+        assert_eq!(kinds, 3, "sparse and view windows both asked about");
+    }
+
     #[test]
     fn view_windows_hold_gpu_views() {
         let u = Uma::for_runtime_windows(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS).expect("16-window aperture");
