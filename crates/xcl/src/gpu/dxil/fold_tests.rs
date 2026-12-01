@@ -667,6 +667,31 @@ fn the_folded_form_is_taken_for_a_split_program_and_has_no_exchange() {
     }
 }
 
+#[test]
+fn a_folded_program_whose_compact_tables_pass_their_limit_keeps_the_split_form() {
+    const COPIES: u64 = 24_576;
+    let mut body = Vec::new();
+    for c in 0..COPIES {
+        body.push(i("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 20), ("VDST", 1), ("SADDR", 0x7D)]));
+        body.push(i("S_ADD_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 129)]));
+        body.push(i("S_CBRANCH_SCC1", "ENC_SOPP", &[(TO, 3 * c + 3)]));
+    }
+    let code = program(body, &[V + 1, 0]);
+    let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    let cs = cs64();
+    let tables_fit = |code: &[u8], o: KernelOptions, cs: &CsInterface| {
+        let cfg = super::super::cfg::Cfg::build(code).unwrap();
+        let leaders = cfg.blocks.iter().filter_map(|b| b.insts.first().map(|&i| cfg.insts[i].pc)).collect();
+        let lw = Lw::new(&cfg.insts, &leaders, o, &kernel::Entry::Compute(cs.clone()));
+        super::super::compact::wanted_plan(&cfg, &lw, o.split).map(|p| super::super::compact::fits(&p))
+    };
+    let f = fold(&code, &cs).unwrap();
+    assert_eq!(tables_fit(&code, o, &cs), Some(true), "the split form's tables");
+    assert_eq!(tables_fit(&f.code, KernelOptions { wave64: false, split: false, ..o }, &f.cs), Some(false), "the folded form's tables");
+    let e = kernel::translate_folded(&code, o, &cs, &[]).err().expect("the folded form refused");
+    assert!(e.contains("compact tables"), "{e}");
+}
+
 /// How a pack's wave64 compute programs fare (`XCL_SAMPLE_RPF`): folded, or left to the split
 /// form by the rewrite's reason or by the translation's of the folded code. Programs, and
 /// distinct code among them.

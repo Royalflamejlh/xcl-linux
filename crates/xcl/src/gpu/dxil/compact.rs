@@ -321,10 +321,19 @@ pub(super) fn atomic_candidate(cfg: &Cfg) -> bool {
 }
 
 pub fn automatic_plan(cfg: &Cfg, lw: &Lw, split_compute: bool) -> Option<Plan> {
+    wanted_plan(cfg, lw, split_compute).filter(fits)
+}
+
+/// Whether the tables of `p` are within the limit (`max_table_words`).
+pub fn fits(p: &Plan) -> bool {
+    p.words() <= max_table_words()
+}
+
+/// The compact form `automatic_plan` takes, whatever the size of its tables.
+pub fn wanted_plan(cfg: &Cfg, lw: &Lw, split_compute: bool) -> Option<Plan> {
     let large = large(cfg);
     if !large && !(split_compute && atomic_candidate(cfg)) { return None; }
     let p = plan(cfg, lw)?;
-    if p.words() > max_table_words() { return None; }
     let insts = |n: usize| p.mblocks[n].insts.len();
     let all: usize = (0..p.mblocks.len()).map(insts).sum();
     let once: usize = p.rep.iter().map(|&n| insts(n)).sum();
