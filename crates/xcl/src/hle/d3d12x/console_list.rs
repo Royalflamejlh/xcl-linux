@@ -1089,6 +1089,7 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                         // (a bottom level rehydrated in a GPU view: all of it, `bvh_want::rehydration`;
                         // a console list's dispatch writes are not read back)
                         let _ = super::bvh_want::rehydration(real, &table);
+                        let _ = super::bvh_want::rehydration_inputs(real, &table);
                         if let Some(u) = crate::gpu::uma::get() {
                             super::texture_release::bound(u, layout.as_deref(), &table);
                         }

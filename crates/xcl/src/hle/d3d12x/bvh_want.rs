@@ -126,6 +126,75 @@ pub fn rehydration(pso: usize, args: &[u8]) -> Option<(u64, u64)> {
     Some((dest, len))
 }
 
+/// XboxBvhBuilder's LeafRehydration, the pass that writes a rehydration's triangles: it reads
+/// them through per-geometry records at the 64-bit pointer at byte 92 of its arguments
+const LEAF_REHYDRATION: u64 = 0x44d8_32b4_bdbd_5ef8;
+/// one of those records: a D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC (transform, index and
+/// vertex formats, counts, index buffer, vertex buffer and stride), as the program reads it
+/// (+0 / +8 / +12 / +24 / +32 / +40, a V# of stride 48)
+const RECORD: usize = 48;
+/// records looked at for a dispatch, at most
+const RECORDS_MOST: usize = 1024;
+/// the most of one vertex or index buffer asked for
+const INPUT_MOST: u64 = 64 << 20;
+
+/// The GPU memory one of LeafRehydration's records names: (address, bytes) of its transform,
+/// index buffer and vertex buffer (no address: 0). None: not a geometry's record (the records end
+/// before it: no vertex buffer, stride or vertices).
+fn record_inputs(r: &[u8]) -> Option<[(u64, u64); 3]> {
+    let word = |at: usize| u32::from_le_bytes(r[at..at + 4].try_into().unwrap());
+    let quad = |at: usize| u64::from_le_bytes(r[at..at + 8].try_into().unwrap());
+    let (index_format, index_count, vertex_count) = (word(8), u64::from(word(16)), u64::from(word(20)));
+    let (vertices, stride) = (quad(32), u64::from(word(40) & 0x7fff));
+    if vertices == 0 || stride == 0 || vertex_count == 0 {
+        return None;
+    }
+    // (R16_UINT 2 bytes an index, R32_UINT 4; another format – the packed one, 53 – takes less
+    // than 4 an index)
+    let index_bytes = if quad(24) == 0 || index_format == 0 { 0 } else if index_format == 57 { 2 * index_count } else { 4 * index_count };
+    let transform = quad(0);
+    Some([(transform, if transform == 0 { 0 } else { 48 }), (quad(24), index_bytes.min(INPUT_MOST)), (vertices, (stride * vertex_count).min(INPUT_MOST))])
+}
+
+/// A dispatch of pipeline `pso` with root arguments `args` on its way to the GPU: when it is a
+/// rehydration's LeafRehydration, the vertex buffers, index buffers and transforms its
+/// per-geometry records name in a GPU view are asked for. The console builder's rehydration takes
+/// a structure's triangles from its geometries' vertex buffers (the streamed bottom level holds
+/// their indices only): a streamed mesh's buffers lie in a GPU view, and no path asked for their
+/// tiles when they are named only there – LeafRehydration read zeros (no video memory) or the
+/// part another ask had covered, and wrote triangles with corners at the mesh's origin, which rays
+/// hit centimetres from where they start. The records are the builder's copy of the geometries in
+/// its own upload memory, read on the CPU; they end at the first that names no vertices.
+/// Returns how many ranges were asked for.
+pub fn rehydration_inputs(pso: usize, args: &[u8]) -> usize {
+    let Some(at) = args.get(92..100).map(|b| u64::from_le_bytes(b.try_into().unwrap())) else { return 0 };
+    if at == 0 || super::real::pso_shaders(pso).map(|s| s.0) != Some(LEAF_REHYDRATION) {
+        return 0;
+    }
+    // (the builder's upload memory: not a GPU view, its address its CPU one)
+    let cpu = if view_want::is_view(at) {
+        let Some(c) = view_want::cpu_run(at, (RECORDS_MOST * RECORD) as u64) else { return 0 };
+        c
+    } else {
+        at
+    };
+    let mut asked = 0;
+    let mut r = [0u8; RECORD];
+    for k in 0..RECORDS_MOST as u64 {
+        if !unsafe { crate::hle::dstorage::read_own((cpu + k * RECORD as u64) as usize, r.as_mut_ptr(), RECORD) } {
+            break;
+        }
+        let Some(inputs) = record_inputs(&r) else { break };
+        for (va, len) in inputs {
+            if len != 0 && view_want::is_view(va) {
+                view_want::want(Path::Bvh, va, len);
+                asked += 1;
+            }
+        }
+    }
+    asked
+}
+
 fn ask(tiles: &[(u64, u64)]) {
     for &(at, len) in tiles {
         view_want::want(Path::Bvh, at, len);
@@ -331,6 +400,43 @@ fn walk(va: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC as LeafRehydration's records hold it.
+    fn record(transform: u64, index_format: u32, vertex_format: u32, index_count: u32, vertex_count: u32, ib: u64, vb: u64, stride: u64) -> [u8; RECORD] {
+        let mut r = [0u8; RECORD];
+        r[0..8].copy_from_slice(&transform.to_le_bytes());
+        r[8..12].copy_from_slice(&index_format.to_le_bytes());
+        r[12..16].copy_from_slice(&vertex_format.to_le_bytes());
+        r[16..20].copy_from_slice(&index_count.to_le_bytes());
+        r[20..24].copy_from_slice(&vertex_count.to_le_bytes());
+        r[24..32].copy_from_slice(&ib.to_le_bytes());
+        r[32..40].copy_from_slice(&vb.to_le_bytes());
+        r[40..48].copy_from_slice(&stride.to_le_bytes());
+        r
+    }
+
+    /// A record names its vertex buffer for `stride · vertex count` bytes, its index buffer for
+    /// 2 bytes an index (R16_UINT) or 4 (R32_UINT, and the packed format's most), its transform
+    /// for 48; the records end at one with no vertex buffer, stride or vertices.
+    #[test]
+    fn a_leaf_rehydration_record_names_its_vertex_and_index_buffers_and_transform() {
+        const VB: u64 = 0x15_0000_0000;
+        const IB: u64 = 0x16_0000_0040;
+        assert_eq!(record_inputs(&record(0, 57, 6, 300, 100, IB, VB, 12)), Some([(0, 0), (IB, 600), (VB, 1200)]));
+        assert_eq!(record_inputs(&record(0x13_0000_0100, 42, 10, 300, 100, IB, VB, 8)), Some([(0x13_0000_0100, 48), (IB, 1200), (VB, 800)]));
+        assert_eq!(record_inputs(&record(0, 53, 6, 300, 100, IB, VB, 12)), Some([(0, 0), (IB, 1200), (VB, 1200)]));
+        // not indexed: no index buffer asked for
+        assert_eq!(record_inputs(&record(0, 0, 6, 0, 99, 0, VB, 12)), Some([(0, 0), (0, 0), (VB, 1188)]));
+        // (the program reads the stride's low 15 bits)
+        assert_eq!(record_inputs(&record(0, 0, 6, 0, 10, 0, VB, 0x8000 | 16)), Some([(0, 0), (0, 0), (VB, 160)]));
+        // capped
+        assert_eq!(record_inputs(&record(0, 0, 6, 0, u32::MAX, 0, VB, 0x7fff)).unwrap()[2], (VB, INPUT_MOST));
+        // where the records end
+        assert_eq!(record_inputs(&record(0, 57, 6, 300, 100, IB, 0, 12)), None);
+        assert_eq!(record_inputs(&record(0, 57, 6, 300, 100, IB, VB, 0)), None);
+        assert_eq!(record_inputs(&record(0, 57, 6, 300, 0, IB, VB, 12)), None);
+        assert_eq!(record_inputs(&[0u8; RECORD]), None);
+    }
 
     fn top(va: u64, cpu: Vec<u64>, referenced: Vec<u64>, frame: u64) -> Top {
         Top { va, tiles: Vec::new(), cpu, referenced, stale: false, walking: false, frame, gen: (0, 0) }
