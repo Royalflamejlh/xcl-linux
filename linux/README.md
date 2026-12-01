@@ -119,9 +119,10 @@ on a newer test tree of ours with a patched vkd3d-proton, not on this branch. A 
   fails (the pipeline embeds its static samplers, one with a pointer in it; that the driver's key takes the pointer
   in is our reading), and what `no_descriptor_heap` costs when drawing. Mesh and graphics pipelines mostly had no
   blob in those runs.
-- **`VKD3D_SWAPCHAIN_PRESENT_MODE=MAILBOX`** (or `FIFO`) against tearing. XCL presents with sync interval 0
-  (`present.rs`, `Present(0, 0)`), and vkd3d-proton then picks the immediate mode where the desktop offers it. Read
-  from the code; not confirmed on a screen.
+- **Wine's Wayland driver, not XWayland** (start Wine with `DISPLAY` unset) against tearing. Through XWayland the
+  picture tore, at times with half or a quarter of it black (NVIDIA 615.71.09, KDE Wayland); with the Wayland driver
+  it did not, 2 of 2 watched runs. `VKD3D_SWAPCHAIN_PRESENT_MODE=MAILBOX` and `XCL_PRESENT_SYNC=1` made no
+  difference under XWayland (1 watched run each).
 
 **Where it stops.** None of this gets the title further yet: the 7 runs of these tests that ended by themselves stopped on XCL's queue watchdog at frames 1,340–1,580, each with draws skipped (an eighth was still running at frame 1,610 when its time ended). 3 runs in a row on one driver cache folder, the 2nd to 4th title runs on it, each logged an NVIDIA Xid 109 (GPU hang) in their last 11 s, at frames 1,430–1,730; the first of them also hit the queue watchdog and still skipped draws.
 
