@@ -130,17 +130,20 @@ fn saveexec() -> Vec<u8> {
     )
 }
 
-/// Every lane writes its LDS dword, the group meets at the barrier, and each lane reads the
-/// dword of a lane of the other half.
+/// Every lane clears the LDS dword of a lane of the other half and writes its own, the group
+/// meets at the barrier, and each lane reads the dword it cleared: the other lane's value, or
+/// 0 where a partial wave has no such lane (LDS nobody wrote holds anything).
 fn lds_barrier() -> Vec<u8> {
     program(
         vec![
             i("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 130), ("VSRC1", 23)]),
             lit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 255), ("VSRC1", 23)], 1000),
-            i("DS_WRITE_B32", "ENC_DS", &[("ADDR", 5), ("DATA0", 6)]),
-            i("S_BARRIER", "ENC_SOPP", &[]),
             lit("V_XOR_B32", "ENC_VOP2", &[("VDST", 7), ("SRC0", 255), ("VSRC1", 23)], 33),
             i("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 7), ("SRC0", 130), ("VSRC1", 7)]),
+            i("V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 128)]),
+            i("DS_WRITE_B32", "ENC_DS", &[("ADDR", 7), ("DATA0", 9)]),
+            i("DS_WRITE_B32", "ENC_DS", &[("ADDR", 5), ("DATA0", 6)]),
+            i("S_BARRIER", "ENC_SOPP", &[]),
             i("DS_READ_B32", "ENC_DS", &[("VDST", 8), ("ADDR", 7)]),
         ],
         &[V + 8],
@@ -369,7 +372,7 @@ impl Machine {
                             "DS_WRITE_B32" => {
                                 lds.insert(at, self.v[l][f("DATA0") as usize]);
                             }
-                            "DS_READ_B32" => self.v[l][f("VDST") as usize] = lds.get(&at).copied().unwrap_or(0),
+                            "DS_READ_B32" => self.v[l][f("VDST") as usize] = *lds.get(&at).expect("LDS read that nobody wrote"),
                             _ => panic!("{name}"),
                         }
                     }
