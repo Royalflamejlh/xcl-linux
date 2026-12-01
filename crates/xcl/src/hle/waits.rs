@@ -83,7 +83,7 @@ fn waits() -> &'static Mutex<HashMap<u32, Wait>> {
 /// The first return address on the stack in the title's code (its exe or a game DLL), or the
 /// wrapper's caller when none is (tests).
 #[inline(never)]
-fn caller() -> usize {
+pub(super) fn caller() -> usize {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     let mut frames = [std::ptr::null_mut::<c_void>(); 6];
     let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;

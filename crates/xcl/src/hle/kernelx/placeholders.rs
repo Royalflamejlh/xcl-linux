@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{SetLastError, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY};
-use windows_sys::Win32::System::Memory as mem;
+use crate::hle::vm_stats::os as mem;
 
 const RESERVE_PLACEHOLDER: u32 = 0x40000;
 const REPLACE_PLACEHOLDER: u32 = 0x4000;

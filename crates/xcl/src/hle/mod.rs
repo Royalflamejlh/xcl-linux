@@ -27,6 +27,7 @@ pub mod opus;
 pub mod playstation;
 mod spatial_audio;
 pub mod user;
+pub mod vm_stats;
 pub mod waits;
 pub mod xaudio2;
 pub mod xma2;

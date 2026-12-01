@@ -3487,7 +3487,7 @@ unsafe fn committed_bc_address_size(resource: &ID3D12Resource) -> Option<u64> {
 /// as the title writes them (`kernelx::lazy`). What the title writes there is not uploaded
 /// to the texture, and the memory stays with the address (not freed with the resource).
 unsafe fn texture_memory(res: *mut c_void) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_RESERVE, PAGE_READWRITE};
+    use crate::hle::vm_stats::os::{VirtualAlloc, MEM_RESERVE, PAGE_READWRITE};
     static LOCK: Mutex<()> = Mutex::new(());
     let _g = LOCK.lock().unwrap();
     if let Some(p) = TITLE_ADDRESS.lock().unwrap().as_ref().and_then(|m| m.get(&(res as usize)).copied()) {

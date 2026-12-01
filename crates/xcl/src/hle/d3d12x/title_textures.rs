@@ -33,11 +33,8 @@ use crate::hle::xg;
 
 /// GetWriteWatch with atomic reset of the reported writes.
 const WRITE_WATCH_FLAG_RESET: u32 = 1;
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetWriteWatch(flags: u32, base: *const c_void, size: usize, addresses: *mut *mut c_void, count: *mut usize, granularity: *mut u32) -> u32;
-    fn ResetWriteWatch(base: *const c_void, size: usize) -> u32;
-}
+// (timed by `vm_stats` under `XCL_LOOK_STATS=2`)
+use crate::hle::vm_stats::os::{GetWriteWatch, ResetWriteWatch};
 
 /// A texture whose upload is due, or whose memory was written: a reference while that is seen to.
 struct Due {
@@ -741,7 +738,7 @@ fn mirror_source(va: usize) -> usize {
     if crate::hle::kernelx::physical_page_at(va) {
         return va;
     }
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
+    use crate::hle::vm_stats::os::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     #[cfg(test)]
     tests::QUERIES.with(|n| n.set(n.get() + 1));
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1490,6 +1487,9 @@ pub(super) unsafe fn refresh_for(queue: *mut c_void, lists: &[*mut c_void]) -> s
         return super::sparse::PreparationOutcome::Ready;
     }
     let measure = super::memory_report::enabled();
+    if super::look_stats::deep() {
+        crate::hle::vm_stats::mark_submitter();
+    }
     let t0 = std::time::Instant::now();
     let _refresh = REFRESH.lock().unwrap();
     let locked = std::time::Instant::now();
@@ -1917,8 +1917,9 @@ unsafe fn walk() {
             super::look_stats::walk_pass(pass.elapsed());
         }
         // a pass takes the process's memory lock some hundred times (a call each); the pause keeps
-        // the thread from holding up the title's own calls
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        // the thread from holding up the title's own calls (`XCL_WATCH_WALK_REST_MS`, 15 unless given)
+        static REST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        std::thread::sleep(std::time::Duration::from_millis(*REST.get_or_init(|| std::env::var("XCL_WATCH_WALK_REST_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15))));
     }
 }
 
@@ -3495,7 +3496,7 @@ fn watch_ranges(regions: &[(usize, usize)], mut wanted: Vec<(usize, usize)>) -> 
 /// failed multi-page ranges at 4 KiB boundaries so all still-committed pages are copied in O(log N)
 /// calls and only unreadable pages are zeroed.
 unsafe fn copy_committed_region(src: usize, dst: *mut u8, len: usize) {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use crate::hle::vm_stats::os::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const PAGE: usize = 0x1000;
 
@@ -3528,7 +3529,7 @@ unsafe fn copy_committed_region(src: usize, dst: *mut u8, len: usize) {
 /// The bytes at `at` into `to` in one read, all zeros when it fails: for memory committed whole
 /// or not at all (a physical page where it is kept), with no question to Windows about it.
 pub(super) unsafe fn copy_or_zeros(at: usize, to: &mut [u8]) {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use crate::hle::vm_stats::os::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut read = 0usize;
     if ReadProcessMemory(GetCurrentProcess(), at as *const c_void, to.as_mut_ptr() as *mut c_void, to.len(), &mut read) == 0 || read < to.len() {
@@ -3546,14 +3547,16 @@ pub(super) unsafe fn read_committed(at: usize, len: usize) -> Vec<u8> {
 
 /// `read_committed` of `out.len()` bytes at `at` into `out` (every byte of it written).
 pub(super) unsafe fn read_committed_into(at: usize, out: &mut [u8]) {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
+    use crate::hle::vm_stats::os::ReadProcessMemory;
+    use crate::hle::vm_stats::os::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let len = out.len();
     let Some(limit) = at.checked_add(len) else { return out.fill(0) };
     // (the coherent window is committed as a whole: no `VirtualQuery`, which sizes a region by
     // walking it)
-    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len)) {
+    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len))
+        || super::sparse::known_readable(at, limit)
+    {
         std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), len);
         return;
     }
@@ -4269,8 +4272,8 @@ fn changed_page_runs(at: usize, old: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
 /// so publishing large GPU-written textures does not pay a per-4 KiB syscall and instruction-cache
 /// flush while holding `TEXTURES`.
 unsafe fn write_changed_pages(at: usize, old: &[u8], new: &[u8]) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD};
+    use crate::hle::vm_stats::os::WriteProcessMemory;
+    use crate::hle::vm_stats::os::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if old.len() != new.len() { return false }
     let proc = GetCurrentProcess();

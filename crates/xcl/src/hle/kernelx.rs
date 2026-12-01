@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation as fnd;
 use windows_sys::Win32::System::LibraryLoader as ll;
-use windows_sys::Win32::System::Memory as mem;
+use crate::hle::vm_stats::os as mem;
 use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
 use windows_sys::Win32::System::Threading as thr;
 
@@ -243,6 +243,7 @@ pub mod mirrors {
         if t & PAGES_64K != PAGES_64K || t & 0x1000 != 0 {
             return false;
         }
+        crate::hle::d3d12x::sparse::invalidate_source_range(base, size);
         let mut s = STATE.lock().unwrap();
         if p & GRAPHICS_NOACCESS != 0 && p & 0xFF == super::mem::PAGE_NOACCESS {
             if let Some(cpu) = unpaired_cpu(&s, size) {
@@ -1228,6 +1229,9 @@ unsafe fn source_part_going<R>(part: Option<(usize, usize)>, release: bool, os: 
 pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32) -> BOOL {
     let _cost = super::api_cost::time(super::api_cost::Call::Memory);
     if let Some(ok) = placeholders::free(addr, size, t) {
+        if ok != 0 {
+            crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
+        }
         return ok;
     }
     // the title's reservations in a sparse window: decommit (and on release give the address
@@ -1243,6 +1247,7 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
             if source_going(a, n, false, || mem::VirtualFree(addr, n, mem::MEM_DECOMMIT)) == 0 {
                 return 0;
             }
+            crate::hle::d3d12x::sparse::invalidate_source_range(a, n);
         }
         if release {
             // unpaired before the address can be handed out again; and the pages kept here show
@@ -1271,6 +1276,7 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
             if mem::VirtualFree(addr, n, mem::MEM_DECOMMIT) == 0 {
                 return 0;
             }
+            crate::hle::d3d12x::sparse::invalidate_source_range(a, n);
         }
         if release {
             mirrors::released(a);
@@ -1319,6 +1325,9 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
         gone = mirrors::place_gone(addr as usize, len);
     }
     let ok = source_part_going(part, release, || mem::VirtualFree(addr, size, t));
+    if ok != 0 {
+        crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, whole);
+    }
     #[cfg(test)]
     if ok != 0 {
         if let Some(then) = tests::AFTER_WINDOWS_RELEASE.with(|h| h.borrow_mut().take()) {
@@ -1361,6 +1370,11 @@ pub unsafe extern "system" fn VirtualFreeEx(proc_: HANDLE, addr: *mut c_void, si
         if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(a) || u.contains(a) || u.is_view(a)) || in_graphics_reservation(a) {
             return VirtualFree(addr, size, t);
         }
+        let ok = mem::VirtualFreeEx(proc_, addr, size, t);
+        if ok != 0 {
+            crate::hle::d3d12x::sparse::invalidate_source_range(a, size);
+        }
+        return ok;
     }
     mem::VirtualFreeEx(proc_, addr, size, t)
 }
@@ -1377,10 +1391,15 @@ pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p
     let writable = read_write(protection);
     if !writable {
         note_protection(addr, size, protection);
+        crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
     }
     let ok = mem::VirtualProtect(addr, size, protection, old);
-    if ok != 0 && writable {
-        note_protection(addr, size, protection);
+    if ok != 0 {
+        if writable {
+            note_protection(addr, size, protection);
+        } else {
+            crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
+        }
     }
     ok
 }
@@ -1391,10 +1410,15 @@ pub unsafe extern "system" fn VirtualProtectEx(proc_: HANDLE, addr: *const c_voi
     let writable = read_write(protection);
     if own && !writable {
         note_protection(addr, size, protection);
+        crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
     }
     let ok = mem::VirtualProtectEx(proc_, addr, size, protection, old);
-    if ok != 0 && own && writable {
-        note_protection(addr, size, protection);
+    if ok != 0 && own {
+        if writable {
+            note_protection(addr, size, protection);
+        } else {
+            crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
+        }
     }
     ok
 }
@@ -1677,34 +1701,53 @@ pub unsafe extern "system" fn XMemVirtualAlloc(addr: *const c_void, size: usize,
     got
 }
 
-/// Fast-path `VirtualQuery` / `VirtualQueryEx` / `XMemVirtualQuery` for a committed coherent
-/// UMA window: `OpenExistingHeapFromAddress` makes a kernel `VirtualQuery` on a 4 GiB coherent
-/// window walk the whole region (~75–80 ms, holding `MmLockAddressSpace`), stalling
-/// `GetWriteWatch` on other threads. A committed coherent window is `PAGE_READWRITE` as a whole.
-unsafe fn query_committed_window(address: *const c_void, mbi: *mut mem::MEMORY_BASIC_INFORMATION, len: usize) -> Option<usize> {
+/// `VirtualQuery` / `VirtualQueryEx` / `XMemVirtualQuery` answered from what XCL keeps, with no
+/// walk of the region: a committed coherent window (`PAGE_READWRITE` as a whole), or a page of the
+/// sparse or view windows that the working set holds (that page alone).
+unsafe fn query_known(address: *const c_void, mbi: *mut mem::MEMORY_BASIC_INFORMATION, len: usize) -> Option<usize> {
     let need = std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>();
     if mbi.is_null() || len < need {
         return None;
     }
     let addr = address as usize;
     let u = crate::gpu::uma::get()?;
-    if !u.in_committed_window(addr, 1) {
-        return None;
-    }
-    let k = u.window_of(addr)?;
-    let (win_base, win_len) = u.window(k);
     let page_base = addr & !0xFFF;
-    mbi.write_unaligned(mem::MEMORY_BASIC_INFORMATION {
-        BaseAddress: page_base as *mut c_void,
-        AllocationBase: win_base as *mut c_void,
-        AllocationProtect: mem::PAGE_READWRITE,
-        PartitionId: 0,
-        RegionSize: (win_base + win_len).saturating_sub(page_base),
-        State: mem::MEM_COMMIT,
-        Protect: mem::PAGE_READWRITE,
-        Type: mem::MEM_PRIVATE,
-    });
+    let answer = if u.in_committed_window(addr, 1) {
+        let (win_base, win_len) = u.window(u.window_of(addr)?);
+        mem::MEMORY_BASIC_INFORMATION {
+            BaseAddress: page_base as *mut c_void,
+            AllocationBase: win_base as *mut c_void,
+            AllocationProtect: mem::PAGE_READWRITE,
+            PartitionId: 0,
+            RegionSize: (win_base + win_len).saturating_sub(page_base),
+            State: mem::MEM_COMMIT,
+            Protect: mem::PAGE_READWRITE,
+            Type: mem::MEM_PRIVATE,
+        }
+    } else {
+        let (base, protect) = u.reservation_of(addr)?;
+        mem::MEMORY_BASIC_INFORMATION {
+            BaseAddress: page_base as *mut c_void,
+            AllocationBase: base as *mut c_void,
+            AllocationProtect: protect,
+            PartitionId: 0,
+            RegionSize: 0x1000,
+            State: mem::MEM_COMMIT,
+            Protect: resident_protection(page_base)?,
+            Type: mem::MEM_PRIVATE,
+        }
+    };
+    mbi.write_unaligned(answer);
     Some(need)
+}
+
+/// The protection of the page at `a` when the working set holds it (None: not resident, never
+/// touched, a guard page, reserved or free): one entry, where `VirtualQuery` walks the run.
+fn resident_protection(a: usize) -> Option<u32> {
+    let mut ws = windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: a as *mut c_void, ..Default::default() };
+    let ok = unsafe { mem::K32QueryWorkingSetEx(thr::GetCurrentProcess(), &mut ws as *mut _ as *mut c_void, std::mem::size_of_val(&ws) as u32) } != 0;
+    let flags = unsafe { ws.VirtualAttributes.Flags };
+    (ok && flags & 1 != 0).then_some(((flags >> 4) & 0x7FF) as u32)
 }
 
 fn is_current_process(process: HANDLE) -> bool {
@@ -1712,19 +1755,27 @@ fn is_current_process(process: HANDLE) -> bool {
 }
 
 pub unsafe extern "system" fn VirtualQuery(address: *const c_void, mbi: *mut mem::MEMORY_BASIC_INFORMATION, len: usize) -> usize {
-    if let Some(n) = query_committed_window(address, mbi, len) {
+    let t = super::vm_stats::start();
+    if let Some(n) = query_known(address, mbi, len) {
+        super::vm_stats::title_query(t, address as usize, false, Some(mbi.read_unaligned()));
         return n;
     }
-    mem::VirtualQuery(address, mbi, len)
+    let n = mem::TitleVirtualQuery(address, mbi, len);
+    super::vm_stats::title_query(t, address as usize, true, (n != 0).then(|| mbi.read_unaligned()));
+    n
 }
 
 pub unsafe extern "system" fn VirtualQueryEx(process: HANDLE, address: *const c_void, mbi: *mut mem::MEMORY_BASIC_INFORMATION, len: usize) -> usize {
+    let t = super::vm_stats::start();
     if is_current_process(process) {
-        if let Some(n) = query_committed_window(address, mbi, len) {
+        if let Some(n) = query_known(address, mbi, len) {
+            super::vm_stats::title_query(t, address as usize, false, Some(mbi.read_unaligned()));
             return n;
         }
     }
-    mem::VirtualQueryEx(process, address, mbi, len)
+    let n = mem::TitleVirtualQueryEx(process, address, mbi, len);
+    super::vm_stats::title_query(t, address as usize, true, (n != 0).then(|| mbi.read_unaligned()));
+    n
 }
 
 /// The field at +48 of `XMEM_BASIC_INFORMATION` is 16 bytes; callers inspect more than its low
@@ -1754,12 +1805,16 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const 
         return 0;
     }
     let mbi = info as *mut mem::MEMORY_BASIC_INFORMATION;
-    if is_current_process(process) && query_committed_window(address, mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>()).is_some() {
-        write_xmem_flags(info, 1 | 2);
-        return 1;
-    }
-    if mem::VirtualQueryEx(process, address, mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>()) == 0 {
-        return 0;
+    let t = super::vm_stats::start();
+    let need = std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>();
+    if is_current_process(process) && query_known(address, mbi, need).is_some() {
+        super::vm_stats::title_query(t, address as usize, false, Some(mbi.read_unaligned()));
+    } else {
+        let n = mem::TitleVirtualQueryEx(process, address, mbi, need);
+        super::vm_stats::title_query(t, address as usize, true, (n != 0).then(|| mbi.read_unaligned()));
+        if n == 0 {
+            return 0;
+        }
     }
     const READABLE: u32 = mem::PAGE_READONLY
         | mem::PAGE_READWRITE
@@ -1872,20 +1927,22 @@ pub(crate) fn process_private_bytes() -> u64 {
 
 /// The sum of the MEM_COMMIT + MEM_PRIVATE regions of the address space.
 fn committed_private_bytes() -> u64 {
-    let (mut sum, mut addr) = (0u64, 0usize);
+    let (mut sum, mut addr, t) = (0u64, 0usize, super::vm_stats::start());
     loop {
         let mut m: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         if unsafe { mem::VirtualQuery(addr as *const c_void, &mut m, std::mem::size_of_val(&m)) } == 0 {
-            return sum;
+            break;
         }
         if m.State == mem::MEM_COMMIT && m.Type == mem::MEM_PRIVATE {
             sum += m.RegionSize as u64;
         }
         match (m.BaseAddress as usize).checked_add(m.RegionSize) {
             Some(next) if next > addr => addr = next,
-            _ => return sum,
+            _ => break,
         }
     }
+    super::vm_stats::done(t, super::vm_stats::Kind::CommitSum, addr);
+    sum
 }
 
 pub unsafe extern "system" fn TitleMemoryStatus(buf: *mut TitleMemoryStatusT) -> BOOL {
@@ -2275,6 +2332,7 @@ unsafe fn give_back_homes(away: &mut Away) {
         }
         // (a tile may show a page kept at its home: `source_part`)
         source_going(start, end - start, false, || mem::VirtualFree(start as *mut c_void, end - start, mem::MEM_DECOMMIT));
+        crate::hle::d3d12x::sparse::invalidate_source_range(start, end - start);
     }
 }
 
@@ -2406,10 +2464,7 @@ fn committed_page_in(a: usize, run: &mut StateRun) -> bool {
     // A page in the working set is committed: asking for that is one entry, where VirtualQuery
     // walks the page table to the end of the committed range the page is in (gigabytes of
     // homes: 0.25 ms a page, and a scatter of pages from their homes grew with its square).
-    let mut ws = windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: a as *mut c_void, ..Default::default() };
-    if unsafe { windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx(thr::GetCurrentProcess(), &mut ws as *mut _ as *mut c_void, std::mem::size_of_val(&ws) as u32) } != 0
-        && unsafe { ws.VirtualAttributes.Flags } & 1 != 0
-    {
+    if resident_protection(a).is_some() {
         return true;
     }
     #[cfg(test)]
@@ -2476,8 +2531,10 @@ unsafe fn release_at(at: usize) {
     if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
         crate::hle::d3d12x::sparse::decommitted(at, PHYS_PAGE);
     }
+    crate::hle::d3d12x::sparse::invalidate_source_range(at, PHYS_PAGE);
     // (most pages are mapped in the CPU view of a pair: the tiles of its GPU view show them)
     source_going(at, PHYS_PAGE, false, || mem::VirtualFree(at as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT));
+    crate::hle::d3d12x::sparse::invalidate_source_range(at, PHYS_PAGE);
 }
 
 /// A page mapped away from home (at `old`) that the title maps at `at`: what `old` holds copied
@@ -2615,6 +2672,7 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
                     mem::VirtualFree(home as *mut c_void, 0, mem::MEM_RELEASE);
                 }
             });
+            crate::hle::d3d12x::sparse::invalidate_source_range(home, count * PHYS_PAGE);
         }
     }
     1
@@ -2622,10 +2680,12 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
 
 pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _t: u32, _p: u32, arr: *mut usize) -> *mut c_void {
     let _cost = super::api_cost::time(super::api_cost::Call::PhysicalPages);
+    let t = super::vm_stats::start();
     let mut g = AWAY.lock().unwrap();
     let away = g.get_or_insert_with(Away::default);
     let r = map_pages(away, va, n, arr);
     give_back_homes(away);
+    super::vm_stats::done(t, super::vm_stats::Kind::PhysicalPages, n.saturating_mul(PHYS_PAGE));
     r
 }
 
@@ -2796,6 +2856,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
         fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
         return 0;
     }
+    let t = super::vm_stats::start();
     let mut g = AWAY.lock().unwrap();
     let away = g.get_or_insert_with(Away::default);
     // no page array: page 0 (unmap) for every address
@@ -2814,6 +2875,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
     // (a call that failed part way: homes no page went back to)
     away.gone.extend(away.ready.drain());
     give_back_homes(away);
+    super::vm_stats::done(t, super::vm_stats::Kind::PhysicalPages, n.saturating_mul(PHYS_PAGE));
     ok as BOOL
 }
 
@@ -6101,6 +6163,55 @@ mod tests {
         let stub_h = modules::hle_handle("unit_stub_probe.dll");
         assert_ne!(stub_h, 0);
         assert_eq!(module_handle_in(&reg, "unit_stub_probe.dll"), stub_h);
+    }
+
+    #[test]
+    fn a_page_mapped_away_leaves_the_readable_region_cache() {
+        use crate::hle::d3d12x::sparse;
+        sparse::tests::REGION_CACHE.with(|on| on.set(true));
+        unsafe {
+            let a = mem::VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
+            assert_ne!(a, 0);
+            sparse::cache_readable_region(a, a + 2 * PHYS_PAGE, sparse::source_regions_rev());
+            assert!(sparse::known_readable(a, a + 8));
+            release_at(a);
+            assert!(!committed_page(a));
+            assert!(!sparse::known_readable(a, a + 8), "a decommitted page is not readable");
+            assert!(sparse::known_readable(a + PHYS_PAGE, a + PHYS_PAGE + 8));
+            sparse::invalidate_source_range(a, 2 * PHYS_PAGE);
+            assert_ne!(mem::VirtualFree(a as *mut c_void, 0, mem::MEM_RELEASE), 0);
+        }
+        sparse::tests::REGION_CACHE.with(|on| on.set(false));
+    }
+
+    #[test]
+    fn virtual_query_answers_resident_pages_of_the_sparse_windows_as_the_system_does() {
+        let Some(u) = crate::gpu::uma::get().filter(|u| u.has_sparse()) else { return };
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 0x10_0000, mem::MEM_RESERVE | MEM_64K_PAGES, mem::PAGE_READWRITE) as usize;
+            assert!(u.is_sparse(base));
+            let page = |k: usize| base + k * 0x1000;
+            for (k, protect) in [(0, mem::PAGE_READWRITE), (1, mem::PAGE_READONLY), (2, mem::PAGE_READWRITE), (4, mem::PAGE_READWRITE | mem::PAGE_GUARD)] {
+                assert!(!VirtualAlloc(page(k) as *const c_void, 0x1000, mem::MEM_COMMIT, protect).is_null());
+            }
+            std::ptr::write_volatile(page(0) as *mut u8, 1);
+            let _ = std::ptr::read_volatile(page(1) as *const u8);
+            let resident = [true, true, false, false, false, false];
+            for (k, resident) in resident.into_iter().enumerate() {
+                let at = (page(k) + 0x10) as *const c_void;
+                let size = std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>();
+                let [mut known, mut system, mut hooked]: [mem::MEMORY_BASIC_INFORMATION; 3] = std::mem::zeroed();
+                assert_eq!(query_known(at, &mut known, size).is_some(), resident, "page {k}");
+                assert_ne!(mem::VirtualQuery(at, &mut system, size), 0);
+                assert_eq!(VirtualQuery(at, &mut hooked, size), size);
+                for m in [hooked, if resident { known } else { hooked }] {
+                    let fields = |m: &mem::MEMORY_BASIC_INFORMATION| (m.BaseAddress as usize, m.AllocationBase as usize, m.AllocationProtect, m.State, m.Protect, m.Type);
+                    assert_eq!(fields(&m), fields(&system), "page {k}");
+                    assert!(m.RegionSize > 0 && m.RegionSize <= system.RegionSize, "page {k}");
+                }
+            }
+            assert_ne!(VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE), 0);
+        }
     }
 
     #[test]
