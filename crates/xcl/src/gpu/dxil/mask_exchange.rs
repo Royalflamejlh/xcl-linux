@@ -62,7 +62,7 @@ pub(super) fn uses(d: &Decoded) -> Uses {
         if o.ty == "OPR_SSRC_SPECIAL_SCC" {
             if o.input { read |= SCC; }
             // Only kill SCC for operations whose lowering unconditionally sets it.
-            if o.output && (name.starts_with("S_CMP_") || matches!(name, "S_AND_SAVEEXEC_B64"
+            if o.output && (name.starts_with("S_CMP_") || name.starts_with("S_CMPK_") || matches!(name, "S_ADDK_I32" | "S_AND_SAVEEXEC_B64"
                 | "S_AND_B64" | "S_OR_B64" | "S_XOR_B64" | "S_ANDN2_B64" | "S_ORN2_B64" | "S_NAND_B64"
                 | "S_NOR_B64" | "S_XNOR_B64" | "S_NOT_B64" | "S_AND_B32"
                 | "S_XOR_B32" | "S_ADD_I32" | "S_SUB_I32" | "S_ADD_U32" | "S_ADDC_U32"
@@ -213,6 +213,19 @@ mod tests {
         assert!(plan(&program(&[cmp(2, 130), scalar(2, 128)])).demand[&0] != 0);
         let across_null = [cmp(2, 130), saveexec(6, 2), mov64(124, 128), scalar(8, 253)];
         assert_ne!(plan(&program(&across_null)).demand[&0], 0);
+    }
+
+    #[test]
+    fn split_wave64_scalar_constant_compares_replace_scc() {
+        for k in ["S_CMPK_EQ_I32", "S_ADDK_I32"] {
+            let body = [
+                cmp(106, 130), saveexec(4, 106),
+                ins(k, "ENC_SOPK", &[("SDST", 8), ("SIMM16", 7)]),
+                ins("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 1)]),
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 170)]),
+            ];
+            assert_eq!(plan(&program(&body)).demand[&0], 0, "{k}");
+        }
     }
 
     #[test]
