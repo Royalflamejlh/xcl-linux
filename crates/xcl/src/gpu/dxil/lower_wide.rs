@@ -1003,9 +1003,20 @@ impl Lw {
                             _ => self.s.binary(Binary::FMax, a, b),
                         }
                     }
-                    "v_fma_f64" => {
+                    "v_fma_f64" | "v_div_fmas_f64" => {
                         let (a, b, c) = (f64v(self, 0), f64v(self, 1), f64v(self, 2));
                         self.s.tertiary(Tertiary::Fma, a, b, c)
+                    }
+                    "v_div_fixup_f64" => {
+                        let (q, dd, n) = (f64v(self, 0), f64v(self, 1), f64v(self, 2));
+                        self.div_fixup_d(q, dd, n)
+                    }
+                    // as v_div_scale_f32: no scaling, VCC 0; v_div_fixup_f64 takes the ranges where it matters
+                    "v_div_scale_f64" => {
+                        let sdst = outs.get(1).map(|o| Self::dst_of(d, o)).unwrap_or(Dst::S(106));
+                        let f = self.b(false);
+                        self.write_mask(&sdst, f);
+                        f64v(self, 0)
                     }
                     "v_rcp_f64" => {
                         let a = f64v(self, 0);
@@ -1562,6 +1573,176 @@ impl Lw {
         let res = self.sel(is_zero, inf, res);
         self.sel(is_nan, x, res)
     }
+    /// n / d for finite, nonzero n and d, correctly rounded, denormal quotients included: the
+    /// mantissas are divided and the quotient scaled back, a quotient below 2^-1022 rounded once
+    /// from its 53 bits and the sign of the exact remainder (the HLSL path's `div_d`).
+    pub fn div_d(&mut self, n: Value, d: Value) -> Value {
+        let (_, nh) = self.s.split_double(n);
+        let (_, dh) = self.s.split_double(d);
+        let sign = self.xor(nh, dh);
+        let sign = self.andc(sign, 0x8000_0000);
+        let en = self.frexp_exp_d(n);
+        let ed = self.frexp_exp_d(d);
+        let z = self.c(0);
+        let abs = |lw: &mut Self, x: Value| {
+            let (l, h) = lw.s.split_double(x);
+            let h = lw.andc(h, 0x7FFF_FFFF);
+            lw.mkd(l, h)
+        };
+        let nen = self.sub(z, en);
+        let mn = self.ldexp_d(n, nen);
+        let mn = abs(self, mn);
+        let ned = self.sub(z, ed);
+        let md = self.ldexp_d(d, ned);
+        let md = abs(self, md);
+        let nmd = self.fneg(md);
+        let r = self.ddiv(mn, md);
+        let rem = self.s.tertiary(Tertiary::Fma, nmd, r, mn);
+        let one = self.dc(1.0);
+        let rcp = self.ddiv(one, md);
+        let r = self.s.tertiary(Tertiary::Fma, rem, rcp, r);
+        let rem = self.s.tertiary(Tertiary::Fma, nmd, r, mn);
+        let (ulp, half_ulp) = (self.dbits(0, 0x3CB0_0000), self.dbits(0, 0x3CA0_0000));
+        let ge1 = self.fcmp(Pred::FOGe, r, one);
+        let gt1 = self.fcmp(Pred::FOGt, r, one);
+        let u_up = self.sel(ge1, ulp, half_ulp);
+        let u_dn = self.sel(gt1, ulp, half_ulp);
+        let (rl0, _) = self.s.split_double(r);
+        let odd = self.andc(rl0, 1);
+        let odd = self.nz(odd);
+        let zd = self.dc(0.0);
+        let hk = self.dc(0.5);
+        let past = |lw: &mut Self, x: Value, u: Value| {
+            let h = lw.fmul(hk, u);
+            let h = lw.fmul(md, h);
+            let gt = lw.fcmp(Pred::FOGt, x, h);
+            let eq = lw.fcmp(Pred::FOEq, x, h);
+            let tie = lw.land(eq, odd);
+            lw.lor(gt, tie)
+        };
+        let pos = self.fcmp(Pred::FOGt, rem, zd);
+        let c_up = past(self, rem, u_up);
+        let c_up = self.land(pos, c_up);
+        let neg = self.fcmp(Pred::FOLt, rem, zd);
+        let nrem = self.fneg(rem);
+        let c_dn = past(self, nrem, u_dn);
+        let c_dn = self.land(neg, c_dn);
+        let r_up = self.fadd(r, u_up);
+        let r_dn = self.fsub(r, u_dn);
+        let r = self.sel(c_dn, r_dn, r);
+        let r = self.sel(c_up, r_up, r);
+        let rem = self.s.tertiary(Tertiary::Fma, nmd, r, mn);
+        let k = self.sub(en, ed);
+        let er = self.frexp_exp_d(r);
+        let ek = self.add(er, k);
+        let normal = self.cmpc(Pred::SGe, ek, -1021i32 as u32);
+        let q = self.ldexp_d(r, k);
+        let (ql, qh) = self.s.split_double(q);
+        let qh = self.or(qh, sign);
+        let q = self.mkd(ql, qh);
+        // below 2^-1022: shift the 53-bit mantissa right by s and round to nearest even
+        let k1021 = self.c(-1021i32 as u32);
+        let sh = self.sub(k1021, ek);
+        let gone = self.cmpc(Pred::SGe, sh, 55);
+        let one32 = self.c(1);
+        let k63 = self.c(63);
+        let sh = self.imax(sh, one32);
+        let sh = self.imin(sh, k63);
+        let (rl, rh) = self.s.split_double(r);
+        let mh = self.andc(rh, 0xF_FFFF);
+        let mh = self.orc(mh, 0x10_0000);
+        let m = self.pack64(rl, mh);
+        let sh64 = self.zext64(sh);
+        let t = self.bin(BinOp::LShr, m, sh64);
+        let one64 = self.c64(1);
+        let bit = self.bin(BinOp::Shl, one64, sh64);
+        let lowmask = self.sub(bit, one64);
+        let low = self.and(m, lowmask);
+        let hb = self.bin(BinOp::LShr, bit, one64);
+        let (low2, hb2) = (self.unpack64(low), self.unpack64(hb));
+        let above = self.cmp64("gt", false, low2, hb2).expect("gt");
+        let at = self.cmp64("eq", false, low2, hb2).expect("eq");
+        let rpos = self.fcmp(Pred::FOGt, rem, zd);
+        let rz = self.fcmp(Pred::FOEq, rem, zd);
+        let (tl, _) = self.unpack64(t);
+        let todd = self.andc(tl, 1);
+        let todd = self.nz(todd);
+        let even = self.land(rz, todd);
+        let tie = self.lor(rpos, even);
+        let tie = self.land(at, tie);
+        let up = self.lor(above, tie);
+        let t1 = self.add(t, one64);
+        let t = self.sel(up, t1, t);
+        let (tl2, th2) = self.unpack64(t);
+        let th2 = self.or(th2, sign);
+        let den = self.mkd(tl2, th2);
+        let zero = self.mkd(z, sign);
+        let den = self.sel(gone, zero, den);
+        self.sel(normal, q, den)
+    }
+    /// `v_div_fixup_f64(q, d, n)`: the IEEE special cases of n / d, else q with the sign of
+    /// n / d; where v_div_scale_f64's scaling would matter, `div_d`'s quotient instead.
+    pub fn div_fixup_d(&mut self, q: Value, d: Value, n: Value) -> Value {
+        let (nl, nh) = self.s.split_double(n);
+        let (dl, dh) = self.s.split_double(d);
+        let (ql, qh) = self.s.split_double(q);
+        let sign = self.xor(nh, dh);
+        let sign = self.andc(sign, 0x8000_0000);
+        let z = self.c(0);
+        let n_nan = self.isnan_d(n);
+        let d_nan = self.isnan_d(d);
+        let nq = self.orc(nh, 0x8_0000);
+        let n_q = self.mkd(nl, nq);
+        let dq = self.orc(dh, 0x8_0000);
+        let d_q = self.mkd(dl, dq);
+        let zero_of = |lw: &mut Self, l: Value, h: Value| {
+            let h = lw.andc(h, 0x7FFF_FFFF);
+            let o = lw.or(h, l);
+            lw.cmpc(Pred::Eq, o, 0)
+        };
+        let n0 = zero_of(self, nl, nh);
+        let d0 = zero_of(self, dl, dh);
+        let n_inf = self.isinf_d(n);
+        let d_inf = self.isinf_d(d);
+        let both0 = self.land(n0, d0);
+        let both_inf = self.land(n_inf, d_inf);
+        let invalid = self.lor(both0, both_inf);
+        let to_inf = self.lor(d0, n_inf);
+        let to_zero = self.lor(n0, d_inf);
+        let qnan = self.dbits(0, 0x7FF8_0000);
+        let inf_h = self.orc(sign, 0x7FF0_0000);
+        let inf = self.mkd(z, inf_h);
+        let zero = self.mkd(z, sign);
+        let exp = |lw: &mut Self, h: Value| {
+            let e = lw.lshrc(h, 20);
+            lw.andc(e, 0x7FF)
+        };
+        let (e_n, e_d, e_q) = (exp(self, nh), exp(self, dh), exp(self, qh));
+        let mut ok = self.cmpc(Pred::UGe, e_n, 55);
+        for (e, lo, hi) in [(e_d, 3, 2042), (e_q, 3, 2045)] {
+            let a = self.cmpc(Pred::UGe, e, lo);
+            let b = self.cmpc(Pred::ULe, e, hi);
+            let c = self.land(a, b);
+            ok = self.land(ok, c);
+        }
+        let qm = self.andc(qh, 0x7FFF_FFFF);
+        let qm = self.or(qm, sign);
+        let q_signed = self.mkd(ql, qm);
+        let one = self.dc(1.0);
+        let special = self.lor(n_nan, d_nan);
+        let special = self.lor(special, invalid);
+        let special = self.lor(special, to_inf);
+        let special = self.lor(special, to_zero);
+        let safe_n = self.sel(special, one, n);
+        let safe_d = self.sel(special, one, d);
+        let exact = self.div_d(safe_n, safe_d);
+        let r = self.sel(ok, q_signed, exact);
+        let r = self.sel(to_zero, zero, r);
+        let r = self.sel(to_inf, inf, r);
+        let r = self.sel(invalid, qnan, r);
+        let r = self.sel(d_nan, d_q, r);
+        self.sel(n_nan, n_q, r)
+    }
     pub fn fclass64(&mut self, f: Value) -> Value {
         let (l, h) = self.s.split_double(f);
         let e = self.lshrc(h, 20);
@@ -2042,6 +2223,25 @@ mod rcp_d_tests {
             let after_div = rsq_dis.split("fdiv double 1.000000e+00,").nth(1).unwrap_or("");
             assert!(after_div.contains("fmul double"), "v_rsq_f64 must rescale reciprocal via rcp_d:\n{rsq_dis}");
             assert!(after_div.contains("select i1"), "v_rsq_f64 must guard NaN/±0/±inf after dividing:\n{rsq_dis}");
+        }
+    }
+
+    #[test]
+    fn v_div_scale_fmas_fixup_f64_translate() {
+        const V: u64 = 256;
+        let code = asm(&[
+            ("V_DIV_SCALE_F64", "VOP3_SDST_ENC", &[("VDST", 4), ("SDST", 106), ("SRC0", V + 2), ("SRC1", V + 2), ("SRC2", V)]),
+            ("V_DIV_FMAS_F64", "ENC_VOP3", &[("VDST", 6), ("SRC0", V + 4), ("SRC1", V + 2), ("SRC2", V)]),
+            ("V_DIV_FIXUP_F64", "ENC_VOP3", &[("VDST", 8), ("SRC0", V + 6), ("SRC1", V + 2), ("SRC2", V)]),
+        ]);
+        for wave64 in [false, true] {
+            let ko = kernel::KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 };
+            let dxil = kernel::translate(&code, ko).expect("translate the f64 division ops");
+            if !validate::validator_supported() {
+                validate::skip_validation();
+                return;
+            }
+            validate::validate(&dxil).expect("validate the f64 division ops");
         }
     }
 
