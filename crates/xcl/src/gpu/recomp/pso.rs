@@ -463,8 +463,8 @@ mod translated {
     }
 
     /// This build's compute entries under `dir` (its identity's and the rerouted one's): their
-    /// records and the forms kept with them.
-    pub(super) fn compute_forms(dir: &Path) -> Vec<(u64, Option<super::wave_form::Form>)> {
+    /// file names without `.bin`, records, and the forms kept beside them.
+    pub(super) fn compute_forms(dir: &Path) -> Vec<(String, u64, Option<super::wave_form::Form>)> {
         let ident = identity();
         if ident == 0 {
             return Vec::new();
@@ -474,11 +474,12 @@ mod translated {
             let Ok(entries) = std::fs::read_dir(dir.join("translated").join("v2").join(format!("{id:016x}"))) else { continue };
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
-                let Some(record) = name.split_once("_Compute_").filter(|_| name.ends_with(".bin")).and_then(|(r, _)| u64::from_str_radix(r, 16).ok()) else { continue };
-                out.push((record, super::wave_form::read_footer(&e.path()).ok().flatten()));
+                let Some(key) = name.strip_suffix(".bin") else { continue };
+                let Some(record) = key.split_once("_Compute_").and_then(|(r, _)| u64::from_str_radix(r, 16).ok()) else { continue };
+                out.push((key.to_string(), record, super::wave_form::read(&e.path())));
             }
         }
-        out.sort_by_key(|e| e.0);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
 
@@ -507,20 +508,14 @@ mod translated {
             let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
             std::fs::read(path)
         }.ok()?;
-        decode_entry(b, ident, blob)
-    }
-
-    pub(super) fn decode_entry(mut b: Vec<u8>, ident: u64, blob: &[u8]) -> Option<Compiled> {
-        let (body, form) = super::wave_form::split_footer(&b);
-        b.truncate(body);
-        let c = decode_body(b, ident, blob)?;
-        if let Some(form) = form {
+        let c = decode_entry(b, ident, blob)?;
+        if let Some(form) = super::wave_form::read(path) {
             super::wave_form::note(crate::gpu::shader::fnv64(blob), form);
         }
         Some(c)
     }
 
-    fn decode_body(mut b: Vec<u8>, ident: u64, blob: &[u8]) -> Option<Compiled> {
+    pub(super) fn decode_entry(mut b: Vec<u8>, ident: u64, blob: &[u8]) -> Option<Compiled> {
         let head = header(ident, blob);
         let mut r = b.strip_prefix(head.as_slice())?;
         let u32_ = |r: &mut &[u8]| -> Option<u32> {
@@ -606,15 +601,20 @@ mod translated {
                 b.extend_from_slice(piece);
             }
         }
+        // the form in a file of its own: builds without it read the entry as it was
         if let Some(form) = super::wave_form::of(crate::gpu::shader::fnv64(blob)) {
-            b.extend(super::wave_form::footer(&form));
+            write_whole(&path.with_extension("form"), &super::wave_form::encode(&form));
         }
+        write_whole(path, &b);
+    }
+
+    fn write_whole(path: &Path, b: &[u8]) {
         let Some(dir) = path.parent() else { return };
         let tmp = dir.join(format!("{}.{}.{:?}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id(), std::thread::current().id()));
         // written whole, then renamed: a reader never sees half a file
         let written = std::fs::create_dir_all(dir).is_ok() && {
             let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
-            std::fs::write(&tmp, &b).is_ok()
+            std::fs::write(&tmp, b).is_ok()
         };
         let renamed = written && {
             let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
@@ -915,8 +915,8 @@ mod translated {
     }
 }
 
-/// The compute programs in this build's translated cache under `dir`, with the forms kept with them.
-pub fn cached_forms(dir: &std::path::Path) -> Vec<(u64, Option<wave_form::Form>)> {
+/// The compute entries in this build's translated cache under `dir` (`translated::compute_forms`).
+pub fn cached_forms(dir: &std::path::Path) -> Vec<(String, u64, Option<wave_form::Form>)> {
     translated::compute_forms(dir)
 }
 
@@ -1052,12 +1052,18 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
     })?;
     if stage == Stage::Compute {
         note_compute_path(blob, if cs_subs.is_some() { "HLSL, with XCL_DEBUG_CS_SUB" } else { "HLSL" });
-        if let Some((threads, wave64, code)) = compute_shape(blob) {
-            let line = format!("{}HLSL, {code} B console code, {threads:?} threads a group, {} B DXIL", if wave64 { "wave64, " } else { "wave32, " }, dxil.len());
-            wave_form::note(crate::gpu::shader::fnv64(blob), wave_form::Form { wave64, name: "HLSL".into(), line, why: refused_why });
-        }
+        note_hlsl_form(blob, dxil.len(), refused_why);
     }
     Ok((Compiled { dispatch_chain: None, dxil, samplers: t.static_samplers, dispatch_remap: t.dispatch_remap }, false))
+}
+
+/// Notes the HLSL form compute program `blob` got (`dxil` bytes), with `why` the direct
+/// translator did not take it.
+pub(super) fn note_hlsl_form(blob: &[u8], dxil: usize, why: String) {
+    if let Some((threads, wave64, code)) = compute_shape(blob) {
+        let line = format!("{}HLSL, {code} B console code, {threads:?} threads a group, {dxil} B DXIL", if wave64 { "wave64, " } else { "wave32, " });
+        wave_form::note(crate::gpu::shader::fnv64(blob), wave_form::Form { wave64, name: "HLSL".into(), line, why });
+    }
 }
 
 /// `XCL_DEBUG_PS_SUB` / `XCL_DEBUG_CS_SUB` = `hash:from=>to||from=>to…` (a dump hash, hex): the
@@ -2520,28 +2526,58 @@ mod shader_cache_tests {
     }
 
     #[test]
-    fn a_compute_form_comes_back_with_its_entry_and_an_older_entry_loads_without_one() {
-        use super::wave_form::{note, of, read_footer, Form};
+    fn a_compute_form_is_kept_beside_its_entry_which_stays_as_before() {
+        use super::wave_form::{note, of, read, Form};
         let dir = std::env::temp_dir().join(format!("xcl-translated-form-{}", std::process::id()));
-        let c = Compiled { dispatch_chain: None, dxil: synthetic_dxil(6), samplers: vec![([1, 2, 3, 4], false)], dispatch_remap: None };
-        let (old, old_blob) = (dir.join("old.bin"), b"console compute cached before forms");
-        translated::store_in(&old, 42, old_blob, &c);
-        let old_bytes = std::fs::read(&old).unwrap();
-        assert!(old_bytes.ends_with(&c.dxil), "an entry as before");
-        assert_eq!(translated::load_in(&old, 42, old_blob).map(|b| b.dxil), Some(c.dxil.clone()));
-        assert!(of(crate::gpu::shader::fnv64(old_blob)).is_none());
-        assert_eq!(read_footer(&old).unwrap(), None);
-
+        let chain = std::sync::Arc::new(crate::gpu::dxil::kernel::DispatchChain { dwords_per_group: 3, pieces: vec![synthetic_dxil(7), synthetic_dxil(8)] });
+        let c = Compiled { dispatch_chain: Some(chain), dxil: synthetic_dxil(6), samplers: vec![([1, 2, 3, 4], false)], dispatch_remap: None };
         let (path, blob) = (dir.join("t.bin"), b"console compute with a form");
+        translated::store_in(&path, 42, blob, &c);
+        let without = std::fs::read(&path).unwrap();
+        assert_eq!(read(&path), None);
+
         let record = crate::gpu::shader::fnv64(blob);
         let form = Form { wave64: true, name: "folded".into(), line: "wave64, folded, 64 B console code, 900 B DXIL, the halves meet at 0 places".into(), why: "kept by: barrier".into() };
         note(record, form.clone());
         translated::store_in(&path, 42, blob, &c);
-        assert_eq!(read_footer(&path).unwrap(), Some(form.clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), without, "the entry as builds without forms read it");
+        assert_eq!(read(&path), Some(form.clone()));
         note(record, Form { name: "split".into(), ..form.clone() });
         let back = translated::load_in(&path, 42, blob).expect("stored with its form");
         assert_eq!((back.dxil, back.samplers), (c.dxil.clone(), c.samplers.clone()));
+        assert_eq!(back.dispatch_chain.map(|ch| ch.pieces.clone()), Some(vec![synthetic_dxil(7), synthetic_dxil(8)]));
         assert_eq!(of(record).as_deref(), Some(&form));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_forms_lists_this_builds_compute_entries_with_their_forms() {
+        use super::wave_form::{note, Form};
+        let ident = translated::identity();
+        if ident == 0 {
+            return crate::gpu::recomp::runner::skip_test("translated cache off (XCL_TRANSLATED_CACHE=0)");
+        }
+        let dir = std::env::temp_dir().join(format!("xcl-translated-forms-{}", std::process::id()));
+        let c = Compiled { dispatch_chain: None, dxil: synthetic_dxil(9), samplers: Vec::new(), dispatch_remap: None };
+        let (blob, old) = (b"console compute listed by cache forms", b"console compute listed before forms");
+        let (record, old_record) = (crate::gpu::shader::fnv64(blob), crate::gpu::shader::fnv64(old));
+        let form = Form { wave64: true, name: "HLSL".into(), line: "wave64, HLSL, 64 B console code".into(), why: "the direct translator refused it: unsupported".into() };
+        note(record, form.clone());
+        for split in [false, true] {
+            translated::store_in(&translated::file(&dir, ident, blob, Stage::Compute, 0, 1, split), ident, blob, &c);
+        }
+        translated::store_in(&translated::file(&dir, ident, blob, Stage::Pixel, 0, 1, false), ident, blob, &c);
+        translated::store_in(&translated::file(&dir, ident, old, Stage::Compute, 0, 1, false), ident, old, &c);
+        std::fs::write(translated::file(&dir, ident, old, Stage::Compute, 0, 2, false).with_extension("err"), b"refused").unwrap();
+        translated::store_in(&translated::file(&dir, ident ^ 2, old, Stage::Compute, 0, 3, false), ident ^ 2, old, &c);
+
+        let mut want = vec![
+            (format!("{record:016x}_Compute_0_1_0"), record, Some(form.clone())),
+            (format!("{record:016x}_Compute_0_1_1"), record, Some(form.clone())),
+            (format!("{old_record:016x}_Compute_0_1_0"), old_record, None),
+        ];
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(translated::compute_forms(&dir), want);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -388,10 +388,12 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   fails is then logged and does not stop launch. `xcl shaders <shaders.rpf> --title-pso-cache`
   prints what that cache holds, in counts.
   `xcl cache status <game>` reports the saved and current identities without preparing pipelines.
-  `xcl cache forms` lists each compute program in this build's translated cache (`XCL_DXIL_CACHE`; run it
-  with the run's `XCL_DIRECT_DXIL`) with the form its translation took (wave64 split in halves, folded, lone
-  halves, lane loop, per lane, HLSL), its sizes and what kept it from the other forms, then the counts by
-  form. Entries translated before the form was kept say `form unknown`.
+  `xcl cache forms` lists each compute entry in this build's translated cache (`XCL_DXIL_CACHE`; run it
+  with the run's `XCL_DIRECT_DXIL`) by its file name (program, sampler base, windows, split) with the form its
+  translation took (wave64 split in halves, folded, lone halves, lane loop, per lane, HLSL), its sizes and
+  what kept it from the other forms, then counts the programs by form. The form is kept in a `.form` file
+  beside the entry, which builds without it ignore. Entries translated before the form was kept say
+  `form unknown`.
   Under Series S (`lockhart`) the usage manifests and graphics history use `-lockhart` file names;
   a missing or empty one starts once as a copy of the shared file.
   `XCL_PREPARE_HISTORY_PRESENT=N` instead prepares at most 500 compute and exact graphics/mesh

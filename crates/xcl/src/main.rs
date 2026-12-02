@@ -62,9 +62,9 @@ Usage:
   xcl cache status <game folder | file.exe>
       Compares the saved native-pipeline receipt with this build without preparing pipelines.
   xcl cache forms
-      Lists each compute program in this build's translated cache with the form its translation
-      took (wave64 split, folded, lone halves, lane loop, HLSL...) and why. Run it with the run's
-      XCL_DXIL_CACHE / XCL_DIRECT_DXIL: they choose the folder.
+      Lists each compute entry in this build's translated cache with the form its translation
+      took (wave64 split, folded, lone halves, lane loop, HLSL...) and why, then counts the
+      programs by form. Run it with the run's XCL_DXIL_CACHE / XCL_DIRECT_DXIL: they choose the folder.
   xcl rpf <package.rpf> [--top N] [--find NAME] [--extract NAME --out DIR]
       Lists or extracts readable inline records. Archives larger than 1 GB use a
       bounded-memory header probe; --probe requests it explicitly and --full overrides it.

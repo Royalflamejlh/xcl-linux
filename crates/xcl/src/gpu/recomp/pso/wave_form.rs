@@ -1,15 +1,15 @@
 //! The form each console compute program got from the translator (`Kernel::form`, the per-lane
-//! form or the HLSL path), kept at the end of its translated cache entry so a run from a warm
-//! cache can say it too: `XCL_PSO_TRACE=1`'s translation line, the census of the programs the
+//! form or the HLSL path), kept beside its translated cache entry so a run from a warm cache
+//! can say it too: `XCL_PSO_TRACE=1`'s translation line, the census of the programs the
 //! title has pipelines for, the GPU-times ranking and `xcl cache forms`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const TAG: &[u8; 8] = b"XCLFORM1";
 const CENSUS_EVERY: Duration = Duration::from_secs(30);
 pub const UNKNOWN: &str = "form unknown (cached before the form was kept)";
+const MIXED: &str = "forms differ between its entries";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Form {
@@ -92,30 +92,14 @@ pub(super) fn trace(record: u64, from_cache: bool) {
     }
 }
 
-/// `form` as the end of a translated cache entry.
-pub(super) fn footer(form: &Form) -> Vec<u8> {
+/// `form` as the file beside a translated cache entry.
+pub(super) fn encode(form: &Form) -> Vec<u8> {
     let mut b = vec![form.wave64 as u8];
     for s in [&form.name, &form.line, &form.why] {
         b.extend_from_slice(&(s.len() as u32).to_le_bytes());
         b.extend_from_slice(s.as_bytes());
     }
-    let len = b.len() as u32;
-    b.extend_from_slice(&len.to_le_bytes());
-    b.extend_from_slice(TAG);
     b
-}
-
-/// The length of entry `b` without its form, and the form (None: an entry written before
-/// forms were kept, or of another stage).
-pub(super) fn split_footer(b: &[u8]) -> (usize, Option<Form>) {
-    let Some(rest) = b.strip_suffix(TAG.as_slice()) else { return (b.len(), None) };
-    let Some((rest, len)) = rest.split_last_chunk::<4>() else { return (b.len(), None) };
-    let len = u32::from_le_bytes(*len) as usize;
-    let Some(start) = rest.len().checked_sub(len) else { return (b.len(), None) };
-    match parse(&rest[start..]) {
-        Some(form) => (start, Some(form)),
-        None => (b.len(), None),
-    }
 }
 
 fn parse(mut r: &[u8]) -> Option<Form> {
@@ -131,28 +115,10 @@ fn parse(mut r: &[u8]) -> Option<Form> {
     r.is_empty().then_some(Form { wave64: wave64 != 0, name, line, why })
 }
 
-/// The form kept at the end of the translated cache entry at `path` (its tail read only).
-pub(super) fn read_footer(path: &std::path::Path) -> std::io::Result<Option<Form>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path)?;
-    let size = f.metadata()?.len();
-    if size < 12 {
-        return Ok(None);
-    }
-    let mut tail = [0u8; 12];
-    f.seek(SeekFrom::End(-12))?;
-    f.read_exact(&mut tail)?;
-    if &tail[4..] != TAG {
-        return Ok(None);
-    }
-    let len = u32::from_le_bytes(tail[..4].try_into().unwrap()) as u64;
-    if len + 12 > size {
-        return Ok(None);
-    }
-    let mut b = vec![0u8; len as usize + 12];
-    f.seek(SeekFrom::End(-(b.len() as i64)))?;
-    f.read_exact(&mut b)?;
-    Ok(split_footer(&b).1)
+/// The form kept beside the translated cache entry at `entry` (None: an entry written before
+/// forms were kept, or by a build that does not keep them).
+pub(super) fn read(entry: &std::path::Path) -> Option<Form> {
+    parse(&std::fs::read(entry.with_extension("form")).ok()?)
 }
 
 /// The compute programs given a pipeline: record → wave64, and when the census was last logged.
@@ -184,6 +150,22 @@ pub fn census_now() -> String {
 fn census_of(made: &HashMap<u64, bool>) -> String {
     let forms: Vec<(bool, Option<Arc<Form>>)> = made.iter().map(|(&r, &w)| (w, of(r))).collect();
     census(forms.iter().map(|(w, f)| (Some(f.as_ref().map_or(*w, |f| f.wave64)), f.as_ref().map(|f| f.name.as_str()))))
+}
+
+/// Cache entries (record, form) as programs for `census`: one each, with the form its entries
+/// agree on.
+pub fn programs<'a>(entries: impl IntoIterator<Item = (u64, Option<&'a Form>)>) -> Vec<(Option<bool>, Option<&'a str>)> {
+    let mut by: BTreeMap<u64, Option<(bool, &str)>> = BTreeMap::new();
+    for (record, form) in entries {
+        let seen = by.entry(record).or_default();
+        if let Some(f) = form {
+            *seen = Some(match *seen {
+                Some((_, name)) if name != f.name => (f.wave64, MIXED),
+                _ => (f.wave64, f.name.as_str()),
+            });
+        }
+    }
+    by.into_values().map(|p| (p.map(|p| p.0), p.map(|p| p.1))).collect()
 }
 
 /// Programs (wave64 if known, form if known) counted by form: wave32 ones together, wave64
@@ -226,20 +208,12 @@ mod tests {
     }
 
     #[test]
-    fn a_form_comes_back_from_the_end_of_an_entry() {
-        let mut entry = b"the entry as it was".to_vec();
-        let body = entry.len();
-        entry.extend(footer(&split()));
-        assert_eq!(split_footer(&entry), (body, Some(split())));
-    }
-
-    #[test]
-    fn an_entry_without_a_form_is_whole_and_unknown() {
-        let entry = b"an entry cached before forms were kept".to_vec();
-        assert_eq!(split_footer(&entry), (entry.len(), None));
-        let mut cut = footer(&split());
-        cut.remove(3);
-        assert_eq!(split_footer(&cut), (cut.len(), None));
+    fn a_form_comes_back_from_its_bytes_and_a_cut_one_does_not() {
+        assert_eq!(parse(&encode(&split())), Some(split()));
+        let b = encode(&split());
+        for len in 0..b.len() {
+            assert_eq!(parse(&b[..len]), None, "cut at {len}");
+        }
     }
 
     #[test]
@@ -265,5 +239,12 @@ mod tests {
         ];
         assert_eq!(census(programs), format!("7 compute programs: 2 wave32, 3 wave64 (2 folded, 1 split), 2 {UNKNOWN}"));
         assert_eq!(census(std::iter::empty()), "0 compute programs: 0 wave32, 0 wave64");
+    }
+
+    #[test]
+    fn the_census_of_cache_entries_counts_each_program_once() {
+        let (split, folded) = (split(), Form { name: "folded".into(), why: String::new(), ..split() });
+        let entries = [(1, Some(&folded)), (1, Some(&split)), (2, None), (2, Some(&folded)), (2, None), (3, Some(&folded)), (3, Some(&folded)), (4, None)];
+        assert_eq!(census(programs(entries)), format!("4 compute programs: 0 wave32, 3 wave64 (2 folded, 1 {MIXED}), 1 {UNKNOWN}"));
     }
 }

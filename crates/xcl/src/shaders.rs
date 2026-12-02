@@ -3947,14 +3947,15 @@ pub fn cache_status(path: &Path) -> i32 {
     }
 }
 
-/// `xcl cache forms`: the form of every compute program in this build's translated cache.
+/// `xcl cache forms`: the form of every compute entry in this build's translated cache.
 pub fn cache_forms() -> i32 {
     let dir = recomp::dxc::cache_dir();
-    let forms = recomp::pso::cached_forms(&dir);
-    for (record, form) in &forms {
-        println!("{record:016x} {}", form.as_ref().map_or_else(|| recomp::pso::wave_form::UNKNOWN.to_string(), |f| f.text()));
+    let entries = recomp::pso::cached_forms(&dir);
+    for (key, _, form) in &entries {
+        println!("{key} {}", form.as_ref().map_or_else(|| recomp::pso::wave_form::UNKNOWN.to_string(), |f| f.text()));
     }
-    println!("{}: {}", dir.display(), recomp::pso::wave_form::census(forms.iter().map(|(_, f)| (f.as_ref().map(|f| f.wave64), f.as_ref().map(|f| f.name.as_str())))));
+    let programs = recomp::pso::wave_form::programs(entries.iter().map(|(_, record, f)| (*record, f.as_ref())));
+    println!("{}: {} entries, {}", dir.display(), entries.len(), recomp::pso::wave_form::census(programs));
     0
 }
 

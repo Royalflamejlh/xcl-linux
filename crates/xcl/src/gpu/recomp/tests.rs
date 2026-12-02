@@ -8948,6 +8948,15 @@ fn direct_compute_notes_the_form_each_program_got() {
     }
 }
 
+#[test]
+fn an_hlsl_program_notes_its_form_and_the_direct_refusal() {
+    let blob = cs_container(&wave_threads_program(true), [64, 1, 1], true);
+    super::pso::note_hlsl_form(&blob, 900, "the direct translator refused it: s_getreg".into());
+    let f = super::pso::wave_form::of(crate::gpu::shader::fnv64(&blob)).expect("noted");
+    assert_eq!((f.wave64, f.name.as_str(), f.why.as_str()), (true, "HLSL", "the direct translator refused it: s_getreg"));
+    assert!(f.line.starts_with("wave64, HLSL, ") && f.line.ends_with(", [64, 1, 1] threads a group, 900 B DXIL"), "{}", f.line);
+}
+
 /// Each wave of a 2-D or 3-D group takes consecutive console threads, lane l the l-th, as on
 /// the console (the PC driver need not form its waves that way).
 #[test]
