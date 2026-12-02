@@ -486,6 +486,7 @@ extern "system" {
 }
 
 fn write_destination(at: usize, bytes: &[u8]) -> bool {
+    crate::hle::write_log::record("DirectStorage write", at, bytes.len());
     let mut done = 0;
     // Use the current-process handle so an access fault is returned as a status.
     let status = unsafe {

@@ -4,7 +4,9 @@
 //! that the pages were locked for it – before the bytes are there. A look that takes that report in
 //! between leaves the bytes out for good. So the range of a read into graphics memory is a write
 //! XCL knows of (`title_textures::note_known_write`) once it is finished: at once when ReadFile says
-//! so, else at the first look that finds its OVERLAPPED done.
+//! so, else at the first look that finds its OVERLAPPED done, or when the OVERLAPPED is used again.
+//! Only ReadFile is followed: a ReadFileEx or WriteFile on the same OVERLAPPED before that look
+//! gives the read its own result.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,11 +40,23 @@ pub unsafe fn returned(ok: bool, error: u32, at: *mut c_void, len: u32, got: *co
     }
     if ok {
         let got = if got.is_null() { n } else { (got.read_unaligned() as usize).min(n) };
+        crate::hle::write_log::record("ReadFile", a, got);
         super::title_textures::note_known_write(a, got);
     } else if error == ERROR_IO_PENDING && !overlapped.is_null() {
         PENDING.lock().unwrap().push(Pending { overlapped: overlapped as usize, at: a, len: n, since: Instant::now() });
         ANY.store(true, Ordering::Release);
     }
+}
+
+/// ReadFile is about to use `overlapped`: a read before it there is done (a caller reuses an
+/// OVERLAPPED only then) and is taken now, while the OVERLAPPED still holds its result.
+pub unsafe fn reusing(overlapped: *const c_void) {
+    if overlapped.is_null() || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut g = PENDING.lock().unwrap();
+    g.retain(|p| p.overlapped != overlapped as usize || !finish(p, true));
+    ANY.store(!g.is_empty(), Ordering::Release);
 }
 
 /// The reads that finished since the last look are known writes.
@@ -51,15 +65,25 @@ pub unsafe fn take_finished() {
         return;
     }
     let mut g = PENDING.lock().unwrap();
-    g.retain(|p| {
-        let pending = crate::gpu::shader::readable(p.overlapped, 8) && (p.overlapped as *const u64).read_volatile() == STATUS_PENDING;
-        if pending && p.since.elapsed() < GIVE_UP {
-            return true;
-        }
-        super::title_textures::note_known_write(p.at, p.len);
-        false
-    });
+    g.retain(|p| !finish(p, false));
     ANY.store(!g.is_empty(), Ordering::Release);
+}
+
+/// Takes `p` as a known write unless it looks unfinished (and not `done`); whether it took it.
+unsafe fn finish(p: &Pending, done: bool) -> bool {
+    let ov = p.overlapped as *const u64;
+    let status = crate::gpu::shader::readable(p.overlapped, 16).then(|| ov.read_volatile());
+    if !done && status == Some(STATUS_PENDING) && p.since.elapsed() < GIVE_UP {
+        return false;
+    }
+    if status == Some(0) {
+        match (ov.add(1).read_volatile() as usize).min(p.len) {
+            0 if done => crate::hle::write_log::record("ReadFile (overlapped; its OVERLAPPED was reset: the bytes asked for)", p.at, p.len),
+            got => crate::hle::write_log::record("ReadFile (overlapped)", p.at, got),
+        }
+    }
+    super::title_textures::note_known_write(p.at, p.len);
+    true
 }
 
 #[cfg(test)]
@@ -87,11 +111,44 @@ mod tests {
             returned(false, 5, (at + 0x8000) as *mut c_void, 0x2000, std::ptr::null(), ov.as_ptr() as *const c_void);
             take_finished();
             assert_eq!(known(), vec![(at, 0x300)], "still on its way");
+            let mut failed = [STATUS_PENDING, 0, 0, 0];
+            returned(false, ERROR_IO_PENDING, (at + 0xc000) as *mut c_void, 0x2000, std::ptr::null(), failed.as_ptr() as *const c_void);
+            std::ptr::write_volatile(&mut failed[0], 0xc000_0011);
+            std::ptr::write_volatile(&mut ov[1], 0x1800);
             std::ptr::write_volatile(&mut ov[0], 0);
             take_finished();
-            assert_eq!(known(), vec![(at, 0x300), (at + 0x4000, 0x2000)], "done (the refused one is not)");
+            assert_eq!(known(), vec![(at, 0x300), (at + 0x4000, 0x2000), (at + 0xc000, 0x2000)], "done (the refused one is not)");
             take_finished();
-            assert_eq!(known().len(), 2, "once");
+            assert_eq!(known().len(), 3, "once");
+            let reads: Vec<_> = crate::hle::write_log::overlapping(at, 0x1_0000).into_iter().filter(|w| w.why.starts_with("ReadFile")).map(|w| (w.start, w.len, w.why)).collect();
+            assert_eq!(reads, [(at + 0x4000, 0x1800, "ReadFile (overlapped)"), (at, 0x300, "ReadFile")]);
+            super::super::title_textures::forget_known_in(at, 0x1_0000);
+            u.free(at);
+        }
+    }
+
+    #[test]
+    fn a_reused_overlapped_logs_each_read_at_its_own_buffer() {
+        let Some(u) = crate::gpu::uma::get() else { return };
+        unsafe {
+            let Some(p) = u.alloc(0x1_0000, 0x1000) else { return };
+            let at = p as usize;
+            let mut ov = [STATUS_PENDING, 0, 0, 0];
+            returned(false, ERROR_IO_PENDING, (at + 0x2000) as *mut c_void, 0x2000, std::ptr::null(), ov.as_ptr() as *const c_void);
+            std::ptr::write_volatile(&mut ov[1], 0x1800);
+            std::ptr::write_volatile(&mut ov[0], 0);
+            reusing(ov.as_ptr() as *const c_void);
+            std::ptr::write_volatile(&mut ov[0], STATUS_PENDING);
+            returned(false, ERROR_IO_PENDING, (at + 0xa000) as *mut c_void, 0x2000, std::ptr::null(), ov.as_ptr() as *const c_void);
+            std::ptr::write_volatile(&mut ov[1], 0x400);
+            std::ptr::write_volatile(&mut ov[0], 0);
+            take_finished();
+            let mut reset = [STATUS_PENDING, 0, 0, 0];
+            returned(false, ERROR_IO_PENDING, (at + 0x6000) as *mut c_void, 0x2000, std::ptr::null(), reset.as_ptr() as *const c_void);
+            std::ptr::write_volatile(&mut reset[0], 0);
+            reusing(reset.as_ptr() as *const c_void);
+            let reads = |a| crate::hle::write_log::overlapping(a, 0x2000).into_iter().map(|w| (w.start, w.len)).collect::<Vec<_>>();
+            assert_eq!([reads(at + 0x2000), reads(at + 0xa000), reads(at + 0x6000)], [[(at + 0x2000, 0x1800)], [(at + 0xa000, 0x400)], [(at + 0x6000, 0x2000)]]);
             super::super::title_textures::forget_known_in(at, 0x1_0000);
             u.free(at);
         }

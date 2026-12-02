@@ -116,6 +116,14 @@ unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i
             for line in register_lines(&regs, title_region, crate::hle::kernelx::pagelog::describe, crate::hle::d3d12x::window_stats::crash_part) {
                 crate::xlog_error!("{line}");
             }
+            let mut pages: Vec<usize> = regs.iter().map(|r| r.1 as usize & !0xFFFF).filter(|&p| p >= 0x1_0000 && title_region(p).is_some()).collect();
+            pages.sort_unstable();
+            pages.dedup();
+            for page in pages {
+                for line in crate::hle::write_log::writers_of(page, 0x1_0000) {
+                    crate::xlog_error!("  page {page:#x}: {line}");
+                }
+            }
             crate::xlog_error!("page events so far: {}", crate::hle::kernelx::pagelog::counts());
         }
         crate::report::write_final(Some(msg));

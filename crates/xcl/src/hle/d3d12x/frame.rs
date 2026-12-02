@@ -377,6 +377,7 @@ unsafe fn note_signaled(block: *const u8, index: i32) {
     }
     let out = (block.add(0x10) as *const usize).read_unaligned();
     if writable(out, 4) {
+        crate::hle::write_log::record("frame: signaled index", out, 4);
         (out as *mut i32).write_unaligned(index);
     }
 }
