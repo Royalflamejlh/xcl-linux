@@ -2685,6 +2685,7 @@ struct QueueUploads {
     value: u64,
     in_flight: std::collections::VecDeque<(u64, texture_upload::Job)>,
     bytes: u64,
+    detiler: super::gpu_detile::Slot,
 }
 
 unsafe impl Send for QueueUploads {}
@@ -2756,7 +2757,7 @@ unsafe fn reclaim(q: &mut QueueUploads, cap: u64, wait_ms: u64) -> Vec<texture_u
             continue;
         }
         let Some((_, job)) = q.in_flight.pop_front() else { break };
-        q.bytes -= job.bytes;
+        q.bytes -= job.in_flight_bytes();
         retired.push(job);
     }
     retired
@@ -2822,12 +2823,12 @@ unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[tex
     if slot.is_none() {
         // (before anything runs that it would have to follow)
         let fence = super::real::create_raw_fence(dev).map_err(|e| e.to_string())?;
-        *slot = Some(QueueUploads { fence, value: 0, in_flight: std::collections::VecDeque::new(), bytes: 0 });
+        *slot = Some(QueueUploads { fence, value: 0, in_flight: std::collections::VecDeque::new(), bytes: 0, detiler: super::gpu_detile::Slot::default() });
     }
     let Some(q) = slot.as_mut() else { return Err("no fence for the queue".to_string().into()) };
     // (a piece that panicked on the way into the upload buffer: the batch fails before anything
     // is executed and is tried again, `RETRY`, rather than going up with what the buffer held)
-    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::submit(dev, queue, items)));
+    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::submit(dev, queue, items, Some(&mut q.detiler))));
     let (failed, f, bytes) = submitted.map_err(|_| "texture upload: filling the upload buffer panicked".to_string())??;
     let Some(f) = f else { return Ok((failed, 0, None)) };
     // (through the PC queue slot: a title's queue may have the console's layout)
@@ -2841,7 +2842,7 @@ unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[tex
         return Err(e.to_string().into());
     }
     q.value += 1;
-    q.bytes += f.bytes;
+    q.bytes += f.in_flight_bytes();
     let sent = texture_upload::Sent { queue: key, fence: q.fence.clone(), value: q.value };
     q.in_flight.push_back((sent.value, f));
     let mut retired = reclaim(q, IN_FLIGHT_BYTES, 20);
@@ -3146,7 +3147,7 @@ pub unsafe fn upload_and_wait(dev: &ID3D12Device, queue: &ID3D12CommandQueue, re
         return Err(format!("{} bytes of {}", mem.len(), tex.size()));
     }
     let item = texture_upload::Item { res: res.clone(), src: mem.as_ptr() as usize, tex, states, changed, known: None, pages: None, own_tiles: None };
-    let (failed, job, _) = own_work(|| texture_upload::submit(dev, queue, &[item]))?;
+    let (failed, job, _) = own_work(|| texture_upload::submit(dev, queue, &[item], None))?;
     texture::wait(dev, queue)?;
     job.into_iter().for_each(texture_upload::give_back);
     failed.into_iter().next().map_or(Ok(()), |(_, e)| Err(e))
