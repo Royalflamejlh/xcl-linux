@@ -3428,6 +3428,13 @@ pub(super) fn waited_for_test(dev: usize, queue: usize) -> u64 {
     g.get(&dev).and_then(|p| p.as_ref()).and_then(|p| p.waited.get(&queue).copied()).unwrap_or(0)
 }
 
+/// The pages a texture holds (`page_owners`): a texture with pages by level holds them by group
+/// (`Levels::group_tiles`), not in `used`.
+fn held_pages(target: &Target) -> usize {
+    let by_level: usize = target.levels.iter().flat_map(|l| &l.group_tiles).map(|(used, extra)| used.len() + extra.len()).sum();
+    target.used.len() + target.used_extra.len() + by_level
+}
+
 /// Tile identities of one mapped resource: title pages, then extra pages.
 /// A device-wide byte count also falls when unrelated idle pages are swept.
 #[cfg(test)]
@@ -3508,7 +3515,7 @@ pub fn page_owners() -> String {
         for t in p.targets.values() {
             let k = if t.levels.is_none() { 0 } else { 1 };
             kinds[k].0 += 1;
-            kinds[k].1 += t.used.len() + t.used_extra.len();
+            kinds[k].1 += held_pages(t);
         }
     }
     let mb = |n: usize| n * PAGE >> 20;
@@ -4751,6 +4758,29 @@ mod tests {
         };
 
         assert_eq!(target_page_keys(&target), (vec![0x1000], vec![(0x2000, 1)]));
+    }
+
+    #[test]
+    fn page_owners_counts_the_pages_a_texture_holds_by_level() {
+        let mut levels = Levels::new(&[(0, 2)], Some((2, 1)), 3, 2).unwrap();
+        levels.group_tiles[0].0.extend([0x1000, 0x2000]);
+        levels.group_tiles[1].1.push((0x3000, 1));
+        let mut target = Target {
+            va: 0x1000,
+            console_bytes: None,
+            total: 3,
+            mapped: true,
+            used: Vec::new(),
+            used_extra: Vec::new(),
+            levels: Some(levels),
+            texels: None,
+            recycle: None,
+        };
+        assert_eq!(held_pages(&target), 3, "pages by level count");
+        target.levels = None;
+        target.used = vec![0x1000, 0x2000];
+        target.used_extra = vec![(0x3000, 1)];
+        assert_eq!(held_pages(&target), 3, "a texture with all its pages");
     }
 
     #[test]
