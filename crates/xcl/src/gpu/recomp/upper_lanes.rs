@@ -534,7 +534,7 @@ fn fetch_call(d: &Decoded) -> bool {
 }
 
 /// VGPRs an instruction writes: `rdna2::vgpr_uses`, with an image load's data registers
-/// counted from its DMASK (the operand tables give four).
+/// counted from its DMASK, D16 and TFE / LWE (the status dword after the data).
 pub(super) fn vgpr_writes(d: &Decoded) -> Vec<u64> {
     let (_, mut w) = rdna2::vgpr_uses(d);
     let n = d.inst.name;
@@ -546,7 +546,7 @@ pub(super) fn vgpr_writes(d: &Decoded) -> Vec<u64> {
             n = n.div_ceil(2);
         }
         n += (f("TFE") | f("LWE")) & 1;
-        w.truncate(n as usize);
+        w = (w[0]..w[0] + n).collect();
     }
     w
 }
