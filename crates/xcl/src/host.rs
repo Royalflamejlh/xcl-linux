@@ -274,8 +274,10 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::resolver::set_search_dirs(dirs);
 
     let mounts: Vec<(String, String)> = boot.config.mounts.iter().map(|(k, v)| (k.clone(), boot.expand(v))).collect();
-    // (the shader cache is XCL's too: on a drive a console mount names it must stay where it is)
-    crate::vfs::init(crate::vfs::Vfs::new(&boot.game_root, &boot.data_dir, mounts).own_folder(&crate::gpu::recomp::dxc::cache_dir()));
+    // (the shader cache is XCL's too: on a drive a console mount names it must stay where it is;
+    // so is `<game>\.xcl`, the pipeline libraries, which must not go into the title's overlay)
+    crate::vfs::init(crate::vfs::Vfs::new(&boot.game_root, &boot.data_dir, mounts)
+        .own_folder(&crate::gpu::recomp::dxc::cache_dir()).own_folder(&boot.game_root.join(".xcl")));
     let _ = std::fs::create_dir_all(boot.data_dir.join("temp"));
 
     if let Err(e) = crate::vfs_hooks::install() {

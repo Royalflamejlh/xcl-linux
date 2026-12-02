@@ -4883,6 +4883,8 @@ pub fn end_title(code: u32) -> ! {
         });
         let watchdog = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(0);
         crate::log::flush();
+        // (before the threads stop: one of them may be storing into the runtime library)
+        crate::shaders::pipeline_library::flush_runtime();
         // the title's threads stop first: with its fences at the maximum a running title thinks
         // the GPU is done and resets command allocators the GPU still runs (Fortnite: a device
         // hang at the end of a run)
@@ -5564,7 +5566,7 @@ fn medium_compute_compile(kind: &str, bytes: usize, huge_bytes: usize, vendor: u
 /// and whether it was gated. (Every pipeline path passes its record
 /// to `driver_compile_identified` now; the gate's tests use this form.)
 #[cfg(test)]
-fn driver_compile<R>(kind: &str, bytes: usize, gate: bool, build: impl FnOnce() -> R) -> R {
+fn driver_compile<R: BuildResult>(kind: &str, bytes: usize, gate: bool, build: impl FnOnce() -> R) -> R {
     driver_compile_identified(kind, bytes, gate, None, false, build).0
 }
 
@@ -5577,7 +5579,11 @@ fn pso_trace() -> bool {
 /// A timed driver compile with the console record's hash (`fnv64` of the shader container, as in
 /// `[SHADER]` lines and `xcl shaders --measure-pso`) and whether a driver blob was supplied.
 /// Also returns the time spent in the driver alone (not waiting for a slot).
-fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool, record: Option<u64>, cached: bool, build: impl FnOnce() -> R) -> (R, std::time::Duration) {
+/// What `driver_compile_identified` reads of a build's result: its error, when it failed.
+trait BuildResult { fn error(&self) -> Option<i32>; }
+impl BuildResult for HRESULT { fn error(&self) -> Option<i32> { (*self < 0).then_some(*self) } }
+
+fn driver_compile_identified<R: BuildResult>(kind: &str, bytes: usize, gate: bool, record: Option<u64>, cached: bool, build: impl FnOnce() -> R) -> (R, std::time::Duration) {
     let huge_bytes = huge_pso_bytes();
     let worker = std::thread::current().name().is_some_and(|n| n.starts_with("xcl-pso"));
     let medium = gate && worker && medium_compute_compile(kind, bytes, huge_bytes, ADAPTER_VENDOR.load(Ordering::Acquire));
@@ -5619,6 +5625,7 @@ fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool, record: Op
     let _blob = BlobSupplied::set(cached);
     let r = build();
     let took = started.elapsed();
+    crate::shaders::pipeline_stats::built(kind, bytes, cached, r.error(), took);
     super::pso_manifest::note(super::pso_manifest::Event::Build {
         kind, bytes, record, cached, driver_ms: took.as_millis(), waited_ms: waited.as_millis(),
     });
@@ -6025,7 +6032,7 @@ mod big_compile_tests {
         assert_eq!(driver_compile_identified("test", 1, false, Some(1), false, || call(blob_driver)).0, S_FALSE);
         assert_eq!(driver_compile_identified("two-pass test", 1, false, None, true, || call(blob_driver)).0, S_OK,
             "a cache hit without a console record is still a driver-blob load");
-        let _ = std::panic::catch_unwind(|| driver_compile_identified("panic test", 1, false, None, true, || panic!("driver panic")));
+        let _ = std::panic::catch_unwind(|| driver_compile_identified("panic test", 1, false, None, true, || -> HRESULT { panic!("driver panic") }));
         assert!(!BLOB_SUPPLIED.with(|b| b.get()), "reset after the call");
     }
 
@@ -6370,8 +6377,10 @@ unsafe fn compute_container(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPEL
             dxil, copy.Flags.0, driver_cache::ChainRoot::DirectConstants, samplers, copy.NodeMask),
         _ => driver_cache::name_for_root_node(dxil, copy.Flags.0, false, samplers, copy.NodeMask),
     };
+    let _one_build = (!ppv.is_null()).then(|| crate::shaders::pipeline_library::one_build(&library_name));
     if !ppv.is_null() {
         if let Some(pso) = crate::shaders::pipeline_library::load_compute(&library_name, &copy) {
+            admit_library_blob(&COMPUTE_BLOBS, COMPUTE_BLOBS_MAX, compute_blob_key_for(dxil, rs as usize, copy.Flags.0, copy.NodeMask), pso.as_raw());
             *ppv = pso.into_raw();
             return (S_OK, std::time::Duration::ZERO, true);
         }
@@ -6439,6 +6448,11 @@ unsafe fn compute_container(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPEL
     } else if reused && from_disk {
         COMPUTE_BLOBS.admit(key, cached.as_ref().unwrap().clone(), COMPUTE_BLOBS_MAX);
         driver_cache::note(true, loaded.take());
+    }
+    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        if let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&*ppv) {
+            if let Err(e) = crate::shaders::pipeline_library::store(library_name, pso) { note_translation_error(e); }
+        }
     }
     (hr, in_driver, reused)
 }
@@ -7588,6 +7602,12 @@ fn keep_driver_blob_at<K: Copy + Eq + std::hash::Hash>(
 static GRAPHICS_BLOBS: DriverBlobs<(u64, usize, usize)> = DriverBlobs::new();
 const GRAPHICS_BLOBS_MAX: usize = 256 << 20;
 
+/// The driver blob of a pipeline a library handed out, for the next one of its name: a library
+/// hands each name's object out once (`pipeline_library::with_name`).
+unsafe fn admit_library_blob<K: Copy + Eq + std::hash::Hash>(cache: &DriverBlobs<K>, limit: usize, key: K, pso: *mut c_void) {
+    if let Some(blob) = read_pso_cached_blob(pso) { cache.admit(key, std::sync::Arc::new(blob), limit); }
+}
+
 fn graphics_blob(key: (u64, usize, usize)) -> Option<std::sync::Arc<Vec<u8>>> {
     GRAPHICS_BLOBS.get(key)
 }
@@ -8158,6 +8178,7 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
     let gkey = (disk_key.0, disk_key.1, rs as usize);
     let cacheable = graphics_blob_cacheable(cacheable, &copy, final_gs.is_some());
     let library_name = driver_cache::graphics_name(disk_key.0, disk_key.1);
+    let _one_build = (cacheable && !ppv.is_null()).then(|| crate::shaders::pipeline_library::one_build(&library_name));
     let library_pso = if !cacheable || ppv.is_null() {
         None
     } else if depth_bounds {
@@ -8182,6 +8203,7 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
     // (for the driver compile log of this pipeline only)
     GRAPHICS_STAGES.with(|s| s.set(Some((vs_took, ps_took))));
     let build = if let Some(pso) = library_pso {
+        admit_library_blob(&GRAPHICS_BLOBS, GRAPHICS_BLOBS_MAX, gkey, pso.as_raw());
         *ppv = pso.into_raw();
         GraphicsPsoBuild { hr: S_OK, built_in_driver: std::time::Duration::ZERO, reused: false, cache_eligible: false }
     } else { create_graphics_pso_cached(
@@ -9456,6 +9478,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     let gkey = disk_key.map(|(hash, bytes)| (hash, bytes, mesh_rs as usize));
     let gdisk = disk_key.and_then(|(hash, bytes)| driver_cache::graphics_path(hash, bytes));
     let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: stream.0.as_ptr() as *mut c_void };
+    let _one_build = disk_key.map(|(hash, bytes)| crate::shaders::pipeline_library::one_build(&driver_cache::graphics_name(hash, bytes)));
     let library_mesh = disk_key.and_then(|(hash, bytes)| {
         crate::shaders::pipeline_library::load_stream(&driver_cache::graphics_name(hash, bytes), &stream_desc)
     });
@@ -9517,7 +9540,10 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         take_cold_slot();
     }
     let (mut hr, mut mesh_pso, mut gin_driver) = match library_mesh {
-        Some(pso) => (S_OK, Some(pso), std::time::Duration::ZERO),
+        Some(pso) => {
+            if let Some(key) = gkey { admit_library_blob(&GRAPHICS_BLOBS, GRAPHICS_BLOBS_MAX, key, pso.as_raw()); }
+            (S_OK, Some(pso), std::time::Duration::ZERO)
+        }
         None => create_mesh(kind, gcached.as_deref().map(Vec::as_slice)),
     };
     let mut greused = mesh_from_library || gcached.is_some();
@@ -9568,6 +9594,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         &cdesc,
     );
     let compute_from_library = library_compute.is_some();
+    if let Some(pso) = &library_compute { admit_library_blob(&COMPUTE_BLOBS, COMPUTE_BLOBS_MAX, ckey, pso.as_raw()); }
     let mut ccached = if compute_from_library { None } else { compute_blob(ckey) };
     let cdisk = driver_cache::path_for_root_node(&tp.cs, 0, false, &tp.samplers, node_mask);
     let cfrom_disk = !compute_from_library && ccached.is_none();
@@ -10991,9 +11018,14 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     let without_rect_gs = rect_gs.as_ref().map(|_| rewrite_graphics_stream(&subs, rs, &vs_c.dxil, ps_dxil.as_deref(), None, no_stencil, no_cull));
     let disk_key = two_pass_identity::graphics_stream_key(&stream.0, &samplers, crate::gpu::recomp::pso::mem_windows());
     let key = disk_key.map(|(hash, bytes)| (hash, bytes, rs as usize));
-    let mut cached = key.and_then(graphics_blob);
+    // (with a rect GS the driver may get the stream without it: a name only for the stream itself)
+    let library_name = disk_key.filter(|_| rect_gs.is_none() && !ppv.is_null()).map(|(hash, bytes)| driver_cache::graphics_name(hash, bytes));
+    let _one_build = library_name.as_deref().map(crate::shaders::pipeline_library::one_build);
+    let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: stream.0.as_ptr() as *mut c_void };
+    let library_pso = library_name.as_deref().and_then(|name| crate::shaders::pipeline_library::load_stream(name, &stream_desc));
+    let mut cached = if library_pso.is_some() { None } else { key.and_then(graphics_blob) };
     let disk = disk_key.and_then(|k| driver_cache::graphics_path(k.0, k.1));
-    let from_disk = key.is_some() && cached.is_none();
+    let from_disk = library_pso.is_none() && key.is_some() && cached.is_none();
     let mut loaded = None;
     if from_disk {
         loaded = disk.as_deref().and_then(driver_cache::load);
@@ -11005,7 +11037,11 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
             || finish_pso(this, fs, d.as_ptr() as *const c_void, riid, ppv))
     };
     let rejected_generation = cached.clone();
-    let build = create_graphics_stream_cached(
+    let build = if let Some(pso) = library_pso {
+        if let Some(k) = key { admit_library_blob(&GRAPHICS_BLOBS, GRAPHICS_BLOBS_MAX, k, pso.as_raw()); }
+        *ppv = pso.into_raw();
+        GraphicsStreamBuild { hr: S_OK, built_in_driver: std::time::Duration::ZERO, reused: false, cache_eligible: false, used_rect_gs: false }
+    } else { create_graphics_stream_cached(
         &stream,
         without_rect_gs.as_ref(),
         cached.as_deref().map(Vec::as_slice),
@@ -11016,8 +11052,13 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
             if from_disk { driver_cache::note(false, loaded.take()); }
         },
         submit,
-    );
+    ) };
     let hr = build.hr;
+    if let Some(name) = library_name.filter(|_| hr >= 0 && !(*ppv).is_null()) {
+        if let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&*ppv) {
+            if let Err(e) = crate::shaders::pipeline_library::store(name, pso) { note_translation_error(e); }
+        }
+    }
     if let Some(k) = key.filter(|_| build.cache_eligible) {
         keep_driver_blob(&GRAPHICS_BLOBS, GRAPHICS_BLOBS_MAX, k, stream.shader_bytes(), disk.as_deref(), build.built_in_driver,
             || read_pso_cached_blob(*ppv));

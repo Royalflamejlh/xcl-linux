@@ -11,6 +11,8 @@ pub(crate) struct Corpus {
     expected: [usize; 2],
     graphics: Option<(PathBuf, usize)>,
     compute: Vec<(u64, PathBuf)>,
+    /// The memory layout the recipes were recorded with; they are built for the runtime's.
+    #[cfg_attr(not(test), allow(dead_code))]
     windows: u32,
     identity: Option<[u8; 32]>,
 }
@@ -98,9 +100,8 @@ pub(crate) fn discover(root: &Path) -> Result<Option<Corpus>, String> {
 impl Corpus {
     pub(crate) fn identity(&self) -> Option<[u8; 32]> { self.identity }
 
-    pub(crate) fn directory(&self) -> &Path { &self.directory }
-
-    pub(crate) fn windows(&self) -> u32 { self.windows }
+    /// The title folder (the corpus is its `.xcl/pso-corpus`).
+    fn root(&self) -> &Path { self.directory.parent().and_then(Path::parent).unwrap_or(&self.directory) }
 
     pub(crate) fn counts(&self) -> (usize, usize) {
         (self.expected[0], self.expected[1])
@@ -127,23 +128,25 @@ impl Corpus {
         let graphics_count = self.graphics.as_ref().map_or(0, |(_, n)| *n);
         let total = graphics_count.checked_add(self.compute.len()).ok_or("Pipeline corpus count overflow")?;
         progress.begin_corpus(total);
-        let count = self.windows & !recomp::HEAP_WINDOWS;
-        let runtime = crate::gpu::uma::configured_runtime_windows();
-        if count as usize != runtime || (self.windows & recomp::HEAP_WINDOWS != 0) != (runtime > 1 && recomp::pso::heap_windows()) {
-            return Err(format!("Pipeline corpus memory configuration differs from the runtime ({runtime} windows). Restage for the current configuration or select the matching XCL_UMA_WINDOWS and XCL_HEAP_WINDOWS."));
-        }
+        // Recipes do not depend on the memory layout: they are built for the runtime's, into its
+        // own library folder (`warm_library::directory`).
+        let windows = super::warm_library::runtime_windows();
+        let count = windows & !recomp::HEAP_WINDOWS;
+        let root = self.root();
+        let libraries = super::warm_library::directory(root, windows);
         let parallel = super::corpus_threads(requested, super::prepare_workers().min(8));
         if let Some((path, n)) = &self.graphics {
-            run_graphics(path, *n, count, parallel, progress)?;
+            run_graphics(path, *n, count, &libraries.join("graphics.plib.pending"), parallel, progress)?;
         }
         if self.compute.is_empty() {
             progress.check_corpus_complete()?;
             let pipelines = Pipelines::for_adapter(&progress.adapter)?;
-            return super::warm_library::publish(self, &pipelines.dev);
+            return super::warm_library::publish(root, self, &pipelines.dev);
         }
         let mut pipelines = Pipelines::for_adapter(&progress.adapter)?;
-        let library_path = self.compute_directory().and_then(Path::parent).map(|dir| dir.join("compute.plib.pending"));
+        let library_path = Some(libraries.join("compute.plib.pending"));
         if let Some(path) = &library_path {
+            // (the entries of the previous library whose names are still asked for are imported, not built)
             super::pipeline_library::begin(&pipelines.dev, Some(&path.with_extension("")))?;
         }
         pipelines.warm_blobs = super::warm_blobs::Verified::for_device(&pipelines.dev);
@@ -161,7 +164,7 @@ impl Corpus {
                 if crate::gpu::shader::fnv64(&code) != *key || !super::is_compute_container(&code) {
                     return Err("Compute shader identity or stage differs from the staged recipe".into());
                 }
-                pipelines.prepare_compute(&code, self.windows, false)?;
+                pipelines.prepare_compute(&code, windows, false)?;
                 let mut done = completed.lock().unwrap();
                 *done += 1;
                 progress.complete_corpus(*done)
@@ -187,11 +190,11 @@ impl Corpus {
             let entries = super::pipeline_library::finish(path)?;
             eprintln!("pipeline library: {entries} compute entries");
         }
-        super::warm_library::publish(self, &pipelines.dev)
+        super::warm_library::publish(root, self, &pipelines.dev)
     }
 }
 
-fn run_graphics(path: &Path, count: usize, windows: u32, parallel: usize, progress: &LaunchPreparation) -> Result<(), String> {
+fn run_graphics(path: &Path, count: usize, windows: u32, library: &Path, parallel: usize, progress: &LaunchPreparation) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = worker_command(&me);
     if std::env::var("XCL_ADAPTER").unwrap_or_default().trim().is_empty() && !progress.adapter.is_empty() {
@@ -199,7 +202,7 @@ fn run_graphics(path: &Path, count: usize, windows: u32, parallel: usize, progre
     }
     let mut child = command.arg("shaders").arg(path).arg("--graphics-records")
         .arg("--windows").arg(windows.to_string()).env("XCL_PIPELINE_THREADS", parallel.to_string())
-        .env("XCL_PIPELINE_LIBRARY_OUT", path.with_file_name("graphics.plib.pending"))
+        .env("XCL_PIPELINE_LIBRARY_OUT", library)
         .spawn().map_err(|e| e.to_string())?;
     let stderr = child.stderr.take().expect("worker_command pipes stderr");
     let (tx, rx) = mpsc::channel();

@@ -311,6 +311,10 @@ impl Vfs {
         let Some(abs) = full(&p) else { return Target::Pass };
         let abs = trim_sep(&strip_verbatim(&norm(&abs)));
         let lc = abs.to_lowercase();
+        // (one of XCL's own folders inside the game folder, `<game>\.xcl`, is XCL's, not the title's)
+        if self.own_roots_lc.iter().any(|root| lc.strip_prefix(root.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))) {
+            return Target::Pass;
+        }
         if lc == self.game_root_lc {
             return Target::Game { rel: String::new() };
         }
@@ -865,6 +869,23 @@ mod tests {
         assert_eq!(v.classify(&format!("{drive}\\data\\hello.txt")), Target::Game { rel: "data\\hello.txt".into() });
         // a verbatim path (`std::fs::canonicalize`, which the DXIL cache uses for its folder)
         assert_eq!(v.classify(&format!("\\\\?\\{file}")), Target::Pass);
+    }
+
+    /// `<game>\.xcl` holds XCL's pipeline libraries: written by XCL in the title's process, they
+    /// went into the title's overlay, and preparation and `xcl cache status` never saw them.
+    #[test]
+    fn xcls_folder_in_the_game_folder_is_not_the_titles() {
+        let dir = std::env::temp_dir().join(format!("xcl_vfs_own_{}", std::process::id()));
+        let game_s = full_path(&dir.join("game").to_string_lossy()).unwrap();
+        let own = format!("{game_s}\\.xcl");
+        let file = format!("{own}\\pipeline-libraries\\4\\runtime.plib");
+        let before = Vfs::new(Path::new(&game_s), &dir.join("xcldata"), Vec::new());
+        assert_eq!(before.classify(&file), Target::Game { rel: ".xcl\\pipeline-libraries\\4\\runtime.plib".into() });
+        let v = Vfs::new(Path::new(&game_s), &dir.join("xcldata"), Vec::new()).own_folder(Path::new(&own));
+        assert_eq!(v.classify(&file), Target::Pass);
+        assert_eq!(v.classify(&own), Target::Pass);
+        assert_eq!(v.classify(&format!("{game_s}\\.xcl2\\x")), Target::Game { rel: ".xcl2\\x".into() });
+        assert_eq!(v.classify(&format!("{game_s}\\data\\hello.txt")), Target::Game { rel: "data\\hello.txt".into() });
     }
 
     #[test]
