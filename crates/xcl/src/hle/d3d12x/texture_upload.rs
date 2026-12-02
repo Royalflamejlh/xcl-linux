@@ -1703,7 +1703,7 @@ mod tests {
                     let size = m.tex.size() as usize;
                     let mem = random_bytes(size, (layout as u64) << 16 | fmt as u64);
                     let want = super::super::title_textures::subresources(mem.as_ptr() as usize, &m.tex);
-                    let item = |src, changed| Item { res: m.res.clone(), src, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed, known: None, pages: None };
+                    let item = |src, changed| Item { res: m.res.clone(), src, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed, known: None, pages: None, own_tiles: None };
                     assert!(run_gpu(&[item(mem.as_ptr() as usize, None)]) >= slices as u64, "{name} {mode_name}: whole upload");
                     assert_eq!(read_back(&dev, &queue, &m.res, want.len()), want.iter().map(|s| s.data.clone()).collect::<Vec<_>>(), "{name} {mode_name}: whole mismatch");
 
@@ -1734,13 +1734,13 @@ mod tests {
             let known: Known = Default::default();
             all_sent(&known, src, size);
             let dirty: Vec<usize> = (0..size / PAGE).map(|k| src + k * PAGE).collect();
-            let it = Item { res: m.res.clone(), src, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: Some(Arc::clone(&known)), pages: None };
+            let it = Item { res: m.res.clone(), src, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: Some(Arc::clone(&known)), pages: None, own_tiles: None };
             assert!(run_gpu(&[it]) >= 1);
             assert_eq!(changed(&[Written { src, size, dirty: &dirty, known: &known, pages: None }], true).0, vec![Change::None], "staged GPU detile hashes read pages");
 
             let mut failed_slot = super::super::gpu_detile::Slot::Failed;
             let before = super::super::gpu_detile::DISPATCHES.load(Ordering::Relaxed);
-            let it_fb = Item { res: m.res.clone(), src, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None, pages: None };
+            let it_fb = Item { res: m.res.clone(), src, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None, pages: None, own_tiles: None };
             let (failed, job, _) = submit_with(&dev, &queue, &[it_fb], Some(0), Some(&mut failed_slot)).unwrap();
             assert!(failed.is_empty());
             value += 1;
