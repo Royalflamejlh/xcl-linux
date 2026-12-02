@@ -7399,8 +7399,15 @@ pub(crate) mod driver_cache {
             DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
         // (Wine lists the whole folder for an open of a name that is not there)
-        if crate::util::under_wine() && NAMES.lock().unwrap().get_or_insert_default().missing(p, std::time::Instant::now()) {
-            return None;
+        if crate::util::under_wine() {
+            let missing = NAMES.lock().unwrap().get_or_insert_default().missing(p, std::time::Instant::now());
+            let missing = missing.unwrap_or_else(|| {
+                let found = names_in(p.parent().unwrap());
+                NAMES.lock().unwrap().get_or_insert_default().relisted(p, found)
+            });
+            if missing {
+                return None;
+            }
         }
         let open = |access| {
             let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);

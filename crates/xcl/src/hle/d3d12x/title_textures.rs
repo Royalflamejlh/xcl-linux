@@ -5264,7 +5264,7 @@ pub(super) mod tests {
             let rt_known: texture_upload::Known = Default::default();
             for (r, at, k, target) in [(res, gpu, &known, false), (rt, gpu + PAGE, &rt_known, true)] {
                 texture_upload::all_sent(k, at, PAGE);
-                let e = Entry { device: 0, va: at, src: at, in_gpu_view: true, paged: true, tex: Arc::clone(&tex), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(k), target, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true };
+                let e = Entry { device: 0, va: at, src: at, in_gpu_view: true, paged: true, tex: Arc::clone(&tex), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(k), target, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true, cap: None };
                 TEXTURES.lock().unwrap().insert(r, e);
                 TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
             }
@@ -5332,7 +5332,7 @@ pub(super) mod tests {
             let res = 0x7E57_0000_D000usize;
             let known: texture_upload::Known = Default::default();
             texture_upload::all_sent(&known, gpu, PAGE);
-            let e = Entry { device: 0, va: gpu, src: gpu, in_gpu_view: true, paged: true, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true };
+            let e = Entry { device: 0, va: gpu, src: gpu, in_gpu_view: true, paged: true, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true, cap: None };
             TEXTURES.lock().unwrap().insert(res, e);
             TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
             let all: Vec<usize> = (gpu..gpu + PAGE).step_by(0x1000).collect();
@@ -6663,7 +6663,7 @@ pub(super) mod tests {
                 (t.by_res[&res].extent(), t.by_res[&res].generation)
             };
             // the whole upload at frame 0 sets the baseline, through the extent `refresh_parts` gives
-            let due = Due { res: r.clone(), device: 0, src: va, extent, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], known: Default::default(), whole: true, again: texture_upload::Change::None, target: false, pages: None, generation };
+            let due = Due { res: r.clone(), device: 0, src: va, extent, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], known: Default::default(), whole: true, again: texture_upload::Change::None, recheck: Vec::new(), written: false, target: false, pages: None, generation };
             seed_stream_recheck(&[due], &[], 0);
             let pending = || TEXTURES.lock().unwrap().by_res[&res].pending;
             // (past the cap, in the end slice of a whole-size fingerprint)
@@ -6737,7 +6737,7 @@ pub(super) mod tests {
         let view_mem = vec![0x11u8; view_tex.size() as usize];
         if let Some(extent) = extent.filter(|_| wrote.is_ok()) {
             alias_to(&dev, &queue, &view);
-            let due = Due { res: view.clone(), device: dev.as_raw() as usize, src: view_mem.as_ptr() as usize, extent, tex: view_tex, states: vec![D3D12_RESOURCE_STATE_COMMON], known: Default::default(), whole: true, again: texture_upload::Change::None, target: false, pages: None, generation: 0 };
+            let due = Due { res: view.clone(), device: dev.as_raw() as usize, src: view_mem.as_ptr() as usize, extent, tex: view_tex, states: vec![D3D12_RESOURCE_STATE_COMMON], known: Default::default(), whole: true, again: texture_upload::Change::None, recheck: Vec::new(), written: false, target: false, pages: None, generation: 0 };
             upload_all(vec![due], &[], 0x1000, Some(&queue));
         }
         drop(on);
