@@ -134,6 +134,8 @@ fn lone_halves_exchange_nothing() {
     if !kernel::native_wave32_wanted() {
         return;
     }
+    // (the idioms' lazy meets would run a small split program's halves apart)
+    super::idioms::IDIOMS_IN_TEST.with(|c| c.set(Some(false)));
     let exchange = |d: &str| d.contains("@xcl_xs = ") || d.contains("@xcl_xc = ");
     for threads in [64u32, 128] {
         let cs = CsInterface { threads: [threads, 1, 1], tid_components: 1, ..Default::default() };

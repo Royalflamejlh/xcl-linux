@@ -5697,6 +5697,19 @@ pub(super) unsafe fn note_reserved(hr: HRESULT, ppv: *mut *mut c_void) -> HRESUL
     hr
 }
 
+/// `res` is no longer one of the reserved resources `note_reserved` keeps (a spare or an evicted one
+/// of `vram`'s pool, which goes without the title's Release).
+pub(super) fn forget_reserved(res: usize) {
+    if let Some(s) = RESERVED.lock().unwrap().as_mut() {
+        s.remove(&res);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn is_noted_reserved(res: usize) -> bool {
+    RESERVED.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&res))
+}
+
 unsafe fn is_reserved(res: *mut c_void) -> bool {
     let kept = RESERVED.lock().unwrap().as_ref().and_then(|m| m.get(&(res as usize)).copied());
     kept.is_some_and(|k| desc_of(res) == Some(k))
@@ -11548,14 +11561,27 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         ccached = cloaded.as_ref().map(driver_cache::LoadedBlob::shared);
     }
     let rejected_cgeneration = ccached.clone();
+    // A compute pass cut into a dispatch chain is built in pieces, as a compute program is
+    // (`dispatch_chain::build`), unless its whole form is ready from a cache: the driver
+    // compiles the pieces at once. A retail title's 253 KB foliage producer took an NVIDIA
+    // driver 5.1 s whole and 1.3 s as four pieces of 71 - 113 KB.
+    let chained = tp.cs_chain.is_some() && ccached.is_none() && !compute_from_library
+        && !crate::shaders::pipeline_library::building();
     if let Some(b) = &ccached {
         cdesc.CachedPSO = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr() as *const c_void, CachedBlobSizeInBytes: b.len() };
-    } else if !compute_from_library {
+    } else if !compute_from_library && !chained {
         take_cold_slot();
     }
     let iid = pc_iid(Kind::PipelineState);
     let mut compute: *mut c_void = library_compute.map_or(std::ptr::null_mut(), |pso| pso.into_raw());
-    let (mut hc, mut cin_driver) = if compute_from_library {
+    let chain_rs = match tp.cs_chain.clone().filter(|_| chained) {
+        Some(plan) => dispatch_chain::build(this, fc, &cdesc, &iid, &mut compute, crate::gpu::shader::fnv64(&tp.cs), &tp.cs, &tp.samplers, plan),
+        None => None,
+    };
+    if chained && chain_rs.is_none() {
+        take_cold_slot();
+    }
+    let (mut hc, mut cin_driver) = if compute_from_library || chain_rs.is_some() {
         (S_OK, std::time::Duration::ZERO)
     } else { driver_compile_identified("compute pass", tp.cs.len(), false, None, ccached.is_some(), || {
         driver_pso(fc, this, &cdesc as *const _ as *const c_void, &iid, &mut compute)
@@ -11587,7 +11613,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
             crate::shaders::warm_replay::accepted(cdisk.as_deref(), blob, crate::shaders::warm_replay::Pass::Compute);
         }
     }
-    if hc >= 0 && !creused && !compute.is_null() {
+    if hc >= 0 && !creused && !compute.is_null() && chain_rs.is_none() {
         let kept = keep_driver_blob_at(&COMPUTE_BLOBS, COMPUTE_BLOBS_MAX, ckey, tp.cs.len(), cdisk.as_deref(), cpersist_took,
             driver_cache::compute_keep_threshold(), || read_pso_cached_blob(compute)).or_else(|| compute_blob(ckey));
         if let (Some(p), Some(b)) = (cdisk.as_deref(), kept) {
@@ -11619,6 +11645,10 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         )
     };
     let library = mesh_stored.and_then(|_| {
+        // (no pipeline library is built with chains: `chained`)
+        if chain_rs.is_some() {
+            return Ok(());
+        }
         let compute_pso = ID3D12PipelineState::from_raw_borrowed(&compute)
             .ok_or_else(|| "The two-pass compute pipeline has no native object".to_string())?;
         crate::shaders::pipeline_library::store(
@@ -11634,14 +11664,15 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     let mesh_pso = mesh_pso.into_raw();
     *ppv = mesh_pso;
     note_pso_rs(mesh_pso, mesh_rs);
-    let replaced = TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(mesh_pso as usize, std::sync::Arc::new(TwoPassPso { native: Default::default(), compute: compute as usize, compute_rs: rs as usize, mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, kind }));
+    let replaced = TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(mesh_pso as usize, std::sync::Arc::new(TwoPassPso { native: Default::default(), compute: compute as usize, compute_rs: chain_rs.unwrap_or(rs as usize), mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, kind }));
     // the replaced entry's Drop re-enters pso_async::release -> pso_release, which takes the
     // same lock: drop it outside the guard (mesh-pso addresses get reused when a superseded
     // pipeline frees, so an insert does collide during the boot storm).
     drop(replaced);
     let n = TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
     if n < 5 || n % 1000 == 0 || pso_trace() {
-        crate::xlog_info!("D3D12.X: pipeline from the console {kind} in two passes (compute {} B + mesh {} B DXIL; blobs reused: compute {creused}, mesh {greused})", tp.cs.len(), tp.ms.len());
+        let pieces = tp.cs_chain.as_ref().filter(|_| chain_rs.is_some()).map_or(String::new(), |c| format!(" in {} pieces", c.pieces.len()));
+        crate::xlog_info!("D3D12.X: pipeline from the console {kind} in two passes (compute {} B{pieces} + mesh {} B DXIL; blobs reused: compute {creused}, mesh {greused})", tp.cs.len(), tp.ms.len());
     }
     hr
 }
@@ -18317,6 +18348,7 @@ mod mesh_stream_tests {
             record: crate::gpu::recomp::MsInterface { outputs: Vec::new(), threads: 32, max_vertices: 3, max_primitives: 1 },
             mesh_groups_per_record: 1,
             samplers: vec![sampler],
+            cs_chain: None,
         };
         let stream = StreamOut::default();
         let iid = pc_iid(Kind::PipelineState);

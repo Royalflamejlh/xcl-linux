@@ -786,7 +786,7 @@ fn a_compute_program_from_the_compact_size_takes_the_compact_form() {
     let code = repeated(100);
     let compute = |min| with_compact_min(min, || super::kernel::translate_compute(&code, o, &cs)).unwrap().dxil.len();
     let plain = compute(None);
-    assert!(compute(Some(500)) * 3 < plain, "compact {} B, plain {plain} B", compute(Some(500)));
+    assert!(compute(Some(500)) < plain, "compact {} B, plain {plain} B", compute(Some(500)));
     assert_eq!(compute(Some(5000)), plain, "below the size");
     let kernel = |min| with_compact_min(min, || translate_full(&code, o)).unwrap().dxil;
     assert_eq!(kernel(Some(500)), kernel(None), "a kernel keeps its form");

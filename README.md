@@ -538,6 +538,8 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   vkd3d-proton revision. A separate RTX 5090 report saw `vkCreateComputePipelines`
   fail even with both disk caches disabled. [Run comparisons and settings (#2003)](https://github.com/xcl-dev/xcl/issues/2003).
 - Direct compute dispatches can split large programs into pipelines built in parallel.
+  With guest LDS, single-wave groups can use any thread-group dimensions for native wave32
+  and wave64 emulated on wave32.
   `XCL_DIRECT_SPLIT_INSTRUCTIONS` sets the target instructions per piece (default 12500,
   zero disables splitting). Loops stay in one piece. A strongly connected component over the
   target gets its own piece, up to four times the target. Larger components and indirect

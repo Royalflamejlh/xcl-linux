@@ -638,7 +638,7 @@ fn translate_on_this_thread(
     let waterfall = super::waterfall::collapse(&mut cfg);
     let split = o.wave64 && o.split;
     let masks = if split && std::env::var_os("XCL_X64_ALL_MASKS").is_none() {
-        super::mask_exchange::plan_with_rfl(&cfg, &waterfall.rfl_per_lane)
+        super::mask_exchange::plan_of(&cfg, false, true, false, Default::default(), &waterfall.rfl_per_lane)
     } else {
         Default::default()
     };

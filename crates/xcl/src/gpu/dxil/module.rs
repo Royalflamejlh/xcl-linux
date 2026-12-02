@@ -81,6 +81,8 @@ pub(super) const RAW_HEAP_QUAD: &str = "xcl.raw.word4";
 const SCALAR_HEAP_WORD: &str = "xcl.sbuf.word";
 const SCALAR_HEAP_PAIR: &str = "xcl.sbuf.word2";
 const SCALAR_HEAP_QUAD: &str = "xcl.sbuf.word4";
+const BARRIER_ARRIVE: &str = "xcl.barrier.arrive";
+const SPIN_WAIT: &str = "xcl.spin.wait";
 
 fn scalar_load_name(width: u32) -> &'static str {
     match width {
@@ -307,6 +309,7 @@ pub struct Module {
     def_block: Vec<Block>,
     blocks: Vec<Vec<u32>>,
     preserve_block_boundary: Vec<bool>,
+    pub(super) has_spin_exchange: bool,
     cur: Block,
     insert_before_term: bool,
     md: Vec<MdDef>,
@@ -341,6 +344,7 @@ impl Module {
             blocks: vec![Vec::new()],
             preserve_block_boundary: vec![false],
             flat_reads: Vec::new(),
+            has_spin_exchange: false,
             cur: Block(0),
             insert_before_term: false,
             md: Vec::new(),
@@ -896,6 +900,179 @@ impl Module {
             id
         };
         self.call(function, &[bits])
+    }
+
+    /// Participating lanes fence their exchange stores, elect one lane to signal and
+    /// poll the partner, broadcast its result and fence before loading the peer slots.
+    /// Failure stays latched in the sign bit. Otherwise a missing partner returns zero and a successful exchange returns one
+    /// (with `kernel::exchange_counts`, one more than the polls it took). A half that has left
+    /// the program sets bit 30 of its counter (`Lw::spin_exchange_exit`): its partner stops waiting.
+    pub(super) fn spin_wait(&mut self, own: Value, other: Value, epoch: Value, partners: Value, prior: Value) -> Value {
+        let f = if let Some(&f) = self.func_ids.get(SPIN_WAIT) {
+            f
+        } else {
+            let ptr = self.type_of(own);
+            let word = self.i32();
+            let bit = self.i1();
+            let void = self.void();
+            let pair = self.ty(TypeDef::Struct(None, vec![word, bit]));
+            let ty = self.func_ty(word, &[ptr, ptr, word, word, word]);
+            let f = self.declare(SPIN_WAIT, ty, FnAttrs::NoDuplicate);
+            let barrier_ty = self.func_ty(void, &[word, word]);
+            let fence = self.declare("dx.op.barrier", barrier_ty, FnAttrs::NoDuplicate);
+            let first_ty = self.func_ty(bit, &[word]);
+            let first = self.declare("dx.op.waveIsFirstLane", first_ty, FnAttrs::NoUnwind);
+            let ballot_ty = self.func_ty(word, &[word, bit]);
+            let count = self.declare("dx.op.waveAllOp", ballot_ty, FnAttrs::NoUnwind);
+            let read_ty = self.func_ty(word, &[word, word]);
+            let read = self.declare("dx.op.waveReadLaneFirst.i32", read_ty, FnAttrs::NoUnwind);
+            let fence_args = vec![self.i32c(80), self.i32c(super::ops::barrier::TGSM_FENCE)];
+            let first_op = self.i32c(110);
+            let count_op = self.i32c(135);
+            let read_op = self.i32c(118);
+            let yes = self.i1c(true);
+            let [own, other, epoch, partners, prior] = [0, 1, 2, 3, 4].map(Value::Inst);
+            let [outer, participating_lanes, entry, poll, threshold, budget, timeout, raced, success, exit, end] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(Block);
+            let zero = self.i32c(0);
+            let one = self.i32c(1);
+            let fail = self.i32c(0x8000_0000);
+            let count_mask = self.i32c(0x3FFF_FFFF);
+            let exited = self.i32c(0x4000_0000);
+            let ended = self.i32c(0xC000_0000);
+            let limit = self.i32c(1 << super::kernel::spin_log2().unwrap_or(12));
+            let counted = super::kernel::exchange_counts();
+            let mut instructions = Vec::new();
+            let mut next = 5;
+            let mut emit = |ty, op| {
+                let value = Value::Inst(next);
+                if ty != void { next += 1; }
+                instructions.push(InstDef { ty, op });
+                value
+            };
+            let alive = emit(bit, Op::Cmp(Pred::SGe, prior, zero));
+            let present = emit(bit, Op::Cmp(Pred::Ne, partners, zero));
+            let participating = emit(bit, Op::Bin(BinOp::And, alive, present, 0));
+            let skipped = emit(word, Op::Select(alive, zero, prior));
+            emit(void, Op::CondBr(participating, participating_lanes, end));
+            let need = emit(word, Op::Bin(BinOp::Mul, epoch, partners, 0));
+            emit(void, Op::Call(fence, fence_args.clone()));
+            let lanes = emit(word, Op::Call(count, vec![count_op, yes]));
+            let first = emit(bit, Op::Call(first, vec![first_op]));
+            emit(void, Op::CondBr(first, entry, exit));
+
+            // Either counter reaching bit 30 or 31 (left, failed or overflowed) invalidates the exchange.
+            let old = emit(word, Op::AtomicRmw(RmwOp::Add, own, lanes));
+            let after = emit(word, Op::Bin(BinOp::Add, old, lanes, 0));
+            let bounds = emit(word, Op::Bin(BinOp::Or, old, after, 0));
+            let bounds = emit(word, Op::Bin(BinOp::Or, bounds, need, 0));
+            let high = emit(word, Op::Bin(BinOp::And, bounds, ended, 0));
+            let bad = emit(bit, Op::Cmp(Pred::Ne, high, zero));
+            emit(void, Op::CondBr(bad, exit, poll));
+
+            let n = emit(word, Op::Phi(Vec::new()));
+            let c = emit(word, Op::AtomicRmw(RmwOp::Add, other, zero));
+            let failed = emit(bit, Op::Cmp(Pred::SLt, c, zero));
+            emit(void, Op::CondBr(failed, exit, threshold));
+
+            let arrived = emit(word, Op::Bin(BinOp::And, c, count_mask, 0));
+            let done = emit(bit, Op::Cmp(Pred::UGe, arrived, need));
+            emit(void, Op::CondBr(done, success, budget));
+
+            let n1 = emit(word, Op::Bin(BinOp::Add, n, one, 0));
+            let spent = emit(bit, Op::Cmp(Pred::UGe, n1, limit));
+            let left = emit(word, Op::Bin(BinOp::And, c, exited, 0));
+            let left = emit(bit, Op::Cmp(Pred::Ne, left, zero));
+            let out = emit(bit, Op::Bin(BinOp::Or, spent, left, 0));
+            emit(void, Op::CondBr(out, timeout, poll));
+
+            // At timeout, publish failure only if the peer has not advanced.
+            let marked = emit(word, Op::Bin(BinOp::Or, c, fail, 0));
+            let exchanged = emit(pair, Op::CmpXchg(other, c, marked));
+            let actual = emit(word, Op::Extract(exchanged, 0));
+            let marked_partner = emit(bit, Op::Cmp(Pred::Eq, actual, c));
+            let already_failed = emit(bit, Op::Cmp(Pred::SLt, actual, zero));
+            let failed = emit(bit, Op::Bin(BinOp::Or, marked_partner, already_failed, 0));
+            emit(void, Op::CondBr(failed, exit, raced));
+
+            let arrived = emit(word, Op::Bin(BinOp::And, actual, count_mask, 0));
+            let done = emit(bit, Op::Cmp(Pred::UGe, arrived, need));
+            emit(void, Op::CondBr(done, success, poll));
+
+            let met = if counted { emit(word, Op::Bin(BinOp::Add, n, one, 0)) } else { one };
+            emit(void, Op::Br(exit));
+            let result = emit(word, Op::Phi(vec![(one, participating_lanes), (fail, entry), (fail, poll), (fail, timeout), (met, success)]));
+            let result = emit(word, Op::Call(read, vec![read_op, result]));
+            emit(void, Op::Call(fence, fence_args));
+            emit(void, Op::Br(end));
+            let result = emit(word, Op::Phi(vec![(skipped, outer), (result, exit)]));
+            // Close the polling phi now that its two backedges have SSA numbers.
+            let poll_count = instructions.iter_mut().find(|i| matches!(&i.op, Op::Phi(v) if v.is_empty())).unwrap();
+            poll_count.op = Op::Phi(vec![(zero, entry), (n1, budget), (n1, raced)]);
+            self.funcs[f as usize].helper_body = Some(Box::new(HelperBody { args: 5, blocks: 11, instructions, result }));
+            f
+        };
+        self.call(f, &[own, other, epoch, partners, prior])
+    }
+
+    /// Signal one hardware wave's arrival and wait for its barrier generation to advance.
+    pub(super) fn barrier_arrive(&mut self, alive: Value, state: Value) -> Value {
+        if let Some(&f) = self.func_ids.get(BARRIER_ARRIVE) { return self.call(f, &[alive, state]); }
+        let word = self.i32();
+        let ptr = self.ptr(word, 3);
+        let bit = self.i1();
+        let void = self.void();
+        let pair = self.ty(TypeDef::Struct(None, vec![word, bit]));
+        let ty = self.func_ty(word, &[ptr, ptr]);
+        let f = self.declare(BARRIER_ARRIVE, ty, FnAttrs::NoDuplicate);
+        let [zero, one, shift, arrived_mask, generation_step, limit, neg1] =
+            [0, 1, 12, 0xfff, 0x1000, 1 << super::kernel::spin_log2().unwrap_or(16), u32::MAX].map(|v| self.i32c(v));
+        let [entry, poll, check, release, retry, timeout, done] = [0, 1, 2, 3, 4, 5, 6].map(Block);
+        let mut instructions = Vec::new();
+        let mut next = 2;
+        let mut emit = |ty, op| {
+            let value = Value::Inst(next);
+            if ty != void { next += 1; }
+            instructions.push(InstDef { ty, op });
+            value
+        };
+        let alive_ptr = Value::Inst(0);
+        let state_ptr = Value::Inst(1);
+        let old = emit(word, Op::AtomicRmw(RmwOp::Add, state_ptr, one));
+        let gen = emit(word, Op::Bin(BinOp::LShr, old, shift, 0));
+        let base = emit(word, Op::Bin(BinOp::Shl, gen, shift, 0));
+        let new_state = emit(word, Op::Bin(BinOp::Add, base, generation_step, 0));
+        emit(void, Op::Br(poll));
+
+        let n = emit(word, Op::Phi(Vec::new()));
+        let state_now = emit(word, Op::AtomicRmw(RmwOp::Add, state_ptr, zero));
+        let now_gen = emit(word, Op::Bin(BinOp::LShr, state_now, shift, 0));
+        let advanced = emit(bit, Op::Cmp(Pred::Ne, now_gen, gen));
+        emit(void, Op::CondBr(advanced, done, check));
+
+        let remaining = emit(word, Op::AtomicRmw(RmwOp::Add, alive_ptr, zero));
+        let none = emit(bit, Op::Cmp(Pred::SLe, remaining, zero));
+        let arrived = emit(word, Op::Bin(BinOp::And, state_now, arrived_mask, 0));
+        let ready = emit(bit, Op::Cmp(Pred::UGe, arrived, remaining));
+        let release_now = emit(bit, Op::Bin(BinOp::Or, none, ready, 0));
+        emit(void, Op::CondBr(release_now, release, retry));
+
+        let cas = emit(pair, Op::CmpXchg(state_ptr, state_now, new_state));
+        let actual = emit(word, Op::Extract(cas, 0));
+        let won = emit(bit, Op::Cmp(Pred::Eq, actual, state_now));
+        emit(void, Op::CondBr(won, done, retry));
+
+        let exhausted = emit(bit, Op::Cmp(Pred::UGe, n, limit));
+        let n1 = emit(word, Op::Bin(BinOp::Add, n, one, 0));
+        emit(void, Op::CondBr(exhausted, timeout, poll));
+
+        emit(word, Op::AtomicRmw(RmwOp::Add, alive_ptr, neg1));
+        emit(pair, Op::CmpXchg(state_ptr, state_now, new_state));
+        emit(void, Op::Br(done));
+        let result = emit(word, Op::Phi(vec![(one, poll), (one, release), (zero, timeout)]));
+        let count = instructions.iter_mut().find(|i| matches!(&i.op, Op::Phi(v) if v.is_empty())).unwrap();
+        count.op = Op::Phi(vec![(zero, entry), (n1, retry)]);
+        self.funcs[f as usize].helper_body = Some(Box::new(HelperBody { args: 2, blocks: 7, instructions, result }));
+        self.call(f, &[alive, state])
     }
 
     pub fn func_value(&self, f: u32) -> Value {
@@ -1859,7 +2036,6 @@ impl Module {
         scratch
     }
 
-    #[cfg(test)]
     fn successors(&self, b: usize) -> Vec<Block> {
         let mut edges = Vec::new();
         self.successors_in(b, &mut edges);

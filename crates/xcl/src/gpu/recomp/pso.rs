@@ -1707,13 +1707,15 @@ pub struct TwoPass {
     pub mesh_groups_per_record: u32,
     /// static samplers of the compute pass
     pub samplers: Vec<StaticSampler>,
+    /// the compute pass cut into a dispatch chain (`dxil::kernel`), as a compute program's
+    pub cs_chain: Option<std::sync::Arc<crate::gpu::dxil::kernel::DispatchChain>>,
 }
 
 fn finish_two_pass_compiled(cs: Compiled, record: super::MsInterface, ps: Option<&[u8]>) -> Result<TwoPass, String> {
     let ps_inputs = ps.map(|p| crate::gpu::dxbc::signatures(p).0);
     let ms = dxc::compile_cached(&super::emit::mesh_passthrough_for(&record, ps_inputs.as_deref()), "main", "ms_6_6")?.0;
     let mesh_groups_per_record = super::emit::passthrough_split(&record, super::emit::passthrough_elements(&record, ps_inputs.as_deref()));
-    Ok(TwoPass { cs: cs.dxil, ms, record, mesh_groups_per_record, samplers: cs.samplers })
+    Ok(TwoPass { cs: cs.dxil, ms, record, mesh_groups_per_record, samplers: cs.samplers, cs_chain: cs.dispatch_chain })
 }
 
 fn compile_console_mesh(
@@ -1742,7 +1744,7 @@ fn compile_console_mesh(
                 crate::gpu::dxil::coverage::record_translated("MS");
                 dump_direct(blob, &k.dxil);
                 trace_direct(blob, Stage::Mesh, wave64, code, None, &k);
-                return Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None });
+                return Ok(Compiled { dispatch_chain: k.dispatch_chain, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None });
             }
             Err(e) => refused = Some(direct_fallback("MS", &e)),
         }

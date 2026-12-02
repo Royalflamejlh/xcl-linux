@@ -70,7 +70,7 @@ impl Lw {
                 self.lds_top = if safe_bar { 8188 } else { 8191 };
             }
         } else {
-            if self.split {
+            if self.split && !self.apart {
                 let w = self.s.groupshared("xcl_xw", i32, 1);
                 self.xw = Some((w, 0));
                 if !self.lone && (self.waves > 1 || self.partner == Partner::Spin) {
@@ -127,7 +127,10 @@ impl Lw {
         let zero = self.c(0);
         // (split form: the hardware wave's first console thread)
         let mut wave_base = None;
-        let tid = if self.split {
+        let tid = if self.apart {
+            // the threads as the group has them: no hardware wave counts on another
+            self.s.flattened_thread_id_in_group()
+        } else if self.split {
             let (xw, at) = self.xw.expect("split storage");
             let ai = self.c(at);
             let p = self.s.gs_ptr(xw, ai);
@@ -188,8 +191,14 @@ impl Lw {
         } else {
             self.s.flattened_thread_id_in_group()
         };
-        if self.split {
-            self.cw = self.lshrc(tid, 6);
+        if self.apart {
+            self.spin_bases = None;
+            self.xn = zero;
+        } else if self.split {
+            if self.partner == Partner::Spin {
+                let own = self.lshrc(tid, 5);
+                self.spin_bases = Some(self.exchange_bases(own));
+            }
             // lanes of the partner half: threads > ((tid & ~31) ^ 32) ? min(32, threads - ..) : 0
             let other = self.andc(tid, !31);
             let k32 = self.c(32);
@@ -220,9 +229,14 @@ impl Lw {
             let first = self.andc(base, 63);
             self.upper = self.cmpc(Pred::UGe, first, 32);
             self.half = self.lshrc(first, 5);
-            self.cw = self.lshrc(base, 6);
         }
-        let gtid = if self.split || y * z > 1 {
+        if self.apart {
+            // (a mask's bit of a lane is where the hardware wave has it, in the lower word)
+            self.lane31 = self.s.wave_lane_index();
+            self.upper = self.b(false);
+            self.half = zero;
+        }
+        let gtid = if !self.apart && (self.split || y * z > 1) {
             let kx = self.c(x);
             let kxy = self.c(x * y);
             let ky = self.c(y);
@@ -386,6 +400,8 @@ impl Lw {
             return Ok(());
         }
         let (wait, set) = crate::gpu::recomp::emit::x64_lds_order(name);
+        // no exchange may come between two stores any more
+        let wait = if self.lds_store_order { wait | set & crate::gpu::recomp::emit::LDS_WROTE } else { wait };
         if wait != 0 {
             let w = self.rd(VAR_XLW);
             // known while lowering in straight-line code: no test
@@ -432,6 +448,120 @@ impl Lw {
             }
             self.pending_masks = pending;
         }
+    }
+
+    /// Lazy form (`mask_exchange::Plan::meet`): before the instruction at `pc` the halves
+    /// meet and give each other what each holds alone: its own word of a mask pair, what a
+    /// lane read kept (`Lw::keep_lane`).
+    pub(super) fn meet_at(&mut self, pc: u64) {
+        use super::lower::{Dst, VAR_XLANE};
+        use super::mask_exchange::Item;
+        let Some(items) = self.meet_before.get(&pc).cloned() else { return };
+        let up = self.upper;
+        let words = |it: &Item| if let Item::Lane { exec: true, .. } = it { 2u32 } else { 1 };
+        let mut rest = &items[..];
+        while !rest.is_empty() {
+            // (more words than the slot has: several exchanges)
+            let (mut n, mut w) = (1, words(&rest[0]));
+            while n < rest.len() && w + words(&rest[n]) <= self.xslot {
+                w += words(&rest[n]);
+                n += 1;
+            }
+            let (items, later) = rest.split_at(n);
+            rest = later;
+            let mut vals = Vec::new();
+            for it in items {
+                match *it {
+                    Item::Pair(r) => {
+                        let (lo, hi) = (self.sreg(r as u64), self.sreg(r as u64 + 1));
+                        vals.push(self.sel(up, hi, lo));
+                    }
+                    Item::Lane { slot, exec, .. } => {
+                        vals.push(self.rd(VAR_XLANE + 2 * slot as u32));
+                        if exec {
+                            vals.push(self.rd(VAR_XLANE + 2 * slot as u32 + 1));
+                        }
+                    }
+                    Item::Reduce { slot, .. } => vals.push(self.rd(VAR_XLANE + 2 * slot as u32)),
+                }
+            }
+            let mut other = self.exchange_n(&vals).into_iter();
+            let mut vals = vals.into_iter();
+            for it in items {
+                let (Some(own), Some(o)) = (vals.next(), other.next()) else { break };
+                match *it {
+                    Item::Pair(r) => {
+                        let (lo, hi) = (self.sel(up, o, own), self.sel(up, own, o));
+                        self.write64(&Dst::S(r as u64), lo, hi);
+                    }
+                    // the half that has the lane
+                    Item::Lane { slot, dst, exec: false } => {
+                        let mine = self.rd(VAR_XLANE + 2 * slot as u32 + 1);
+                        let mine = self.nz(mine);
+                        let t = self.sel(mine, own, o);
+                        self.write32(&Dst::S(dst as u64), t);
+                    }
+                    // the two halves' lane 0 (this half's alone when the other has no lane)
+                    Item::Reduce { dst, op, .. } => {
+                        use super::mask_exchange::Fold;
+                        let t = match op {
+                            Fold::Or => self.or(own, o),
+                            Fold::And => self.and(own, o),
+                            Fold::Xor => self.xor(own, o),
+                            Fold::Add => self.add(own, o),
+                            Fold::UMin => self.umin(own, o),
+                            Fold::UMax => self.umax(own, o),
+                            Fold::IMin => self.imin(own, o),
+                            Fold::IMax => self.imax(own, o),
+                        };
+                        let xn = self.xn;
+                        let there = self.cmpc(Pred::Ne, xn, 0);
+                        let t = if matches!(self.partner, Partner::Missing) { own } else { self.sel(there, t, own) };
+                        self.write32(&Dst::S(dst as u64), t);
+                    }
+                    // the lower half's first lane in EXEC, else the upper's, else lane 0
+                    Item::Lane { dst, exec: true, .. } => {
+                        let (Some(has), Some(ohas)) = (vals.next(), other.next()) else { break };
+                        let (lv, uv) = (self.sel(up, o, own), self.sel(up, own, o));
+                        let (lh, uh) = (self.sel(up, ohas, has), self.sel(up, has, ohas));
+                        let (lh, uh) = (self.nz(lh), self.nz(uh));
+                        let t = self.sel(uh, uv, lv);
+                        let t = self.sel(lh, lv, t);
+                        self.write32(&Dst::S(dst as u64), t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lazy form (`mask_exchange::Plan::lane`): a lane read keeps what this half has of it
+    /// in `slot` until the halves next meet (`Lw::meet_at`): `v` of lane `l` and whether the
+    /// lane is in this half, or (no `l`) `v` of the half's first lane in EXEC (lane 0 with
+    /// none) and whether it has one.
+    pub(super) fn keep_lane(&mut self, slot: u8, v: Value, l: Option<Value>) {
+        use super::lower::VAR_XLANE;
+        let (l31, has) = match l {
+            Some(l) => {
+                let lh = self.lshrc(l, 5);
+                (self.andc(l, 31), self.cmp(Pred::Eq, lh, self.half))
+            }
+            None => self.own_first(),
+        };
+        let m = self.s.wave_read_lane_at(v, l31);
+        let has = self.u(has);
+        self.wr(VAR_XLANE + 2 * slot as u32, m);
+        self.wr(VAR_XLANE + 2 * slot as u32 + 1, has);
+    }
+
+    /// This half's first lane in EXEC as the hardware wave numbers it (lane 0 with none), and
+    /// whether it has one.
+    pub(super) fn own_first(&mut self) -> (Value, Value) {
+        let (el, eh) = self.exec_mask();
+        let own = self.sel(self.upper, eh, el);
+        let has = self.nz(own);
+        let f = self.firstbitlow(own);
+        let z = self.c(0);
+        (self.sel(has, f, z), has)
     }
 
     /// The halves meet with nothing to exchange.
@@ -493,164 +623,78 @@ impl Lw {
         self.spin_exchange(&stores, &loads)
     }
 
+    fn exchange_bases(&mut self, own: Value) -> [Value; 4] {
+        let (xc, counter_base) = self.xc.expect("spin counters");
+        let (_, data_base) = self.xs.expect("spin slots");
+        let one = self.c(1);
+        let other = self.xor(own, one);
+        let step = self.c(2 * self.xslot);
+        let mine = self.mul(own, step);
+        let theirs = self.mul(other, step);
+        let mine = self.addc(mine, data_base);
+        let theirs = self.addc(theirs, data_base);
+        let own = self.addc(own, counter_base);
+        let other = self.addc(other, counter_base);
+        let own = self.s.gs_ptr(xc, own);
+        let other = self.s.gs_ptr(xc, other);
+        [mine, theirs, own, other]
+    }
+
     /// The spin exchange with explicit slot offsets: this half stores `(offset, value)`
     /// pairs (per lane allowed), then reads the partner's slot at `loads`.
     fn spin_exchange(&mut self, stores: &[(Value, Value)], loads: &[Value]) -> Vec<Value> {
         use super::lower::{VAR_XDEAD, VAR_XK};
         self.exchange_sites += 1;
-        self.has_spin_exchange = true;
-        let (xs, base) = self.xs.expect("spin slots");
-        let (xc, cbase) = self.xc.expect("spin counters");
-        let slot = self.xslot;
+        let (xs, _) = self.xs.expect("spin slots");
+        let [mine, theirs, own, other] = self.spin_bases.unwrap_or_else(|| self.exchange_bases(self.half));
         let k = self.rd(VAR_XK);
         let k1 = self.addc(k, 1);
         self.wr(VAR_XK, k1);
         // (whether or not the partner is there: one that is not has nothing to wait for)
         self.lds_met();
-        let (cw, h, xn) = (self.cw, self.half, self.xn);
+        let xn = self.xn;
         let par = self.andc(k, 1);
-        let at = |lw: &mut Lw, half: Value| -> Value {
-            let x = lw.shlc(cw, 1);
-            let x = lw.add(x, half);
-            let x = lw.shlc(x, 1);
-            let x = lw.add(x, par);
-            let ks = lw.c(slot);
-            let x = lw.mul(x, ks);
-            lw.addc(x, base)
-        };
-        let mine = at(self, h);
+        let slot = self.c(self.xslot);
+        let bank = self.mul(par, slot);
+        let mine = self.add(mine, bank);
         for &(o, v) in stores {
             let a = self.add(mine, o);
             let p = self.s.gs_ptr(xs, a);
             self.s.m.store(p, v, 4);
         }
-        let met = self.tmp_var();
-        let z = self.c(0);
-        self.wr(met, z);
-        let dead = self.rd(VAR_XDEAD);
-        let alive = self.cmpc(Pred::Eq, dead, 0);
-        let has = self.cmpc(Pred::Ne, xn, 0);
-        let go = self.land(alive, has);
-        let _ = self.guarded(go, &mut |lw| {
-            lw.s.barrier(barrier::TGSM_FENCE);
-            let t = lw.s.m.i1c(true);
-            let lanes = lw.s.wave_all_bit_count(t);
-            let ok = lw.tmp_var();
-            let one = lw.c(1);
-            lw.wr(ok, one);
-            let first = lw.s.wave_is_first_lane();
-            let need = lw.mul(k1, xn);
-            let own = lw.shlc(cw, 1);
-            let own = lw.add(own, h);
-            let own = lw.addc(own, cbase);
-            let one_ = lw.c(1);
-            let ho = lw.xor(h, one_);
-            let other = lw.shlc(cw, 1);
-            let other = lw.add(other, ho);
-            let other = lw.addc(other, cbase);
-            lw.guarded(first, &mut |lw| {
-                const COUNT_MASK: u32 = 0x3FFF_FFFF;
-                const EXITED: u32 = 0x4000_0000;
-                const FAIL: u32 = 0x8000_0000;
-                const HI2: u32 = EXITED | FAIL;
-                // Either counter reaching bits 30..31 (exited/failed/overflow) invalidates the exchange.
-                let old = lw.s.gs_atomic(super::module::RmwOp::Add, xc, own, lanes);
-                let after = lw.add(old, lanes);
-                let bounds = lw.or(old, after);
-                let bounds = lw.or(bounds, need);
-                let bounds_high = lw.andc(bounds, HI2);
-                let bounds_fail = lw.cmpc(Pred::Ne, bounds_high, 0);
-                let pre = lw.cur();
-                let lp = lw.block(Some(3));
-                let check_done = lw.block(Some(1));
-                let check_timeout = lw.block(Some(1));
-                let timeout = lw.block(Some(1));
-                let check_race = lw.block(Some(1));
-                let retry = lw.block(Some(1));
-                let success = lw.block(Some(2));
-                let failure = lw.block(Some(3));
-                let ex = lw.block(Some(2));
-                lw.cond_br(bounds_fail, failure, lp);
-                lw.s.m.set_block(lp);
-                let i32 = lw.s.m.i32();
-                let n = lw.s.m.phi(i32);
-                let z = lw.c(0);
-                lw.s.m.add_incoming(n, z, pre);
-                let c = lw.s.gs_atomic(super::module::RmwOp::Add, xc, other, z);
-                let partner_high = lw.andc(c, FAIL);
-                let partner_failed = lw.cmpc(Pred::Ne, partner_high, 0);
-                lw.cond_br(partner_failed, failure, check_done);
-
-                lw.s.m.set_block(check_done);
-                let arrived = lw.andc(c, COUNT_MASK);
-                let done = lw.cmp(Pred::UGe, arrived, need);
-                lw.cond_br(done, success, check_timeout);
-
-                lw.s.m.set_block(check_timeout);
-                let n1 = lw.addc(n, 1);
-                let peer_exited_bits = lw.andc(c, EXITED);
-                let peer_exited = lw.cmpc(Pred::Ne, peer_exited_bits, 0);
-                let timed_out = lw.cmpc(Pred::UGe, n1, 1 << super::kernel::spin_log2().unwrap_or(12));
-                let out = lw.lor(peer_exited, timed_out);
-                let keep_polling = lw.cur();
-                lw.cond_br(out, timeout, lp);
-                lw.s.m.add_incoming(n, n1, keep_polling);
-
-                lw.s.m.set_block(timeout);
-                let marked = lw.orc(c, FAIL);
-                let actual = lw.s.gs_cmpxchg(xc, other, c, marked);
-                let marked_partner = lw.cmp(Pred::Eq, actual, c);
-                let actual_high = lw.andc(actual, FAIL);
-                let already_failed = lw.cmpc(Pred::Ne, actual_high, 0);
-                let failed = lw.lor(marked_partner, already_failed);
-                lw.cond_br(failed, failure, check_race);
-
-                lw.s.m.set_block(check_race);
-                let actual_arrived = lw.andc(actual, COUNT_MASK);
-                let raced_done = lw.cmp(Pred::UGe, actual_arrived, need);
-                lw.cond_br(raced_done, success, retry);
-
-                lw.s.m.set_block(retry);
-                let retry_from = lw.cur();
-                lw.br(lp);
-                lw.s.m.add_incoming(n, n1, retry_from);
-
-                lw.s.m.set_block(success);
-                if let Some(counts) = lw.xcount {
+        self.s.m.has_spin_exchange = true;
+        let prior = self.rd(VAR_XDEAD);
+        let status = if self.s.m.const_u64(xn) == Some(0) {
+            let failed = self.c(0x80000000);
+            self.and(prior, failed)
+        } else {
+            self.s.require(super::shader::Feature::WaveOps);
+            self.s.m.spin_wait(own, other, k1, xn, prior)
+        };
+        self.wr(VAR_XDEAD, status);
+        if let Some(counts) = self.xcount {
+            let first = self.s.wave_is_first_lane();
+            let _ = self.guarded(first, &mut |lw| {
+                let met = lw.cmpc(Pred::SGt, status, 0);
+                lw.guarded(met, &mut |lw| {
+                    let (z, one, at) = (lw.c(0), lw.c(1), lw.c(4));
                     lw.s.raw_atomic(counts, AtomicOp::Add, z, one);
-                    let at = lw.c(4);
-                    lw.s.raw_atomic(counts, AtomicOp::Add, at, n);
-                }
-                lw.wr(ok, one);
-                lw.br(ex);
-
-                lw.s.m.set_block(failure);
-                if let Some(counts) = lw.xcount {
-                    let at = lw.c(8);
+                    let polls = lw.addc(status, u32::MAX);
+                    lw.s.raw_atomic(counts, AtomicOp::Add, at, polls);
+                    Ok(())
+                })?;
+                let was = lw.cmpc(Pred::SGe, prior, 0);
+                let now = lw.cmpc(Pred::SLt, status, 0);
+                let failed = lw.land(was, now);
+                lw.guarded(failed, &mut |lw| {
+                    let (at, one) = (lw.c(8), lw.c(1));
                     lw.s.raw_atomic(counts, AtomicOp::Add, at, one);
-                }
-                let zero = lw.c(0);
-                lw.wr(ok, zero);
-                lw.br(ex);
-
-                lw.s.m.set_block(ex);
-                Ok(())
-            })?;
-            let okv = lw.rd(ok);
-            let okf = lw.s.wave_read_lane_first(okv);
-            let fail = lw.cmpc(Pred::Eq, okf, 0);
-            let d0 = lw.rd(VAR_XDEAD);
-            let d1 = lw.selc(fail, 1, d0);
-            lw.wr(VAR_XDEAD, d1);
-            lw.s.barrier(barrier::TGSM_FENCE);
-            lw.wr(met, okf);
-            Ok(())
-        });
-        let one = self.c(1);
-        let ho = self.xor(h, one);
-        let theirs = at(self, ho);
-        let metv = self.rd(met);
-        let ok = self.nz(metv);
+                    Ok(())
+                })
+            });
+        }
+        let theirs = self.add(theirs, bank);
+        let ok = self.cmpc(Pred::SGt, status, 0);
         let mut out = Vec::new();
         for &o in loads {
             let a = self.add(theirs, o);
@@ -709,18 +753,15 @@ impl Lw {
     /// partner has not yet polled our final exchange: `spin_exchange` checks
     /// `(c & 0x3FFF_FFFF) >= need` before inspecting bit 30.
     pub fn spin_exchange_exit(&mut self) {
-        if self.partner != Partner::Spin || !self.has_spin_exchange {
+        if self.partner != Partner::Spin || !self.s.m.has_spin_exchange || self.xc.is_none() {
             return;
         }
-        let Some((xc, cbase)) = self.xc else { return };
-        let own = self.shlc(self.cw, 1);
-        let own = self.add(own, self.half);
-        let own = self.addc(own, cbase);
+        let [_, _, own, _] = self.spin_bases.unwrap_or_else(|| self.exchange_bases(self.half));
         let signal = |lw: &mut Lw| -> Result<(), String> {
             let first = lw.s.wave_is_first_lane();
             lw.guarded(first, &mut |lw| {
                 let exited = lw.c(0x4000_0000);
-                lw.s.gs_atomic(RmwOp::Or, xc, own, exited);
+                lw.s.m.atomic_rmw(RmwOp::Or, own, exited);
                 Ok(())
             })
         };
@@ -752,62 +793,10 @@ impl Lw {
             lw.guarded(go, &mut |lw| {
                 let alive_idx = lw.c(base);
                 let state_idx = lw.c(base + 1);
-                let one = lw.c(1);
-                let old = lw.s.gs_atomic(RmwOp::Add, bar, state_idx, one);
-                let gen = lw.lshrc(old, 12);
-                let g1 = lw.addc(gen, 1);
-                let g1m = lw.andc(g1, 0xF_FFFF);
-                let next_state = lw.shlc(g1m, 12);
-
-                let pre = lw.cur();
-                let lp = lw.block(Some(2));
-                let chk_alive = lw.block(Some(1));
-                let do_cas = lw.block(Some(1));
-                let chk_timeout = lw.block(Some(2));
-                let do_timeout = lw.block(Some(1));
-                let ex = lw.block(Some(3));
-                lw.br(lp);
-
-                lw.s.m.set_block(lp);
-                let i32 = lw.s.m.i32();
-                let n = lw.s.m.phi(i32);
-                let z = lw.c(0);
-                lw.s.m.add_incoming(n, z, pre);
-                let s_val = lw.s.gs_atomic(RmwOp::Add, bar, state_idx, z);
-                let s_gen = lw.lshrc(s_val, 12);
-                let gen_done = lw.cmp(Pred::Ne, s_gen, gen);
-                lw.cond_br(gen_done, ex, chk_alive);
-
-                lw.s.m.set_block(chk_alive);
-                let z2 = lw.c(0);
-                let alive_cnt = lw.s.gs_atomic(RmwOp::Add, bar, alive_idx, z2);
-                let no_alive = lw.cmp(Pred::SLe, alive_cnt, z2);
-                let arrived = lw.andc(s_val, 0xFFF);
-                let all_here = lw.cmp(Pred::UGe, arrived, alive_cnt);
-                let ready = lw.lor(no_alive, all_here);
-                lw.cond_br(ready, do_cas, chk_timeout);
-
-                lw.s.m.set_block(do_cas);
-                let orig = lw.s.gs_cmpxchg(bar, state_idx, s_val, next_state);
-                let won = lw.cmp(Pred::Eq, orig, s_val);
-                lw.cond_br(won, ex, chk_timeout);
-
-                lw.s.m.set_block(chk_timeout);
-                let timed_out = lw.cmpc(Pred::UGe, n, 1 << super::kernel::spin_log2().unwrap_or(16));
-                let n1 = lw.addc(n, 1);
-                let me = lw.cur();
-                lw.s.m.add_incoming(n, n1, me);
-                lw.cond_br(timed_out, do_timeout, lp);
-
-                lw.s.m.set_block(do_timeout);
-                let z3 = lw.c(0);
-                lw.wr(ok_var, z3);
-                let neg1 = lw.c(0xFFFF_FFFF);
-                lw.s.gs_atomic(RmwOp::Add, bar, alive_idx, neg1);
-                lw.s.gs_cmpxchg(bar, state_idx, s_val, next_state);
-                lw.br(ex);
-
-                lw.s.m.set_block(ex);
+                let alive = lw.s.gs_ptr(bar, alive_idx);
+                let state = lw.s.gs_ptr(bar, state_idx);
+                let arrived = lw.s.m.barrier_arrive(alive, state);
+                lw.wr(ok_var, arrived);
                 Ok(())
             })?;
             let okv = lw.rd(ok_var);

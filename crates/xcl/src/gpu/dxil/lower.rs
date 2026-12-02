@@ -36,6 +36,9 @@ pub const VAR_XLW: u32 = VAR_BUDGET + 6;
 /// `tw0 + 1` of the last image store / atomic through the k-th T# of `Lw::img_writes` (16
 /// slots; the recompiler's `xcl_iw{srsrc}`)
 pub const VAR_IMG_WRITE: u32 = VAR_BUDGET + 8;
+/// split form, lazy meets: what a lane read keeps of its half until the halves meet, two
+/// variables a slot (the value; whether the half has the lane) (`Lw::keep_lane`)
+pub const VAR_XLANE: u32 = VAR_BUDGET + 24;
 /// loop iterations a lane may run (the recompiler's `xcl_budget`; `loop_guard` changes it). The
 /// plain form of a compute program also counts each entry of a loop (`VAR_LOOP_PASSES`,
 /// `kernel::loop_passes`); the compact form (`compact`) and the per-lane form
@@ -191,6 +194,9 @@ impl Init {
             return s.m.i32c(1);
         }
         if var == VAR_FP16_RM || var == VAR_WIN || var == VAR_XK || var == VAR_XDEAD || var == VAR_XLW || (VAR_IMG_WRITE..VAR_IMG_WRITE + 16).contains(&var) {
+            return s.m.i32c(0);
+        }
+        if (VAR_XLANE..VAR_XLANE + 2 * super::mask_exchange::MEET_WORDS).contains(&var) {
             return s.m.i32c(0);
         }
         if var >= super::lower_mem::VAR_TMP {
@@ -397,8 +403,6 @@ pub struct Lw {
     /// `kernel::exchange_counts`: halves that met, polls before the partner came, halves that failed
     pub xcount: Option<RawUav>,
     pub exchange_sites: u32,
-    /// set once any `Partner::Spin` exchange is emitted in this shader
-    pub has_spin_exchange: bool,
     /// per-lane gate from `compute_gate` (`runs`): only lanes that entered the program may
     /// signal `spin_exchange_exit` (prevents out-of-limit lanes from racing under ITS)
     pub spin_entered: Option<Value>,
@@ -408,9 +412,11 @@ pub struct Lw {
     /// multi-wave early-exit-safe `s_barrier` counters: `(groupshared, base)` where `base` is
     /// `XCL_BAR_ALIVE` and `base + 1` is `XCL_BAR_STATE` (`(gen: 20, arrived: 12)`).
     pub safe_bar: Option<(super::ops::GroupShared, u32)>,
-    /// console waves per group, this thread's console wave and its partner half's lanes
+    /// Console waves per group.
     pub waves: u32,
-    pub cw: Value,
+    /// Own and peer slot bases (words), then own and peer arrival counter pointers.
+    pub spin_bases: Option<[Value; 4]>,
+    /// Lanes in the partner half.
     pub xn: Value,
     /// a compute program whose lanes outside the launch EXEC have left (`kernel::compute_gate`):
     /// that EXEC (lo, hi), every running lane's bit of which is set
@@ -425,6 +431,9 @@ pub struct Lw {
     /// the split form's partner half: present, missing (a console wave of at most 32
     /// threads: its masks / lane reads see 0), or the exchange is not supported here
     pub partner: Partner,
+    /// split form: every hardware wave runs as a console wave of its own, with the lanes it
+    /// has and no partner half (`mask_exchange::Plan::apart`)
+    pub apart: bool,
     /// mesh mode: the record slots
     pub mesh: Option<MeshCtx>,
     /// geometry mode (ES+GS)
@@ -440,6 +449,24 @@ pub struct Lw {
     pub(super) uniform_reads: std::collections::BTreeSet<u64>,
     pub(super) spill: super::lane_spill::Plan,
     pub(super) spill_vars: HashMap<super::lane_spill::Slot, u32>,
+    /// split form: `s_cbranch_execz` / `s_cbranch_execnz` this half takes on its own word of
+    /// EXEC (`mask_exchange::skip_is_local`)
+    pub(super) local_branch: std::collections::BTreeSet<u64>,
+    /// split form: the branches at a loop's end this half takes on its own word of the loop's
+    /// mask s[r:r+1] (`mask_exchange::leave_is_local`)
+    pub(super) own_scc: std::collections::BTreeMap<u64, u8>,
+    /// split form: the halves meet for fewer masks, so an LDS store also waits for the other
+    /// half's earlier stores (`Lw::lds_in_order`)
+    pub(super) lds_store_order: bool,
+    /// split form, lazy meets: what the halves give each other before the instruction (or
+    /// branch) at an address (`mask_exchange::Plan::meet`, `Lw::meet_at`)
+    pub(super) meet_before: std::collections::BTreeMap<u64, Vec<super::mask_exchange::Item>>,
+    /// split form, lazy meets: the lane reads that keep their half's value for a later meet
+    /// (`mask_exchange::Plan::lane`, `Lw::keep_lane`)
+    pub(super) lane_waits: std::collections::BTreeMap<u64, (u8, bool)>,
+    /// split form, lazy meets: the instructions this half lowers from what it has alone
+    /// (`mask_exchange::Plan::how`)
+    pub(super) how: std::collections::BTreeMap<u64, super::mask_exchange::How>,
     pub(super) waterfall_ssamp: std::collections::BTreeMap<u64, u64>,
     pub(super) waterfall_rfl_per_lane: std::collections::BTreeSet<u64>,
     pub(super) pending_masks: Vec<(Dst, Value)>,
@@ -1171,6 +1198,11 @@ impl Lw {
         let name = d.inst.name.to_ascii_lowercase();
         self.pc = d.pc;
         self.dpp_enable = None;
+        self.meet_at(d.pc);
+        // a reduction's step that the halves make when they meet (`mask_exchange::fold`)
+        if self.how.get(&d.pc) == Some(&super::mask_exchange::How::Folded) {
+            return Ok(());
+        }
         if name == "s_sendmsg" && self.mesh.is_some() {
             return self.mesh_sendmsg(d);
         }
@@ -1204,16 +1236,29 @@ impl Lw {
     /// The condition of a conditional branch (i1).
     pub fn branch_cond(&mut self, d: &Decoded) -> LResult<Value> {
         let name = d.inst.name.to_ascii_lowercase();
+        self.meet_at(d.pc);
+        let left = self.own_scc.get(&d.pc).copied().filter(|_| self.split);
+        let own = self.split && self.local_branch.contains(&d.pc) || left.is_some();
         let zero = |s: &mut Self, l: u64| {
             let lo = s.sreg(l);
             let v = if s.wave64 {
                 let hi = s.sreg(l + 1);
-                s.or(lo, hi)
+                if own {
+                    let u = s.upper;
+                    s.sel(u, hi, lo)
+                } else {
+                    s.or(lo, hi)
+                }
             } else {
                 lo
             };
             s.cmpc(Pred::Eq, v, 0)
         };
+        // a loop's end: this half goes round while it has a lane left in the loop's mask
+        if let Some(m) = left {
+            let z = zero(self, m as u64);
+            return Ok(if name == "s_cbranch_scc0" { z } else { self.lnot(z) });
+        }
         Ok(match name.as_str() {
             "s_cbranch_scc0" => {
                 let s = self.scc();

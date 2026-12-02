@@ -178,10 +178,11 @@ mod tests {
         use super::super::kernel::{self, KernelOptions};
         let cs = crate::gpu::recomp::CsInterface { threads: [64, 1, 1], tid_components: 1, ..Default::default() };
         let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+        super::super::idioms::IDIOMS_IN_TEST.with(|c| c.set(Some(false)));
         let exchanges = |read_lane| {
             let k = kernel::translate_compute(&spill_code(read_lane), o, &cs).unwrap();
             super::super::validate::validate(&k.dxil).expect("valid DXIL");
-            super::super::validate::disassemble(&k.dxil).map(|dis| dis.matches("call i32 @dx.op.waveAllOp").count())
+            super::super::validate::disassemble(&k.dxil).map(|dis| dis.matches("call i32 @xcl.spin.wait(").count())
         };
         if let (Ok(forwarded), Ok(read)) = (exchanges(40), exchanges(41)) {
             assert!(forwarded < read, "{forwarded} exchanges with the spill forwarded, {read} with a lane read");

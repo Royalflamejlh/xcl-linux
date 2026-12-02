@@ -3221,6 +3221,32 @@ mod int_minmax_tests {
         }
     }
 
+    #[test]
+    fn spin_wait_and_barrier_arrive_observe_memory_even_with_unused_results() {
+        let mut m = Module::new();
+        m.define_entry("main");
+        let word = m.i32();
+        let own = m.global("own", word, 3, None, false, 4);
+        let peer = m.global("peer", word, 3, None, false, 4);
+        let lanes = m.i32c(32);
+        let prior = m.i32c(0);
+        for _ in 0..2 {
+            let Value::Inst(i) = m.spin_wait(own, peer, lanes, lanes, prior) else { unreachable!() };
+            assert!(!m.lane_local(&m.insts[i as usize].op, word));
+            let Value::Inst(j) = m.barrier_arrive(own, peer) else { unreachable!() };
+            assert!(!m.lane_local(&m.insts[j as usize].op, word));
+        }
+        m.ret();
+        m.optimize();
+        let spin_calls = m.blocks.iter().flatten()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if f == m.func_ids[super::super::SPIN_WAIT]))
+            .count();
+        let bar_calls = m.blocks.iter().flatten()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if f == m.func_ids[super::super::BARRIER_ARRIVE]))
+            .count();
+        assert_eq!((spin_calls, bar_calls), (2, 2));
+    }
+
 }
 
 #[cfg(test)]

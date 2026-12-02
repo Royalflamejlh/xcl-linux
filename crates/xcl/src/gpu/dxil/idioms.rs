@@ -108,7 +108,7 @@ fn empty_after(d: &Decoded, u: Uses, written: u128, empty: u128) -> u128 {
         "S_AND_B64" => field(d, "SDST").filter(|_| is("SSRC0") || is("SSRC1")),
         "S_ANDN2_B64" | "S_MOV_B64" => field(d, "SDST").filter(|_| is("SSRC0")),
         "S_OR_B64" | "S_XOR_B64" => field(d, "SDST").filter(|_| is("SSRC0") && is("SSRC1")),
-        _ => mask_exchange::cmp_dst(d, u).filter(|_| empty >> 126 & 1 == 1).map(|m| m.trailing_zeros() as u64),
+        _ => mask_exchange::mask_dst(d, u).filter(|_| empty >> 126 & 1 == 1).map(|m| m.trailing_zeros() as u64),
     };
     let keeps_exec = d.inst.name == "S_AND_SAVEEXEC_B64" && empty >> 126 & 1 == 1;
     let mut empty = empty & !(written | written >> 1);
@@ -225,7 +225,7 @@ pub(super) fn uniform_reads(cfg: &Cfg) -> BTreeSet<u64> {
                     field(d, "SDST").filter(|_| mask("SSRC0") && mask("SSRC1"))
                 }
                 "S_MOV_B64" | "S_NOT_B64" => field(d, "SDST").filter(|_| mask("SSRC0")),
-                _ => mask_exchange::cmp_dst(d, mask_exchange::uses(d, &Default::default())).filter(|_| uniform).map(|m| m.trailing_zeros() as u64),
+                _ => mask_exchange::mask_dst(d, mask_exchange::uses(d, &Default::default())).filter(|_| uniform).map(|m| m.trailing_zeros() as u64),
             };
             masks &= !(w | w >> 1);
             if w & EXEC != 0 {
@@ -308,6 +308,15 @@ fn candidates(cfg: &Cfg, info: &[Uses]) -> Vec<Vote> {
     votes.into_iter().filter(|&(i, _)| seen.insert(i))
         .filter_map(|(i, end)| vote(cfg, info, &x64, i, end, entry_at(cfg, &live, cfg.insts[end].pc)))
         .collect()
+}
+
+/// `s_or_b64 exec, exec, s` joins that restore the EXEC saved before a local vote:
+/// since EXEC on the skipped side is within `s`, the OR equals `s` without reading EXEC whole.
+pub(super) fn restore_joins(cfg: &Cfg, info: &[Uses]) -> Vec<usize> {
+    if !enabled() {
+        return Vec::new();
+    }
+    candidates(cfg, info).into_iter().filter_map(|v| v.restore).collect()
 }
 
 /// Takes the EXEC read off every branch that is a local vote and gives the whole demand after
@@ -505,7 +514,12 @@ mod tests {
         }
         assert!(exchanged(true, &around(sopk("S_ADDK_I32", 106))), "the mask as a number");
         assert!(exchanged(true, &around(sopk("S_CMPK_EQ_I32", 107))));
-        assert!(exchanged(true, &around(sopk("S_MOVK_I32", 107))), "half of the pair replaced");
+        // replacing one word of VCC keeps the other half's own word valid for lane-local V_CNDMASK,
+        // while reading the surviving half whole still demands the compare
+        assert!(!exchanged(true, &around(sopk("S_MOVK_I32", 107))), "half replaced, lane-only read");
+        let mut whole_other = around(sopk("S_MOVK_I32", 107)).to_vec();
+        whole_other.push(ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 106)]));
+        assert!(exchanged(true, &whole_other), "half replaced, surviving half read whole");
         assert!(exchanged(true, &around(ins("S_GETREG_B32", "ENC_SOPK", &[("SDST", 8), ("SIMM16", 1)]))));
     }
 
@@ -592,9 +606,13 @@ mod tests {
 
     #[test]
     fn uniform_first_lanes_leave_the_masks_to_exchange() {
+        let code = six_first_lanes();
+        let cfg = Cfg::build(&code).unwrap();
+        assert_eq!(with_idioms(true, || uniform_reads(&cfg)).len(), 6);
         let cs = CsInterface { threads: [128, 1, 1], tid_components: 1, ..Default::default() };
-        let sites = |on| with_idioms(on, || kernel::translate_compute(&six_first_lanes(), SPLIT, &cs)).unwrap().exchange_sites;
-        assert_eq!((sites(true), sites(false)), (6, 12));
+        let sites = |on| with_idioms(on, || kernel::translate_compute(&code, SPLIT, &cs)).unwrap().exchange_sites;
+        // With lazy meets on compute, the six masks and six deferred first-lane reads collapse to 2 meets (vs 12 off).
+        assert_eq!((sites(true), sites(false)), (2, 12));
     }
 
     #[test]
