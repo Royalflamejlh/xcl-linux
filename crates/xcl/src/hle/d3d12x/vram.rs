@@ -3706,13 +3706,10 @@ pub(super) fn mem_map_rows(rows: &mut Vec<super::mem_map::Row>) -> std::collecti
     let mut out = std::collections::HashMap::new();
     let pool_bytes = POOL_PAGES as u64 * PAGE as u64;
     for p in PAGES.lock().unwrap().values().flatten() {
-        for (pools, pool, kind, sys) in [(&p.pools, &p.pool, "texture page pool", false), (&p.sys_pools, &p.sys_pool, "texture page pool (system memory)", true)] {
-            for (k, heap) in pools.slots.iter().enumerate().filter_map(|(k, h)| Some((k, h.as_ref()?))) {
-                let free = pool.free_by_heap.get(k).map_or(0, Vec::len);
-                super::mem_map::name(heap, kind);
-                let (card, host) = if sys { (0, pool_bytes) } else { (pool_bytes, 0) };
-                rows.push(Row { kind, ptr: heap.as_raw() as usize, bytes: pool_bytes, card, host, note: format!("{free} of {POOL_PAGES} tiles free"), ..Default::default() });
-            }
+        for (k, heap) in p.pools.slots.iter().enumerate().filter_map(|(k, h)| Some((k, h.as_ref()?))) {
+            let free = p.pool.free_by_heap.get(k).map_or(0, Vec::len);
+            super::mem_map::name(heap, "texture page pool");
+            rows.push(Row { kind: "texture page pool", ptr: heap.as_raw() as usize, bytes: pool_bytes, card: pool_bytes, note: format!("{free} of {POOL_PAGES} tiles free"), ..Default::default() });
         }
         for (&res, t) in &p.targets {
             let (used, extra) = target_page_keys(t);
@@ -3720,7 +3717,7 @@ pub(super) fn mem_map_rows(rows: &mut Vec<super::mem_map::Row>) -> std::collecti
             let pages = used.iter().filter_map(|a| p.pages.get(a)).chain(extra.iter().filter_map(|k| p.extra_pages.get(k)));
             for page in pages.filter(|_| t.mapped) {
                 m.tiles += 1;
-                if tile_is_sys(page.tile) { m.host += PAGE as u64 } else { m.card += PAGE as u64 }
+                m.card += PAGE as u64;
                 if page.users > 1 {
                     m.shared += PAGE as u64;
                 }

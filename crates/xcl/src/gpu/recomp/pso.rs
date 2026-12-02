@@ -1012,7 +1012,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
         t.hlsl = t.hlsl.replacen("    if (!xcl_live) discard;\n    return xo;\n}", &format!("    xo.t0 = {expr};\n    return xo;\n}}"), 1);
         edited = true;
     }
-    let dxil = to_dxc(blob, stage, t.hlsl.len(), refused, || if edited {
+    let dxil = to_dxc(blob, stage, t.hlsl.len(), refused.clone(), || if edited {
         dxc::compile_cached_in(&dxc::cache_dir(), &t.hlsl, "main", profile)
     } else {
         dxc::compile_cached(&t.hlsl, "main", profile)

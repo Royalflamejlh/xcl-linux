@@ -3386,18 +3386,11 @@ pub fn pool_bytes() -> (usize, usize) {
     (pools, pools.saturating_sub((s.free.len() + s.cooling.len() + quarantined) * TILE))
 }
 
-/// Active pool bytes, occupied tile bytes, retired pool bytes, and committed CPU page bytes for
-/// `device`, from one state lock so a pool moving to the retired list cannot be counted twice.
 /// The windows, their mapped tiles by 2 MiB block, the pools, the buffers over tiles and XCL's
 /// own buffers, as rows.
 pub(super) fn mem_map_rows(rows: &mut Vec<super::mem_map::Row>) {
     use super::mem_map::{name, Row, BLOCK};
     let pool_bytes = (POOL_TILES as usize * TILE) as u64;
-    if let Some(sys) = SYS_POOLS.lock().unwrap().as_ref() {
-        for heap in &sys.heaps {
-            rows.push(Row { kind: "sparse tile pool (system memory)", ptr: heap.as_raw() as usize, bytes: pool_bytes, host: pool_bytes, ..Default::default() });
-        }
-    }
     let g = lock_state();
     let _held = holding(Holder::Other);
     let Some(s) = g.as_ref() else { return };
@@ -3415,7 +3408,6 @@ pub(super) fn mem_map_rows(rows: &mut Vec<super::mem_map::Row>) {
         let b = blocks.entry(t & !(BLOCK - 1)).or_default();
         match e.pool {
             LAZY => {}
-            p if p.0 & SYS != 0 => b.1 += TILE as u64,
             _ => b.0 += TILE as u64,
         }
         b.2 += ((PAGES_PER_TILE - e.holes.count_ones() as usize) * PAGE) as u64;
@@ -3436,6 +3428,8 @@ pub(super) fn mem_map_rows(rows: &mut Vec<super::mem_map::Row>) {
     }
 }
 
+/// Active pool bytes, occupied tile bytes, retired pool bytes, and committed CPU page bytes for
+/// `device`, from one state lock so a pool moving to the retired list cannot be counted twice.
 pub(super) fn memory_bytes_for(device: usize) -> (usize, usize, usize, usize) {
     let g = lock_state();
     let _held = holding(Holder::Other);

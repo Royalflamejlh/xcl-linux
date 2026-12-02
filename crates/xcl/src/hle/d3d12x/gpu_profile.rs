@@ -209,14 +209,10 @@ fn split_form(blob: &[u8], chain: bool) -> Option<String> {
     rdna2::resolve_far_jumps(&mut insts);
     let total: u32 = threads.iter().product();
     let mut out = format!("{}x{}x{} threads ({} console wave(s), {} hardware wave(s))", threads[0], threads[1], threads[2], total.div_ceil(64), total.div_ceil(32));
-    let reasons = crate::gpu::dxil::kernel::split_reasons(&insts, total, true);
     if total <= 32 {
         out.push_str("; no upper half: no exchange");
-    } else if reasons.is_empty() && crate::gpu::dxil::kernel::native_wave32_wanted() {
-        out.push_str("; lone halves in the direct translator (no exchange, no wait; the HLSL path splits)");
     } else {
-        let r: Vec<&str> = reasons.iter().copied().collect();
-        out.push_str(&format!("; split form (kept by: {}), the halves meet through arrival counters", if r.is_empty() { "XCL_NATIVE_WAVE32=0".to_string() } else { r.join(", ") }));
+        out.push_str("; split form, the halves meet through arrival counters");
     }
     if chain {
         out.push_str("; a dispatch chain of pieces");
@@ -225,7 +221,7 @@ fn split_form(blob: &[u8], chain: bool) -> Option<String> {
     let glc = |d: &Decoded| f(d, "GLC") == Some(1) || f(d, "DLC") == Some(1);
     let loops: Vec<(u64, u64)> = insts.iter().filter_map(|d| rdna2::branch_target(d).filter(|&t| t <= d.pc).map(|t| (t, d.pc + d.len as u64))).collect();
     let in_loop = |pc: u64| loops.iter().any(|&(a, b)| a <= pc && pc < b);
-    let whole = if total > 32 && !reasons.is_empty() { Some(crate::gpu::recomp::x64_masks::by_pc(&insts, false)) } else { None };
+    let whole = if total > 32 { Some(crate::gpu::recomp::x64_masks::by_pc(&insts, false)) } else { None };
     #[derive(Default)]
     struct N {
         all: u32,

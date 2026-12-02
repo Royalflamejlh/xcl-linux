@@ -1991,8 +1991,6 @@ fn process_private_bytes() -> u64 {
             0
         }
     }
-    super::vm_stats::done(t, super::vm_stats::Kind::CommitSum, addr);
-    sum
 }
 
 pub unsafe extern "system" fn TitleMemoryStatus(buf: *mut TitleMemoryStatusT) -> BOOL {
@@ -6200,6 +6198,7 @@ mod tests {
                     page: Default::default(),
                     gone: Vec::new(),
                     ready: Default::default(),
+                    left: Default::default(),
                     title: Default::default(),
                 });
                 away.title.insert(r, 0xDEAD_0001);
