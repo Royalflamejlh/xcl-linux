@@ -33,7 +33,13 @@ impl Lw {
         let (sel, sel_hi) = if vop3p { (fv("OP_SEL"), fv("OP_SEL_HI") | fv("OP_SEL_HI_2") << 2) } else { (0, 0b111) };
         let (neg, neg_hi) = if vop3p { (fv("NEG"), fv("NEG_HI")) } else { (0, 0) };
         let clamp = vop3p && fv("CLAMP") == 1;
-        let u: Vec<Value> = self.sources(d, &ins, name.ends_with("_f16"))?.into_iter().map(Src::w).collect();
+        let mut u: Vec<Value> = self.sources(d, &ins, name.ends_with("_f16"))?.into_iter().map(Src::w).collect();
+        if name == "v_dot2_f32_f16" {
+            // SRC2 is the f32 accumulator: an inline float constant there is binary32
+            if let Some(o) = ins.get(2) {
+                u[2] = self.read(d, o, false).ok_or_else(|| format!("{}: op", rdna2::format(d)))?;
+            }
+        }
         let dst = outs.first().map(|o| Self::dst_of(d, o)).unwrap_or(Dst::Null);
         let z = self.c(0);
         let cur = match &dst {

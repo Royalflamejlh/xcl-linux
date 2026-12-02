@@ -513,7 +513,11 @@ impl Lw {
                 let (neg, abs) = (fv("NEG"), fv("NEG_HI"));
                 let mut srcs = Vec::new();
                 for i in 0..3 {
-                    let raw = u.get(i).map(|s| s.w()).unwrap_or(z);
+                    let raw = match ins.get(i) {
+                        // OP_SEL_HI picks binary16 for the operand, inline float constants included
+                        Some(o) if hi2 >> i & 1 == 1 => self.read(d, o, true).ok_or_else(|| format!("{}: op", rdna2::format(d)))?,
+                        _ => u.get(i).map(|s| s.w()).unwrap_or(z),
+                    };
                     let mut s = if hi2 >> i & 1 == 1 {
                         let h = if sel >> i & 1 == 1 { self.lshrc(raw, 16) } else { self.andc(raw, 0xFFFF) };
                         self.s.f16_to_f32(h)
