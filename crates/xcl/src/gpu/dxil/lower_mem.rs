@@ -168,6 +168,7 @@ impl Lw {
                 _ => {}
             }
         }
+        self.count_access(guard);
         // Descriptor-heap windows (`#1693`, `XCL_HEAP_WINDOWS=1`): single guarded heap lookup
         // combined with `guard`, stacking cleanly with vector loads/stores & FormatLoad opt.
         if let Some(coherent) = self.heap_mem {
@@ -333,6 +334,7 @@ impl Lw {
                 _ => {}
             }
         }
+        self.count_access(guard);
         if self.heap_mem.is_some() || self.gfx.is_some() {
             return self.with_mem_i32s(guard, total, &mut |lw, m| {
                 let mut out = Vec::with_capacity(total);
@@ -410,8 +412,9 @@ impl Lw {
             if guard.is_some_and(|g| self.s.m.const_u64(g) == Some(0)) {
                 return vec![z; n];
             }
-            let w = self.rd(super::lower::VAR_WIN);
             let guard = guard.filter(|&g| self.s.m.const_u64(g) != Some(1));
+            self.count_access(guard);
+            let w = self.rd(super::lower::VAR_WIN);
             let high = self.flat_read_high.filter(|&(window, _)| window == w && guard.is_none());
             let carry_case = high.filter(|&(_, hi)| matches!(hi, Value::Inst(_))).map(|(_, hi)| (hi, self.high_one_slot()));
             let inside = self.cmpc(Pred::ULt, w, self.mems.len() as u32);

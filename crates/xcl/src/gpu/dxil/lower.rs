@@ -258,6 +258,11 @@ pub struct Lw {
     pub heap_mem: Option<bool>,
     /// Heap windows read without a branch (`recomp::HEAP_FLAT`; compute programs only).
     pub heap_flat: bool,
+    /// `recomp::MEM_STATS`: the accesses are counted (`Lw::count_access`), the next one's
+    /// (pc, window, high dword, low dword, write) set by `window_at`
+    pub mem_stats: bool,
+    pub stat_at: Option<(u64, Value, Value, Value, bool)>,
+    pub stats_uav: Option<RawUav>,
     pub res: Option<RawUav>,
     /// the buffer format table (`FMT_INFO`), created on first use
     pub fmt_table: Option<Value>,

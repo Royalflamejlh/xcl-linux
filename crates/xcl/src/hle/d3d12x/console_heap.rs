@@ -530,8 +530,7 @@ pub unsafe fn shared_heap(dev: &ID3D12Device) -> bool {
             inc,
             heap,
             cap,
-            // the memory windows and their two out-of-range null UAVs come first
-            next: crate::gpu::recomp::MEM_NULL_STORE + 1,
+            next: first_free(super::shader_mem::enabled()),
             free: Vec::new(),
             retired: VecDeque::new(),
             nulls,
@@ -539,6 +538,13 @@ pub unsafe fn shared_heap(dev: &ID3D12Device) -> bool {
         });
     }
     true
+}
+
+/// The shared heap's first descriptor handed out: past the memory windows, their two
+/// out-of-range null UAVs and (`stats`) the shader memory statistics, at an even index (a
+/// console slot's SRV).
+fn first_free(stats: bool) -> u32 {
+    crate::gpu::recomp::MEM_NULL_STORE + 1 + 2 * stats as u32
 }
 
 /// Null views at descriptors `0..MEM_HEAP_BASE` of the shared heap (an SRV / UAV pair per
@@ -621,6 +627,9 @@ pub unsafe fn set_window_views(dev: &ID3D12Device, windows: &[(usize, usize)]) -
                     at,
                 ),
             }
+        }
+        if super::shader_mem::enabled() {
+            super::shader_mem::set_view(&device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + crate::gpu::recomp::MEM_STATS_SLOT as u64 * inc as u64) as usize });
         }
         true
     };
@@ -1666,6 +1675,14 @@ pub(super) fn zero_sampler() -> D3D12_SAMPLER_DESC {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_slot_handed_out_starts_at_an_even_descriptor_with_or_without_the_stats_slot() {
+        for stats in [false, true] {
+            assert_eq!(first_free(stats) % 2, 0, "stats {stats}");
+            assert!(first_free(stats) > crate::gpu::recomp::MEM_NULL_STORE + stats as u32, "stats {stats}");
+        }
+    }
 
     /// Every T# index the translated shaders accept, and its UAV at `tw0 + 1`, is inside the
     /// shared heap this GPU gets: an index past the heap's end hangs NVIDIA GPUs (whose heap is

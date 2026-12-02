@@ -647,10 +647,12 @@ fn heap_windows_graphics_stages_validate() {
 
     let has_dxc = super::dxc::location().is_ok();
     for windows in [4u32, crate::gpu::uma::MAX_HEAP_WINDOWS as u32] {
-        let ko = KernelOptions { wave64: true, split: false, mem_windows: windows | HEAP_WINDOWS, sampler_base: 0 };
-        translate_vertex(&vs_ps_code, ko, &vs).unwrap_or_else(|err| panic!("direct VS {windows}w: {err}"));
-        translate_pixel(&ps_code, ko, &ps).unwrap_or_else(|err| panic!("direct PS {windows}w: {err}"));
-        translate_mesh(&vs_ps_code, ko, &ms).unwrap_or_else(|err| panic!("direct MS {windows}w: {err}"));
+        for stats in [0, super::MEM_STATS] {
+            let ko = KernelOptions { wave64: true, split: false, mem_windows: windows | HEAP_WINDOWS | stats, sampler_base: 0 };
+            translate_vertex(&vs_ps_code, ko, &vs).unwrap_or_else(|err| panic!("direct VS {windows}w {stats:#x}: {err}"));
+            translate_pixel(&ps_code, ko, &ps).unwrap_or_else(|err| panic!("direct PS {windows}w {stats:#x}: {err}"));
+            translate_mesh(&vs_ps_code, ko, &ms).unwrap_or_else(|err| panic!("direct MS {windows}w {stats:#x}: {err}"));
+        }
 
         for (label, code, mode, target) in [
             ("VS", &vs_ps_code, Mode::Vertex(vs.clone()), "vs_6_6"),
@@ -665,4 +667,72 @@ fn heap_windows_graphics_stages_validate() {
             }
         }
     }
+}
+
+/// `MEM_STATS`: of a load whose even lanes read window 1 and whose odd lanes read an address in
+/// no window, and a store of every lane to window 0, the fault slots hold only the outside page
+/// and lane 0 counts one read of window 1's page and one write of window 0's.
+#[test]
+fn gpu_mem_stats_name_only_the_page_outside_the_windows() {
+    use crate::gpu::dxil::kernel::{translate, KernelOptions};
+    use crate::gpu::dxil::lower_window::{STAT_FAULTS, STAT_PAGES};
+
+    if !gpu_kernel_ready() {
+        return;
+    }
+    let e = |n: &str, enc: &str, f: &[(&str, u64)]| crate::gpu::rdna2::encode(n, enc, f, None).unwrap();
+    let mut code = Vec::new();
+    code.extend(e("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 4), ("ADDR", 0), ("SADDR", 0x7D), ("OFFSET", 0)]));
+    code.extend(e("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 5), ("SADDR", 0x7D), ("OFFSET", 0)]));
+    code.extend(e("S_ENDPGM", "ENC_SOPP", &[]));
+    let arena = crate::gpu::uma::Uma::with_windows(2, 1 << 20).unwrap();
+    let base_hi = (arena.window(0).0 as u64 >> 32) as u32;
+    let mut st = super::runner::KernelState::default();
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        let outside = l % 2 == 1;
+        r[0] = if outside { 0x3_0000 + 4 * l as u32 } else { 0x2_0000 + 4 * l as u32 };
+        r[1] = if outside { base_hi + 5 } else { base_hi + 1 };
+        r[2] = 0x1000 + 4 * l as u32;
+        r[3] = base_hi;
+    }
+    let opt = KernelOptions { wave64: true, split: super::runner::split_wave64(), mem_windows: 2 | super::HEAP_WINDOWS | super::MEM_STATS, sampler_base: 0 };
+    let dxil = translate(&code, opt).unwrap();
+    let mut stats = Vec::new();
+    super::runner::run_in_arena_counted(&dxil, &st, &arena, &mut stats).unwrap();
+    let faults: Vec<u32> = stats[..STAT_FAULTS as usize].iter().copied().filter(|&v| v != 0).collect();
+    assert_eq!(faults, [((base_hi + 5) << 16 | 3) + 1]);
+    let count = |page: u32, write: u32| stats[(STAT_FAULTS + 2 * page + write) as usize];
+    assert_eq!(count(1 << 16 | 2, 0), 1, "lane 0's read of window 1");
+    assert_eq!(count(0, 1), 1, "lane 0's write of window 0");
+    assert_eq!(count(STAT_PAGES, 0), 0, "lane 0 read inside the windows");
+    assert_eq!(stats[STAT_FAULTS as usize..].iter().map(|&n| n as u64).sum::<u64>(), 2);
+}
+
+/// `MEM_STATS`: a load 16 bytes below a 64 KiB page boundary, by a negative instruction offset,
+/// counts the page below it.
+#[test]
+fn gpu_mem_stats_count_a_negative_offset_on_the_page_below() {
+    use crate::gpu::dxil::kernel::{translate, KernelOptions};
+    use crate::gpu::dxil::lower_window::STAT_FAULTS;
+
+    if !gpu_kernel_ready() {
+        return;
+    }
+    let e = |n: &str, enc: &str, f: &[(&str, u64)]| crate::gpu::rdna2::encode(n, enc, f, None).unwrap();
+    let mut code = Vec::new();
+    code.extend(e("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 4), ("ADDR", 0), ("SADDR", 0x7D), ("OFFSET", 0xFF0)]));
+    code.extend(e("S_ENDPGM", "ENC_SOPP", &[]));
+    let arena = crate::gpu::uma::Uma::with_windows(2, 1 << 20).unwrap();
+    let base_hi = (arena.window(0).0 as u64 >> 32) as u32;
+    let mut st = super::runner::KernelState::default();
+    for r in st.vgpr.iter_mut() {
+        r[0] = 0x2_0000;
+        r[1] = base_hi + 1;
+    }
+    let opt = KernelOptions { wave64: true, split: super::runner::split_wave64(), mem_windows: 2 | super::HEAP_WINDOWS | super::MEM_STATS, sampler_base: 0 };
+    let dxil = translate(&code, opt).unwrap();
+    let mut stats = Vec::new();
+    super::runner::run_in_arena_counted(&dxil, &st, &arena, &mut stats).unwrap();
+    let count = |page: u32| stats[(STAT_FAULTS + 2 * page) as usize];
+    assert_eq!((count(1 << 16 | 1), count(1 << 16 | 2)), (1, 0));
 }
