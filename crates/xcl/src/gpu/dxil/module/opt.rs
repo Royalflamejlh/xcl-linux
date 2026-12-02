@@ -9,7 +9,9 @@
 //! remaining instruction computes.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 
+use super::super::ssa::WordHasher;
 use super::{BinOp, Block, CastOp, FnAttrs, Module, Op, Pred, Ty, Value};
 
 impl Op {
@@ -82,6 +84,53 @@ enum Cse {
     Dom,
     /// a wave intrinsic: same result only under the same active lanes (same block)
     Block,
+}
+
+/// A scoped value-numbering table. Instruction definitions are stable during the
+/// dominator walk, so collisions can be checked against the module directly.
+struct CseTable {
+    seed: u64,
+    heads: Vec<u32>,
+    entries: Vec<(u32, u32, u32)>, // bucket, previous head, instruction
+}
+
+impl CseTable {
+    fn new(instructions: usize) -> Self {
+        Self {
+            seed: RandomState::new().hash_one(0u64),
+            heads: vec![u32::MAX; instructions.next_power_of_two()],
+            entries: Vec::new(),
+        }
+    }
+
+    fn lookup_or_insert(&mut self, m: &Module, id: usize, op: &Op) -> Option<Value> {
+        let ty = m.insts[id].ty;
+        let mut key = WordHasher(self.seed);
+        (op, ty).hash(&mut key);
+        let bucket = key.finish().rotate_right(23) as usize & (self.heads.len() - 1);
+        let head = self.heads[bucket];
+        let mut entry = head;
+        while entry != u32::MAX {
+            let (_, prev, other) = self.entries[entry as usize];
+            let def = &m.insts[other as usize];
+            if def.ty == ty && def.op == *op {
+                return Some(Value::Inst(other));
+            }
+            entry = prev;
+        }
+        // A full table can still answer lookups. Leave its sentinel unused.
+        if self.entries.len() < u32::MAX as usize {
+            self.heads[bucket] = self.entries.len() as u32;
+            self.entries.push((bucket as u32, head, id as u32));
+        }
+        None
+    }
+
+    fn rewind(&mut self, mark: usize) {
+        for (bucket, head, _) in self.entries.drain(mark..).rev() {
+            self.heads[bucket as usize] = head;
+        }
+    }
 }
 
 impl Module {
@@ -566,6 +615,7 @@ impl Module {
     /// Immediate dominators of the blocks in `order` (reverse postorder), by
     /// Cooper, Harvey and Kennedy's iteration ("A Simple, Fast Dominance Algorithm").
     pub(super) fn idoms(&self, order: &[u32]) -> Vec<Option<usize>> {
+        let mut successors = Vec::new();
         let n = self.blocks.len();
         let mut rpo = vec![usize::MAX; n];
         for (k, &b) in order.iter().enumerate() {
@@ -573,7 +623,7 @@ impl Module {
         }
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
         for &b in order {
-            for s in self.successors(b as usize) {
+            for &s in self.successors_in(b as usize, &mut successors).iter() {
                 preds[s.0 as usize].push(b as usize);
             }
         }
@@ -663,9 +713,10 @@ impl Module {
     /// intersected at joins, so a value is kept only when every incoming edge proves the same
     /// value. Bounded to 16 RPO passes so giant shaders stay strictly linear.
     fn branch_facts(&self, order: &[u32]) -> Vec<HashMap<Value, u64>> {
+        let mut successors = Vec::new();
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
         for &b in order {
-            for s in self.successors(b as usize) {
+            for &s in self.successors_in(b as usize, &mut successors).iter() {
                 if !preds[s.0 as usize].contains(&(b as usize)) {
                     preds[s.0 as usize].push(b as usize);
                 }
@@ -721,14 +772,13 @@ impl Module {
         vec![HashMap::new(); self.blocks.len()]
     }
 
-    fn is_hoistable_readnone_call(&self, f: u32, args: &[Value], in_entry: &[bool]) -> bool {
-        let fd = &self.funcs[f as usize];
+    fn is_hoistable_readnone_func(fd: &super::FuncDecl) -> bool {
         if fd.attrs != FnAttrs::ReadNone || fd.name.ends_with(".f64") {
             return false;
         }
         // Never hoist `createHandleFromHeap`, `annotateHandle`, or `getDimensions` across blocks
         // (AMD RDNA4 `amdxc64` requires heap handles / annotations / dimensions to stay block-local).
-        let ok_name = [
+        [
             "dx.op.groupId.",
             "dx.op.threadId.",
             "dx.op.threadIdInGroup.",
@@ -736,10 +786,10 @@ impl Module {
             "dx.op.createHandleFromBinding",
         ]
         .iter()
-        .any(|p| fd.name.starts_with(p));
-        if !ok_name {
-            return false;
-        }
+        .any(|p| fd.name.starts_with(p))
+    }
+
+    fn entry_available(args: &[Value], in_entry: &[bool]) -> bool {
         args.iter().all(|a| match *a {
             Value::Const(_) => true,
             Value::Inst(j) => in_entry.get(j as usize).copied().unwrap_or(false),
@@ -748,15 +798,16 @@ impl Module {
     }
 
     /// Hoists duplicate entry-available `ReadNone` intrinsics (such as `dx.op.groupId` in
-    /// compact switch arms, or `createHandleFromHeap` + `annotateHandle` pairs) into entry
+    /// compact switch arms, or static binding handles) into entry
     /// block 0 so every block shares a single dominating definition.
     fn hoist_entry_readnone(&mut self, order: &[u32], repl: &mut Vec<Option<Value>>) -> bool {
         if order.is_empty() || self.blocks[0].is_empty() {
             return false;
         }
+        // Most calls are ineligible by declaration regardless of their operands.
+        let eligible: Vec<bool> = self.funcs.iter().map(Self::is_hoistable_readnone_func).collect();
         let mut any_changed = false;
-        // Two passes: pass 0 hoists `createHandleFromHeap` / `groupId`, pass 1 hoists
-        // `annotateHandle` whose handle argument was just hoisted into entry block 0.
+        // Moving a call into entry can make a dependent call eligible on the second pass.
         for _pass in 0..2 {
             let mut in_entry = vec![false; self.insts.len()];
             for &i in &self.blocks[0] {
@@ -772,15 +823,16 @@ impl Module {
                         continue;
                     }
                     let (f, raw_args) = match &self.insts[i].op {
-                        Op::Call(f, args) => (*f, args.clone()),
+                        Op::Call(f, args) if eligible[*f as usize] => (*f, args),
                         _ => continue,
                     };
-                    let args: Vec<Value> = raw_args.into_iter().map(|a| resolve(repl, a)).collect();
-                    if self.is_hoistable_readnone_call(f, &args, &in_entry) {
+                    let args: Vec<Value> = raw_args.iter().map(|&a| resolve(repl, a)).collect();
+                    if Self::entry_available(&args, &in_entry) {
                         *counts.entry((f, args)).or_insert(0) += 1;
                     }
                 }
             }
+            if !counts.values().any(|&n| n >= 2) { break; }
             let mut hoisted: HashMap<(u32, Vec<Value>), Value> = HashMap::new();
             // Reuse any call already in entry block 0 first.
             for k in 0..self.blocks[0].len() {
@@ -789,10 +841,10 @@ impl Module {
                     continue;
                 }
                 let (f, raw_args) = match &self.insts[i].op {
-                    Op::Call(f, args) => (*f, args.clone()),
+                    Op::Call(f, args) if eligible[*f as usize] => (*f, args),
                     _ => continue,
                 };
-                let args: Vec<Value> = raw_args.into_iter().map(|a| resolve(repl, a)).collect();
+                let args: Vec<Value> = raw_args.iter().map(|&a| resolve(repl, a)).collect();
                 let key = (f, args);
                 if counts.get(&key).copied().unwrap_or(0) >= 2 {
                     hoisted.entry(key).or_insert(Value::Inst(i as u32));
@@ -816,11 +868,11 @@ impl Module {
                         continue;
                     }
                     let (f, raw_args, ty) = match &self.insts[i].op {
-                        Op::Call(f, args) => (*f, args.clone(), self.insts[i].ty),
+                        Op::Call(f, args) if eligible[*f as usize] => (*f, args, self.insts[i].ty),
                         _ => continue,
                     };
-                    let args: Vec<Value> = raw_args.into_iter().map(|a| resolve(repl, a)).collect();
-                    if !self.is_hoistable_readnone_call(f, &args, &in_entry) {
+                    let args: Vec<Value> = raw_args.iter().map(|&a| resolve(repl, a)).collect();
+                    if !Self::entry_available(&args, &in_entry) {
                         continue;
                     }
                     let key = (f, args);
@@ -1127,6 +1179,7 @@ impl Module {
     /// `XCL_DXIL_NO_OPT=phi,cse,select,cfg,dce,merge,alloca,facts,hoist,barrier` (any subset,
     /// or `all`) skips passes, for bisecting.
     pub fn optimize(&mut self) {
+        let mut successors = Vec::new();
         let off = std::env::var("XCL_DXIL_NO_OPT").unwrap_or_default();
         let skip = |p: &str| off.split(',').any(|x| x.trim() == p || x.trim() == "all");
         let order0: Vec<u32> = self.block_layout().0.into_iter().map(|b| b as u32).collect();
@@ -1187,7 +1240,7 @@ impl Module {
             let idom = self.idoms(&order);
             let mut preds: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
             for &b in &order {
-                for s in self.successors(b as usize) {
+                for &s in self.successors_in(b as usize, &mut successors).iter() {
                     if !preds[s.0 as usize].contains(&(b as usize)) {
                         preds[s.0 as usize].push(b as usize);
                     }
@@ -1200,9 +1253,8 @@ impl Module {
                 }
             }
             let use_facts = !skip("facts");
-            let mut table: HashMap<(Op, Ty), Value> = HashMap::new();
-            // undo logs of the scoped tables: keys to remove / restore when a subtree is left
-            let mut undo: Vec<((Op, Ty), Option<Value>)> = Vec::new();
+            let mut table = CseTable::new(insts_before);
+            let mut local = CseTable::new(order.iter().map(|&b| self.blocks[b as usize].len()).max().unwrap_or(0));
             let mut facts: HashMap<Value, u64> = HashMap::new();
             let mut fact_undo: Vec<(Value, Option<u64>)> = Vec::new();
             enum Step {
@@ -1214,13 +1266,7 @@ impl Module {
             while let Some(step) = stack.pop() {
                 let b = match step {
                     Step::Leave(mark, fmark) => {
-                        while undo.len() > mark {
-                            let (k, old) = undo.pop().unwrap();
-                            match old {
-                                Some(v) => table.insert(k, v),
-                                None => table.remove(&k),
-                            };
-                        }
+                        table.rewind(mark);
                         while fact_undo.len() > fmark {
                             let (k, old) = fact_undo.pop().unwrap();
                             match old {
@@ -1232,7 +1278,7 @@ impl Module {
                     }
                     Step::Enter(b) => b,
                 };
-                stack.push(Step::Leave(undo.len(), fact_undo.len()));
+                stack.push(Step::Leave(table.entries.len(), fact_undo.len()));
                 // Push dominating branch facts when `b` has a single CFG predecessor (`idom[b]`).
                 if use_facts && preds[b].len() == 1 {
                     let p = preds[b][0];
@@ -1259,7 +1305,7 @@ impl Module {
                         }
                     }
                 }
-                let mut local: HashMap<(Op, Ty), Value> = HashMap::new();
+                local.rewind(0);
                 for k in 0..self.blocks[b].len() {
                     let i = self.blocks[b][k] as usize;
                     let mut op = std::mem::replace(&mut self.insts[i].op, Op::Ret);
@@ -1295,21 +1341,15 @@ impl Module {
                         } else {
                             let kind = self.cse_kind(&op);
                             if kind != Cse::No {
-                                let key = (op.clone(), self.insts[i].ty);
                                 let t = if kind == Cse::Dom { &mut table } else { &mut local };
-                                if let Some(&v) = t.get(&key) {
+                                if let Some(v) = t.lookup_or_insert(self, i, &op) {
                                     repl[i] = Some(v);
                                     cse_replaced = true;
-                                } else {
-                                    let old = t.insert(key.clone(), Value::Inst(i as u32));
-                                    if kind == Cse::Dom {
-                                        undo.push((key, old));
-                                    }
                                 }
                             } else if matches!(&op, Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.discard") {
                                 // `dx.op.discard` demotes lanes mid-block, changing the active lane
                                 // set for subsequent wave/quad intrinsics in the same basic block.
-                                local.clear();
+                                local.rewind(0);
                             }
                         }
                     }
@@ -1358,7 +1398,7 @@ impl Module {
                         // phis have an entry per edge: the edges the fold removes from a target
                         // still reached (`CondBr(c, t, t)`, several cases to one block) lose theirs
                         let mut before: Vec<(Block, usize)> = Vec::new();
-                        for s in self.successors(b as usize) {
+                        for &s in self.successors_in(b as usize, &mut successors).iter() {
                             if !before.iter().any(|e| e.0 == s) {
                                 before.push((s, self.count_term_edges(b as usize, s)));
                             }
@@ -1379,7 +1419,7 @@ impl Module {
                 let mut preds: Vec<Vec<u32>> = vec![Vec::new(); self.blocks.len()];
                 for &b in &order {
                     reach[b as usize] = true;
-                    for succ in self.successors(b as usize) {
+                    for &succ in self.successors_in(b as usize, &mut successors).iter() {
                         if let Some(p) = preds.get_mut(succ.0 as usize) {
                             if !p.contains(&b) {
                                 p.push(b);
@@ -1658,6 +1698,7 @@ impl Module {
     /// 2. Bypasses empty trampoline blocks (`[Br(t)]`) whenever `t`'s phis allow it.
     /// 3. Merges single-predecessor blocks `a -> b` along unconditional branches.
     fn simplify_cfg(&mut self) -> bool {
+        let mut successors = Vec::new();
         let mut ever_changed = false;
         let mut phi_repl: Vec<Option<Value>> = Vec::new();
         loop {
@@ -1701,7 +1742,7 @@ impl Module {
             let mut preds: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
             for &b_u32 in &order {
                 let b = b_u32 as usize;
-                for s in self.successors(b) {
+                for &s in self.successors_in(b, &mut successors).iter() {
                     let s = s.0 as usize;
                     if !preds[s].contains(&b) {
                         preds[s].push(b);
@@ -1768,7 +1809,7 @@ impl Module {
             let order: Vec<u32> = self.block_layout().0.into_iter().map(|b| b as u32).collect();
             let mut pred_edges = vec![0u32; self.blocks.len()];
             for &b_u32 in &order {
-                for s in self.successors(b_u32 as usize) {
+                for &s in self.successors_in(b_u32 as usize, &mut successors).iter() {
                     pred_edges[s.0 as usize] += 1;
                 }
             }
@@ -1815,7 +1856,7 @@ impl Module {
                     }
                     // Update successor phis from `b` to `a`.
                     let mut seen_s = Vec::new();
-                    for s_blk in self.successors(a) {
+                    for &s_blk in self.successors_in(a, &mut successors).iter() {
                         if seen_s.contains(&s_blk) {
                             continue;
                         }
@@ -1979,6 +2020,24 @@ mod tests {
             .flat_map(|b| b.iter())
             .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if f == target_fn))
             .count()
+    }
+
+    #[test]
+    fn cse_scope_restores_the_previous_bucket_head() {
+        let mut m = Module::new();
+        let x = m.i32c(1);
+        let y = m.i32c(2);
+        let Value::Inst(add) = m.bin(BinOp::Add, x, y) else { unreachable!() };
+        let Value::Inst(sub) = m.bin(BinOp::Sub, x, y) else { unreachable!() };
+        let mut t = CseTable::new(1); // force every definition into the same bucket
+        let lookup = |t: &mut CseTable, i: u32| t.lookup_or_insert(&m, i as usize, &m.insts[i as usize].op);
+        assert_eq!(lookup(&mut t, add), None);
+        let outer = t.entries.len();
+        assert_eq!(lookup(&mut t, sub), None);
+        assert_eq!(lookup(&mut t, add), Some(Value::Inst(add)));
+        t.rewind(outer);
+        assert_eq!(lookup(&mut t, sub), None);
+        assert_eq!(lookup(&mut t, add), Some(Value::Inst(add)));
     }
 
     #[test]

@@ -757,9 +757,10 @@ impl Module {
         if limit == 0 || order.iter().copied().map(count).sum::<usize>() <= limit {
             return None;
         }
+        let mut successors = Vec::new();
         let mut predecessors = vec![Vec::new(); self.blocks.len()];
         for &b in &order {
-            for target in self.successors(b) {
+            for &target in self.successors_in(b, &mut successors).iter() {
                 predecessors[target.0 as usize].push(b);
             }
         }
@@ -817,7 +818,7 @@ impl Module {
             for (i, (_, component)) in components.iter().enumerate() {
                 starts[i] = reach <= i && !returned;
                 for &b in component {
-                    let next = self.successors(b);
+                    let next = self.successors_in(b, &mut successors);
                     let looped = component.len() > 1 || next.contains(&Block(b as u32));
                     if looped && pinned.contains(&Block(b as u32)) { return None; }
                     returned |= next.is_empty();
@@ -854,7 +855,7 @@ impl Module {
         for &b in &order {
             let from = Block(b as u32);
             blocks[stages[b]].push(from);
-            for to in self.successors(b) {
+            for &to in self.successors_in(b, &mut successors).iter() {
                 if stages[b] != stages[to.0 as usize] {
                     debug_assert!(stages[b] < stages[to.0 as usize]);
                     crossing.insert((from, to));
