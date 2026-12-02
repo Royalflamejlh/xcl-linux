@@ -575,7 +575,10 @@ impl Module {
                 [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(Block);
             let zero = self.i32c(0);
             let one = self.i32c(1);
+            let count_mask = self.i32c(0x3FFF_FFFF);
+            let exited = self.i32c(0x4000_0000);
             let fail = self.i32c(0x8000_0000);
+            let hi2 = self.i32c(0xC000_0000);
             let limit = self.i32c(1 << 20);
             let mut instructions = Vec::new();
             let mut next = 5;
@@ -601,11 +604,12 @@ impl Module {
             emit(void, Op::Br(signalled));
             let old = emit(word, Op::Phi(vec![(added, signal), (zero, participating_lanes)]));
             let old = emit(word, Op::Call(read, vec![read_op, old]));
-            // Either counter reaching its high bit invalidates the exchange.
+            // Either counter reaching bits 30..31 (exited/failed/overflow) invalidates the exchange.
             let after_add = emit(word, Op::Bin(BinOp::Add, old, lanes, 0));
             let bounds = emit(word, Op::Bin(BinOp::Or, old, after_add, 0));
             let bounds = emit(word, Op::Bin(BinOp::Or, bounds, need, 0));
-            let bad = emit(bit, Op::Cmp(Pred::SLt, bounds, zero));
+            let bounds_high = emit(word, Op::Bin(BinOp::And, bounds, hi2, 0));
+            let bad = emit(bit, Op::Cmp(Pred::Ne, bounds_high, zero));
             emit(void, Op::CondBr(bad, exit, poll));
 
             // Each pass: one lane loads the peer's counter, all read it.
@@ -616,10 +620,17 @@ impl Module {
             let seen = emit(word, Op::Phi(vec![(polled, load), (zero, poll)]));
             let c = emit(word, Op::Call(read, vec![read_op, seen]));
             let failed = emit(bit, Op::Cmp(Pred::SLt, c, zero));
-            let done = emit(bit, Op::Cmp(Pred::UGe, c, need));
+            // The arrived count (under COUNT_MASK) before EXITED: a partner leaving the program
+            // right after its last exchange cannot spoil a rendezvous it completed.
+            let arrived = emit(word, Op::Bin(BinOp::And, c, count_mask, 0));
+            let done = emit(bit, Op::Cmp(Pred::UGe, arrived, need));
             let n1 = emit(word, Op::Bin(BinOp::Add, n, one, 0));
-            let out = emit(bit, Op::Cmp(Pred::UGe, n1, limit));
-            // Past the budget, publish failure only if the peer has not advanced (one lane's CAS).
+            let peer_exited_bits = emit(word, Op::Bin(BinOp::And, c, exited, 0));
+            let peer_exited = emit(bit, Op::Cmp(Pred::Ne, peer_exited_bits, zero));
+            let spent = emit(bit, Op::Cmp(Pred::UGe, n1, limit));
+            let out = emit(bit, Op::Bin(BinOp::Or, peer_exited, spent, 0));
+            // Past the budget or once the peer has exited, publish failure only if the peer has not
+            // advanced (one lane's CAS).
             let settled = emit(bit, Op::Bin(BinOp::Or, failed, done, 0));
             let open = emit(bit, Op::Bin(BinOp::Xor, settled, yes, 0));
             let timed_out = emit(bit, Op::Bin(BinOp::And, out, open, 0));
@@ -634,7 +645,8 @@ impl Module {
             let marked_partner = emit(bit, Op::Cmp(Pred::Eq, actual, c));
             let already_failed = emit(bit, Op::Cmp(Pred::SLt, actual, zero));
             let lost = emit(bit, Op::Bin(BinOp::Or, marked_partner, already_failed, 0));
-            let raced_done = emit(bit, Op::Cmp(Pred::UGe, actual, need));
+            let actual_arrived = emit(word, Op::Bin(BinOp::And, actual, count_mask, 0));
+            let raced_done = emit(bit, Op::Cmp(Pred::UGe, actual_arrived, need));
             let timeout_fail = emit(bit, Op::Bin(BinOp::And, timed_out, lost, 0));
             let won = emit(bit, Op::Bin(BinOp::Xor, lost, yes, 0));
             let timeout_ok = emit(bit, Op::Bin(BinOp::And, timed_out, won, 0));

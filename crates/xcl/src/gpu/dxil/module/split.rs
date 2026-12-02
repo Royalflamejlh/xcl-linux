@@ -191,7 +191,7 @@ impl Shader {
                         && self.m.funcs[*f as usize].name == "dx.op.barrier"
                         && matches!(self.m.const_u64(args[1]), Some(m) if m == crate::gpu::dxil::ops::barrier::TGSM_FENCE as u64
                             || (b == 0 && m == crate::gpu::dxil::ops::barrier::GROUP_SYNC as u64)) => {}
-                    Op::AtomicRmw(super::RmwOp::Add, p, _) | Op::CmpXchg(p, _, _) if uses_spin && root_is(*p, "xcl_xc") => {}
+                    Op::AtomicRmw(super::RmwOp::Add | super::RmwOp::Or, p, _) | Op::CmpXchg(p, _, _) if uses_spin && root_is(*p, "xcl_xc") => {}
                     Op::Load(p, _) | Op::Store(p, _, _) if uses_spin && root_is(*p, "xcl_xs") => {}
                     Op::Alloca(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return None,
                     Op::Store(..) if has_xs && !uses_spin && exchange <= 1 => exchange = 1,

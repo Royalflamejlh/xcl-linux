@@ -328,6 +328,9 @@ pub struct Lw {
     pub waves: u32,
     /// Own and peer slot bases (words), then own and peer arrival counter pointers.
     pub spin_bases: Option<[Value; 4]>,
+    /// Per-lane gate from `compute_gate` (`runs`): only lanes that entered the program may
+    /// signal `spin_exchange_exit` (prevents out-of-limit lanes from racing under ITS).
+    pub spin_entered: Option<Value>,
     /// Lanes in the partner half.
     pub xn: Value,
     /// a compute program whose lanes outside the launch EXEC have left (`kernel::compute_gate`):

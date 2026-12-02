@@ -575,12 +575,15 @@ impl Lw {
         out
     }
 
-    /// The spin exchange (a compute or mesh group, of one console wave or several): the HLSL
-    /// `xcl_x_meet` with `XCL_X_SPIN`. Each half stores its words in its slot (double-buffered by the parity
-    /// of the exchange count), fences, adds its lane count to its arrival counter and waits
-    /// (one lane, bounded) for the partner's counter. A timed-out half sets the high bit of
-    /// the shared partner counter with compare-exchange; both halves observe that marker and
-    /// stop consuming exchanged values, so failure is dispatch-wide rather than half-local.
+    /// The spin exchange (a compute or mesh group, of one console wave or several): each half
+    /// stores its words in its slot (double-buffered by the parity of the exchange count),
+    /// fences, adds its lane count to its arrival counter and waits (one lane, bounded to
+    /// `1 << 20` polls for a live partner) for the partner's counter via `@xcl.spin.wait`.
+    /// When a half exits (`spin_exchange_exit`), it sets bit 30 (`0x4000_0000`) on its counter
+    /// so a still-running partner bails immediately once `(c & 0x3FFF_FFFF) < need`; a timed-out
+    /// or bailed half sets bit 31 (`0x8000_0000`) on the partner counter with compare-exchange
+    /// so failure is dispatch-wide. (Direct DXIL only; the HLSL `recomp::emit` `xcl_x_meet` path
+    /// is separate and does not emit exit-bit signaling.)
     fn exchange_spin(&mut self, vals: &[Value]) -> Vec<Value> {
         let stores: Vec<(Value, Value)> = vals.iter().enumerate().map(|(i, &v)| (self.c(i as u32), v)).collect();
         let loads: Vec<Value> = (0..vals.len()).map(|i| self.c(i as u32)).collect();
@@ -647,6 +650,42 @@ impl Lw {
             out.push(self.sel(ok, v, z));
         }
         out
+    }
+
+    /// Publish bit 30 (`0x4000_0000`) on this half's spin counter when leaving the program
+    /// (`s_endpgm` or loop budget exhaustion) so a still-running partner half bails out of
+    /// `@xcl.spin.wait` immediately instead of burning the `1 << 20` live-partner poll cap.
+    /// Safe even if the partner has not yet polled our final exchange: `@xcl.spin.wait` checks
+    /// `(c & 0x3FFF_FFFF) >= need` before inspecting bit 30. Guarded by `compute_gate`'s entry
+    /// predicate (`spin_entered`) so out-of-limit lanes cannot signal exit while active lanes in
+    /// the same hardware wave are still running under Independent Thread Scheduling.
+    /// (Direct DXIL only; the HLSL `recomp::emit` `xcl_x_meet` path is separate.)
+    pub fn spin_exchange_exit(&mut self) {
+        if self.partner != Partner::Spin || !self.s.m.has_spin_exchange || self.s.m.const_u64(self.xn) == Some(0) {
+            return;
+        }
+        let own = match self.spin_bases {
+            Some([_, _, own, _]) => own,
+            None => {
+                let Some((xc, cbase)) = self.xc else { return };
+                let own = self.addc(self.half, cbase);
+                self.s.gs_ptr(xc, own)
+            }
+        };
+        let signal = |lw: &mut Lw| -> Result<(), String> {
+            lw.s.require(super::shader::Feature::WaveOps);
+            let first = lw.s.wave_is_first_lane();
+            lw.guarded(first, &mut |lw| {
+                let exited = lw.c(0x4000_0000);
+                lw.s.m.atomic_rmw(RmwOp::Or, own, exited);
+                Ok(())
+            })
+        };
+        if let Some(entered) = self.spin_entered {
+            let _ = self.guarded(entered, &mut |lw| signal(lw));
+        } else {
+            let _ = signal(self);
+        }
     }
 
     /// Early-exit-safe multi-wave barrier setup at threadgroup entry (`Block(0)`).
@@ -1393,6 +1432,119 @@ mod ps_ballot_tests {
             let px = runner::draw(&vs, &ps.dxil, &layout, &quad, 8, &[], &[], 32, [9.0; 4]).unwrap();
             let bad: Vec<(usize, usize, [f32; 4])> = (0..1024).filter(|&i| px[i] != [2.0, 0.0, 1.0, 6.0]).map(|i| (i % 32, i / 32, px[i])).collect();
             assert!(bad.is_empty(), "wave64 {wave64}: {} of 1024 pixels wrong, first {:?}", bad.len(), &bad[..bad.len().min(6)]);
+        }
+    }
+
+    #[test]
+    fn gpu_spin_exchange_early_exit_bails_immediately() {
+        match (runner::adapter(), runner::wave32_supported()) {
+            (Ok(_), Ok(true)) => {}
+            _ => return runner::skip_test("no wave32 GPU"),
+        }
+        use super::{Lw, Partner};
+        use crate::gpu::recomp::{CsInterface, IO_THREAD_LIMIT};
+        let threads = [128, 1, 1];
+        let cs = CsInterface { threads, user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+        let ko = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+
+        // Case 1 (divergent early exit): lower half (tid % 64 < 32) exits immediately via
+        // `spin_exchange_exit` while upper half hits an unpartnered `Partner::Spin` exchange
+        // and then stores 0xBEEF to mem[tid]. Live-partner poll cap remains 1 << 20 (1048576),
+        // so without bit-30 exit signaling a 256-group dispatch burns 1 << 20 polls and stalls
+        // far past <2 ms; with bit-30 exit signaling it bails immediately.
+        let mut lw = Lw::new(&[], &Default::default(), ko, &kernel::Entry::Compute(cs.clone()));
+        assert!(lw.partner == Partner::Spin);
+        let (tid, _) = lw.setup_lanes_compute(threads, false);
+        let upper_blk = lw.block(Some(1));
+        let exit_blk = lw.block(Some(2));
+        let up = lw.upper;
+        lw.cond_br(up, upper_blk, exit_blk);
+        lw.s.m.set_block(upper_blk);
+        let _unpartnered = lw.exchange(tid);
+        let offset = lw.shlc(tid, 2);
+        let mem = lw.mems[0];
+        let marker = lw.c(0xBEEF);
+        lw.s.raw_store(mem, offset, &[marker]);
+        lw.br(exit_blk);
+        lw.s.m.set_block(exit_blk);
+        lw.spin_exchange_exit();
+        lw.s.m.ret();
+        lw.s.m.optimize();
+        let dxil_div = lw.s.try_finish(threads, Some(32)).expect("finish divergent spin");
+        validate::validate(&dxil_div).expect("validate divergent spin");
+        let dis_div = validate::disassemble(&dxil_div).unwrap();
+        assert!(dis_div.contains("atomicrmw or i32 addrspace(3)*"), "expected spin_exchange_exit bit 30 or:\n{dis_div}");
+        // (the rendezvous is written into the entry, #3707: its constants are there)
+        assert!(!dis_div.contains("@xcl.spin.wait") && !dis_div.contains("define internal"), "helper left as a function:\n{dis_div}");
+        let wait_body = dis_div.as_str();
+        assert!(wait_body.contains("1073741823"), "expected COUNT_MASK (0x3FFF_FFFF) in @xcl.spin.wait:\n{wait_body}");
+        assert!(wait_body.contains("1073741824"), "expected EXITED (0x4000_0000) in @xcl.spin.wait:\n{wait_body}");
+        assert!(wait_body.contains("1048576"), "expected live-partner poll cap 1 << 20 in @xcl.spin.wait:\n{wait_body}");
+        let div_out = runner::dispatch(&dxil_div, [1, 1, 1], &[0u32; 4], &vec![0u32; 128]).expect("run divergent");
+        for tid in 0..128usize {
+            let want = if (tid % 64) >= 32 { 0xBEEF } else { 0 };
+            assert_eq!(div_out[tid], want, "tid {tid}: upper half must bail out and store marker");
+        }
+        let times = runner::dispatch_timed(&dxil_div, [256, 1, 1], &[0u32; 4], &vec![0u32; 256], 6).expect("timed divergent");
+        let mut s = times[1..].to_vec();
+        s.sort_by(f64::total_cmp);
+        let med_ms = s[s.len() / 2];
+        println!("SPIN_EARLY_EXIT 256 groups median={med_ms:.4} ms (all={times:?})");
+        assert!(med_ms < 2.0, "early-exit spin bailout took too long: {med_ms:.4} ms");
+
+        // Case 2 (convergent exchange + immediate exit via translate_compute): both halves
+        // participate in V_READLANE_B32 from lane 0 and immediately exit; kernel::translate_compute
+        // must wire `spin_exchange_exit` and bit 30 must NOT race and corrupt the exchange.
+        let ins = |n, e, f: &[(&str, u64)], x| encode(n, e, f, x).unwrap();
+        let mut ok_code = Vec::new();
+        ok_code.extend(ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 255), ("VSRC1", 0)], Some(0x1000)));
+        ok_code.extend(ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 6), ("SRC0", V + 3), ("SRC1", 128)], None)); // lane 0 -> 0x1000 / 0x1040
+        ok_code.extend(ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 6)], None));
+        ok_code.extend(ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)], None));
+        ok_code.extend(ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)], None));
+        ok_code.extend(ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 1), ("DATA", 7), ("SADDR", 0x7D)], None));
+        ok_code.extend(ins("S_ENDPGM", "ENC_SOPP", &[], None));
+        let k_ok = kernel::translate_compute(&ok_code, ko, &cs).expect("translate convergent spin");
+        validate::validate(&k_ok.dxil).expect("validate convergent spin");
+        let dis_ok = validate::disassemble(&k_ok.dxil).unwrap();
+        assert!(dis_ok.contains("atomicrmw or i32 addrspace(3)*"), "expected translate_compute spin_exchange_exit bit 30 or:\n{dis_ok}");
+        let out = runner::dispatch(&k_ok.dxil, [1, 1, 1], &[0u32; 4], &vec![0u32; 128]).expect("run convergent");
+        for tid in 0..128usize {
+            let want = if tid < 64 { 0x1000 } else { 0x1040 };
+            assert_eq!(out[tid], want, "tid {tid}: convergent exchange corrupted by exit bit");
+        }
+
+        // Case 3 (`spin_entered` ITS guard under partial IO_THREAD_LIMIT): with threads = 128 and
+        // IO_THREAD_LIMIT[0] = 112, hardware wave 3 has 16 active lanes (96..111) and 16 out-of-limit
+        // lanes (112..127) that branch straight from `compute_gate` to `exit -> tail`. Active lanes
+        // run a delay loop before `V_READLANE_B32` reading lane 32 (tid 32 / tid 96). Without
+        // `spin_entered`, lanes 112..127 would set bit 30 at `tail` while 96..111 are still running,
+        // making wave 2 (64..95) bail out with 0 instead of 0x1060.
+        let mut lim_code = Vec::new();
+        lim_code.extend(ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 255), ("VSRC1", 0)], Some(0x1000)));
+        lim_code.extend(ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 255)], Some(64)));
+        lim_code.extend(ins("S_SUB_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)], None));
+        lim_code.extend(ins("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 128)], None));
+        lim_code.extend(ins("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0xFFFD)], None));
+        lim_code.extend(ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 6), ("SRC0", V + 3), ("SRC1", 160)], None)); // lane 32 -> 0x1020 / 0x1060
+        lim_code.extend(ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 6)], None));
+        lim_code.extend(ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)], None));
+        lim_code.extend(ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)], None));
+        lim_code.extend(ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 1), ("DATA", 7), ("SADDR", 0x7D)], None));
+        lim_code.extend(ins("S_ENDPGM", "ENC_SOPP", &[], None));
+        let k_lim = kernel::translate_compute(&lim_code, ko, &cs).expect("translate limited spin");
+        validate::validate(&k_lim.dxil).expect("validate limited spin");
+        let dis_lim = validate::disassemble(&k_lim.dxil).unwrap();
+        assert!(dis_lim.contains("atomicrmw or i32 addrspace(3)*"), "expected spin_exchange_exit bit 30 or:\n{dis_lim}");
+        // Run with partial IO_THREAD_LIMIT = 112 so wave 3 has 16 active + 16 out-of-limit lanes.
+        let mut io = vec![0u32; IO_THREAD_LIMIT[2] + 1];
+        io[IO_THREAD_LIMIT[0]] = 112;
+        for iter in 0..8 {
+            let out = runner::dispatch(&k_lim.dxil, [1, 1, 1], &io, &vec![0u32; 128]).expect("run limited");
+            for tid in 0..128usize {
+                let want = if tid < 64 { 0x1020 } else if tid < 112 { 0x1060 } else { 0 };
+                assert_eq!(out[tid], want, "iter {iter} tid {tid}: spin_entered guard failed under partial IO_THREAD_LIMIT");
+            }
         }
     }
 }
