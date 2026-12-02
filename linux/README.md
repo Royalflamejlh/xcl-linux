@@ -37,6 +37,8 @@ that may read the code's constant data (`code_loads`) keeps the window path and 
 `main`'s flat read. `main`'s new test `gpu_smem_flat_descriptor_windows_and_limits` ends in a GPU fence timeout here, on
 `main` alone too (2 of 2), and the tests that run after it in the same process then time out as well.
 `main` `d0832e61` (2026-11-30, with #1355, #1540, #2955, #1221, #3513, #1230, #1194, #235, #3485 and #3458) is merged on top of that, without conflicts.
+`main` `078358a0` (2026-12-02, with #3652 and #3655) comes in with #3707's head `7b19e27d`, which merged it: #3652's exit cap
+conflicts with #3707's spin loop written into its callers, and #3707's author resolved it there.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
@@ -59,6 +61,7 @@ that may read the code's constant data (`code_loads`) keeps the window path and 
 | #3507 (ours) | `8244a3ba` | the driver blob cache answers a missing name from a listing kept in memory: under Wine each missing `gfx-*.pso` listed the folder's 79,155 files (84 s of `getdents64` in 20 s of the title, 0.04 s with it) |
 | #3556 (ours, draft) | `9548353d` | under Wine a pipeline loaded from its driver blob keeps that blob: with `VKD3D_CONFIG=pipeline_library_app_cache` the offline pass wrote a 112-byte blob over each full one it loaded (145 of 145 on a slice), and the pass after that compiled them all again |
 | #3092 | `d40a1540` | a 2 MiB grain for allocator page size two (cherry-picked from its `nvidia-dev` branch, with `nvidia-dev`'s `Uma::block_len` for its test) |
+| #3707 | `7b19e27d` | writes every split-wave helper into its callers: dxil-spirv called `std::terminate()` on the helpers' group-shared pointer arguments (exit 0x3 in under 4 s) |
 | #1520 | `6159773d` | test only: four list_x barrier tests stop leaking imported heap resource references (a RADV suite poison) |
 
 Merge conflicts were resolved by keeping both sides, except where `main` already does what the pull request did; see each merge commit.
