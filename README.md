@@ -388,6 +388,10 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   fails is then logged and does not stop launch. `xcl shaders <shaders.rpf> --title-pso-cache`
   prints what that cache holds, in counts.
   `xcl cache status <game>` reports the saved and current identities without preparing pipelines.
+  `xcl cache forms` lists each compute program in this build's translated cache (`XCL_DXIL_CACHE`; run it
+  with the run's `XCL_DIRECT_DXIL`) with the form its translation took (wave64 split in halves, folded, lone
+  halves, lane loop, per lane, HLSL), its sizes and what kept it from the other forms, then the counts by
+  form. Entries translated before the form was kept say `form unknown`.
   Under Series S (`lockhart`) the usage manifests and graphics history use `-lockhart` file names;
   a missing or empty one starts once as a copy of the shared file.
   `XCL_PREPARE_HISTORY_PRESENT=N` instead prepares at most 500 compute and exact graphics/mesh
@@ -536,7 +540,8 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   `XCL_PSO_TRACE=1` logs every driver compile, in the launch pass's workers too: a start line (the
   pipeline's name, its DXIL size, its record, the blob handed over), a finish line (milliseconds, made or refused) and
   what the driver gave back; and each program's translation (its form and sizes, or the cache it came from) and DXC
-  compile. A start with no finish is the pipeline the driver is still on. `linux/README.md`, "Following a shader
+  compile. A compute program from the translated cache gets its translation line too, ending `(from cache)`.
+  A start with no finish is the pipeline the driver is still on. `linux/README.md`, "Following a shader
   through the log", lists every line, and `linux/psotrace` sums a log up. A huge compute program the driver refuses is
   logged with the driver's verdict (`the driver refused the compute PSO of record HASH … with
   0x…`): its dispatches are skipped.
@@ -653,6 +658,9 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   `XCL_GPU_TIMES=<frames>[,<s>]` times every draw and dispatch of the next `frames` busy frames (from
   `s` seconds after the first present) with GPU timestamps and logs the 60 programs that took the
   most GPU time per frame (`D3D12.X: GPU times:` lines); the times are coarse, fine for ranking.
+  Every run logs `D3D12.X: compute forms:`, the compute programs given a pipeline so far counted by the
+  form their translation took, at most every 30 s while new ones come; the report's `compute_forms` has the
+  last count.
   - `XCL_WAVE64_SPIN_LOG2=<n>` (8 to 24, 20 by default): on a GPU with 32-lane waves, a half of a wave64 compute
     program that runs as two halves gives up waiting for the other after 2^n polls. Part of the translated cache's
     identity when it is not 20.

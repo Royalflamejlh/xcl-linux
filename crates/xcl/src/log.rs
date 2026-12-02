@@ -89,7 +89,22 @@ pub fn enabled(level: Level) -> bool {
     level as u8 <= LEVEL.load(Ordering::Relaxed)
 }
 
+thread_local! {
+    static TAP: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `f`'s result and the info lines this thread logged while it ran.
+pub fn tapped<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let outer = TAP.with(|t| t.replace(Some(Vec::new())));
+    let r = f();
+    let lines = TAP.with(|t| t.replace(outer)).unwrap_or_default();
+    (r, lines)
+}
+
 pub fn write(level: Level, args: std::fmt::Arguments<'_>) {
+    if level <= Level::Info {
+        TAP.with(|t| if let Some(lines) = t.borrow_mut().as_mut() { lines.push(args.to_string()) });
+    }
     if !enabled(level) {
         return;
     }
@@ -170,6 +185,16 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(died.is_err());
         assert!(log.contains("thread 'xcl-dies' panicked at ") && log.contains("gone for the run"), "the log: {log:?}");
+    }
+
+    #[test]
+    fn a_tap_holds_the_info_lines_its_thread_logged() {
+        let ((), lines) = tapped(|| {
+            crate::xlog_info!("seen {}", 1);
+            crate::xlog_trace!("too fine");
+            std::thread::spawn(|| crate::xlog_info!("another thread")).join().unwrap();
+        });
+        assert_eq!(lines, ["seen 1"]);
     }
 
     #[test]

@@ -289,6 +289,9 @@ fn split_form(blob: &[u8], chain: bool) -> Option<String> {
 /// The wave size console compute program `hash` runs with (None: not noted).
 pub(super) fn wave_of(hash: u64) -> Option<&'static str> {
     let s = *SHAPES.lock().unwrap().as_ref()?.get(&hash)?;
+    if let Some(f) = crate::gpu::recomp::pso::wave_form::of(hash) {
+        return Some(f.label());
+    }
     Some(if s.split { "wave64 split in halves" } else if s.wave64 { "wave64" } else { "wave32" })
 }
 

@@ -170,6 +170,9 @@ pub struct D3d12Stats {
     /// graphics pipelines built from recompiled console shaders (XCL shader ABI root signature)
     #[serde(default)]
     pub translated_pipelines: u64,
+    /// the compute programs given a pipeline, by the form the translator gave them (`wave_form::census`)
+    #[serde(default)]
+    pub compute_forms: String,
     /// why console shaders could not be used (first messages)
     #[serde(default)]
     pub translation_errors: Vec<String>,
@@ -883,6 +886,7 @@ pub fn stats() -> D3d12Stats {
         uma_error: UMA_ERROR.lock().map(|e| e.clone()).unwrap_or_default(),
         uma_import_check: UMA_IMPORT_CHECK.lock().map(|e| e.clone()).unwrap_or_default(),
         translated_pipelines: TRANSLATED_PSO.load(Ordering::Relaxed),
+        compute_forms: crate::gpu::recomp::pso::wave_form::census_now(),
         translation_errors: TRANSLATE_ERRORS.lock().map(|e| e.clone()).unwrap_or_default(),
         background_pipelines: super::pso_async::counts(),
         pipeline_pressure: super::pso_async::pipeline_pressure_stats(),
@@ -7483,6 +7487,7 @@ unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, desc: *const 
                 PSO_USER_SGPRS.insert(*ppv as usize, (i.user_sgprs, i.threads));
             }
             note_translated_compute(0, ppv);
+            crate::gpu::recomp::pso::wave_form::made(record, cs);
             PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (record, 0));
             if super::gpu_profile::on() || super::gpu_times::enabled() {
                 super::gpu_profile::note_compute(record, cs, dxil.len(), wave32_only(this), true);
@@ -7527,6 +7532,7 @@ unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, desc: *const 
     remap_fallback::note(*ppv as usize, this, f, rs as usize, &compiled.samplers, d.Flags, d.NodeMask, record, cs,
         wave32_only(this), crate::gpu::recomp::pso::mem_windows(), compiled.dispatch_remap.is_some());
     note_translated_compute(hr, ppv);
+    crate::gpu::recomp::pso::wave_form::made(record, cs);
     PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (record, 0));
     if super::gpu_profile::on() || super::gpu_times::enabled() {
         super::gpu_profile::note_compute(record, cs, dxil.len(), wave32_only(this), false);

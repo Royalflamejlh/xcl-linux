@@ -8937,6 +8937,17 @@ fn direct_compute_translates_2d_and_3d_groups() {
     }
 }
 
+#[test]
+fn direct_compute_notes_the_form_each_program_got() {
+    for (wave64, split, name) in [(false, false, "whole waves"), (true, false, "whole waves"), (true, true, "split")] {
+        let blob = cs_container(&wave_threads_program(wave64), [64, 1, 1], wave64);
+        let c = super::pso::direct_compute(&blob, 0, 1, split).unwrap();
+        let f = super::pso::wave_form::of(crate::gpu::shader::fnv64(&blob)).expect("noted");
+        assert_eq!((f.wave64, f.name.as_str()), (wave64, name));
+        assert!(f.line.starts_with(&format!("wave{}, {name}, ", if wave64 { 64 } else { 32 })) && f.line.contains(&format!(", {} B DXIL", c.dxil.len())), "{}", f.line);
+    }
+}
+
 /// Each wave of a 2-D or 3-D group takes consecutive console threads, lane l the l-th, as on
 /// the console (the PC driver need not form its waves that way).
 #[test]

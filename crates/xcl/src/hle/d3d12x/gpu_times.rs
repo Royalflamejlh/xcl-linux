@@ -576,7 +576,8 @@ fn report(frames: Vec<Taken>, c: Config, full: bool) {
     for (i, (p, _)) in ranked(&totals, TOP).iter().enumerate().take(FORMS_TOP) {
         if matches!(p.kind, Kind::Compute) && p.a != 0 {
             if let Some(form) = super::gpu_profile::form_of(p.a) {
-                crate::xlog_info!("D3D12.X: GPU times: {:>2}. cs {:016x} split in halves: {form}", i + 1, p.a);
+                let kept = crate::gpu::recomp::pso::wave_form::of(p.a).map_or_else(|| "split in halves".to_string(), |f| if f.why.is_empty() { f.name.clone() } else { format!("{} ({})", f.name, f.why) });
+                crate::xlog_info!("D3D12.X: GPU times: {:>2}. cs {:016x} {kept}: {form}", i + 1, p.a);
             }
         }
     }
