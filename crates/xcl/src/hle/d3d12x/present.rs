@@ -1720,6 +1720,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
         super::pso_manifest::note(super::pso_manifest::Event::Present { n: n + 1 });
     }
     if n == 0 {
+        crate::hle::gameinput::FIRST_FRAME_MS.store((crate::log::uptime() * 1000.0) as u64 | 1, Ordering::Relaxed);
         crate::xlog_info!("present: first game frame shown ({w}x{h})");
     }
 }
