@@ -6590,7 +6590,7 @@ fn gpu_compute_mode_dispatch_abi() {
 
 /// A console compute container (`pso::direct_compute`'s input): `code` in groups of `threads`,
 /// with 3 user SGPRs and the thread id in v0..v2.
-fn cs_container(code: &[u8], threads: [u32; 3], wave64: bool) -> Vec<u8> {
+pub(super) fn cs_container(code: &[u8], threads: [u32; 3], wave64: bool) -> Vec<u8> {
     use crate::gpu::xbox::tests::{fssm, sample};
     let mut f = fssm(code, &[(6, 0)]);
     f[0x138..0x13C].copy_from_slice(&(3u32 << 1 | 2 << 11).to_le_bytes());
@@ -6605,7 +6605,7 @@ fn cs_container(code: &[u8], threads: [u32; 3], wave64: bool) -> Vec<u8> {
 
 /// Each lane stores its lane and its wave's first thread index at s0 + 8 · its thread index
 /// (s1 = x, s2 = x · y).
-fn wave_threads_program(wave64: bool) -> Vec<u8> {
+pub(super) fn wave_threads_program(wave64: bool) -> Vec<u8> {
     program_of(&[
         ins("V_MAD_U32_U24", "ENC_VOP3", &[("VDST", 3), ("SRC0", V + 1), ("SRC1", 1), ("SRC2", V)], None),
         ins("V_MAD_U32_U24", "ENC_VOP3", &[("VDST", 3), ("SRC0", V + 2), ("SRC1", 2), ("SRC2", V + 3)], None), // thread index
@@ -6628,6 +6628,26 @@ fn direct_compute_translates_2d_and_3d_groups() {
             super::pso::direct_compute(&blob, 0, 1, split).unwrap_or_else(|e| panic!("{threads:?} wave64 {wave64} split {split}: {e}"));
         }
     }
+}
+
+#[test]
+fn direct_compute_notes_the_form_each_program_got() {
+    for (wave64, split, name) in [(false, false, "direct DXIL"), (true, false, "whole waves, direct DXIL"), (true, true, "split, direct DXIL")] {
+        let blob = cs_container(&wave_threads_program(wave64), [64, 1, 1], wave64);
+        super::pso::direct_compute(&blob, 0, 1, split).unwrap();
+        let f = super::pso::wave_form::of(crate::gpu::shader::fnv64(&blob)).expect("noted");
+        assert_eq!((f.wave64, f.name.as_str()), (wave64, name));
+        assert_eq!(f.why.starts_with("split for ") && f.why.ends_with(", [64, 1, 1] threads a group"), split, "{}", f.why);
+    }
+}
+
+#[test]
+fn an_hlsl_program_notes_its_form_and_the_direct_refusal() {
+    let blob = cs_container(&wave_threads_program(true), [32, 2, 1], true);
+    super::pso::note_hlsl_form(&blob, true, Some("s_getreg_b32 s4, 0xf801: s_getreg\nthe rest".into()));
+    let f = super::pso::wave_form::of(crate::gpu::shader::fnv64(&blob)).expect("noted");
+    assert_eq!((f.wave64, f.name.as_str()), (true, "split, HLSL"));
+    assert!(f.why.starts_with("split for ") && f.why.ends_with(", [32, 2, 1] threads a group; direct DXIL refused: s_getreg_b32 s4, 0xf801: s_getreg"), "{}", f.why);
 }
 
 /// Each wave of a 2-D or 3-D group takes consecutive console threads, lane l the l-th, as on
@@ -13330,3 +13350,4 @@ fn geometry_padding_before_gs_start_keeps_its_entry() {
         assert!(t.hlsl.contains(&format!("if (pc == {s}u)")), "split {split}: {}", t.hlsl);
     }
 }
+

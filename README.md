@@ -282,6 +282,12 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   to skip startup preparation, or `XCL_PREPARE_GRAPHICS=0` to skip optional graphics history.
   `XCL_PREPARE_CACHE_ONLY=1` instead stops launch if the complete native cache cannot be reused.
   `xcl cache status <game>` reports the saved and current identities without preparing pipelines.
+  `xcl cache forms` lists each compute entry in this build's translated cache (`XCL_DXIL_CACHE`; run it
+  with the run's `XCL_DIRECT_DXIL`) by its file name (program, sampler base, windows, split) with its form
+  (wave64 whole or split into 32-lane halves; direct DXIL, per lane or HLSL) and why: the device's wave
+  range for a split, the direct translator's refusal for HLSL; then counts the programs by form. The form
+  is kept in a `.form` file beside the entry, which builds without it ignore. Entries translated before the
+  form was kept say `form unknown`.
   Under Series S (`lockhart`) the usage manifests and graphics history use `-lockhart` file names.
   `XCL_PREPARE_HISTORY_PRESENT=N` instead prepares at most 500 compute and exact graphics/mesh
   pipelines used through present `N` in the previous `XCL_PSO_MANIFEST=1` recording; use `tail`
@@ -437,6 +443,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   `XCL_GPU_TIMES=<frames>[,<s>]` times every draw and dispatch of the next `frames` busy frames (from
   `s` seconds after the first present) with GPU timestamps and logs the 60 programs that took the
   most GPU time per frame (`D3D12.X: GPU times:` lines); the times are coarse, fine for ranking.
+  Every run logs `D3D12.X: compute forms:`, the compute programs given a pipeline so far counted by
+  form, at most every 30 s while new ones come; the report's `compute_forms` has the last count.
   A coarse sample can miss detail; a non-dark sample does not establish correct rendering or gameplay.
   With `XCL_STALL_TRACE=1`, `report.json` also contains versioned aggregate counts, total/max time and
   log2-nanosecond histograms for coarse runtime stalls, plus a bounded list of the newest spans of at
