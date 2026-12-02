@@ -192,13 +192,23 @@ fn lane_arithmetic(d: &Decoded) -> bool {
 /// The `v_readfirstlane`s (by pc) of a value every lane of EXEC holds: lane arithmetic on
 /// scalars, on masks with one bit for all of EXEC's lanes and on such values again, with no
 /// write of EXEC since the first of it in the block.
+#[cfg(test)]
 pub(super) fn uniform_reads(cfg: &Cfg) -> BTreeSet<u64> {
+    uniform_reads_with_rfl(cfg, &BTreeSet::new())
+}
+
+pub(super) fn uniform_reads_with_rfl(cfg: &Cfg, rfl_per_lane: &BTreeSet<u64>) -> BTreeSet<u64> {
     let mut reads = BTreeSet::new();
     for b in cfg.blocks.iter().filter(|_| enabled()) {
         let mut vgprs = BTreeSet::new();
         let mut masks = 1u128 << 126;
+        let mut non_uniform_sgprs = 0u128;
         for d in b.insts.iter().map(|&i| &cfg.insts[i]) {
             let name = d.inst.name;
+            let u = mask_exchange::uses_with_rfl(d, rfl_per_lane);
+            let touch = mask_exchange::touches(d, u);
+            let sreads = touch.0 | if mask_exchange::is_rmw_scalar(name) { touch.1 } else { 0 };
+            let reads_non_uniform = sreads & non_uniform_sgprs != 0;
             let (mut read, to) = rdna2::vgpr_uses(d);
             if name.contains("MAC") || matches!(name, "V_DOT2C_F32_F16" | "V_DOT4C_I32_I8") || d.ienc.operands.iter().any(|o| o.field == Some("VDST") && o.size < 32) {
                 read.extend(&to);
@@ -206,8 +216,8 @@ pub(super) fn uniform_reads(cfg: &Cfg) -> BTreeSet<u64> {
             let mask = |f: &str| field(d, f).is_some_and(|r| matches!(r, 128 | 193) || (r <= 126 && masks >> r & 1 == 1));
             let select = d.ienc.operands.iter().filter(|o| o.input && matches!(o.ty, "OPR_VCC" | "OPR_SREG")).all(|o| o.field.map_or(masks >> 106 & 1 == 1, |f| mask(f)));
             let w = written(d);
-            let uniform = lane_arithmetic(d) && select && read.iter().all(|r| vgprs.contains(r));
-            if name == "V_READFIRSTLANE_B32" && d.variant == Variant::Plain && read.iter().all(|r| vgprs.contains(r)) {
+            let uniform = lane_arithmetic(d) && select && !reads_non_uniform && read.iter().all(|r| vgprs.contains(r));
+            if name == "V_READFIRSTLANE_B32" && d.variant == Variant::Plain && !rfl_per_lane.contains(&d.pc) && read.iter().all(|r| vgprs.contains(r)) {
                 reads.insert(d.pc);
             }
             if name.contains("REL") {
@@ -220,12 +230,16 @@ pub(super) fn uniform_reads(cfg: &Cfg) -> BTreeSet<u64> {
                     vgprs.remove(&r);
                 }
             }
-            let dst = match name {
-                "S_CSELECT_B64" | "S_AND_B64" | "S_OR_B64" | "S_XOR_B64" | "S_ANDN2_B64" | "S_ORN2_B64" | "S_NAND_B64" | "S_NOR_B64" | "S_XNOR_B64" => {
-                    field(d, "SDST").filter(|_| mask("SSRC0") && mask("SSRC1"))
+            let dst = if reads_non_uniform {
+                None
+            } else {
+                match name {
+                    "S_CSELECT_B64" | "S_AND_B64" | "S_OR_B64" | "S_XOR_B64" | "S_ANDN2_B64" | "S_ORN2_B64" | "S_NAND_B64" | "S_NOR_B64" | "S_XNOR_B64" => {
+                        field(d, "SDST").filter(|_| mask("SSRC0") && mask("SSRC1"))
+                    }
+                    "S_MOV_B64" | "S_NOT_B64" => field(d, "SDST").filter(|_| mask("SSRC0")),
+                    _ => mask_exchange::mask_dst(d, u).filter(|_| uniform).map(|m| m.trailing_zeros() as u64),
                 }
-                "S_MOV_B64" | "S_NOT_B64" => field(d, "SDST").filter(|_| mask("SSRC0")),
-                _ => mask_exchange::mask_dst(d, mask_exchange::uses(d)).filter(|_| uniform).map(|m| m.trailing_zeros() as u64),
             };
             masks &= !(w | w >> 1);
             if w & EXEC != 0 {
@@ -235,6 +249,13 @@ pub(super) fn uniform_reads(cfg: &Cfg) -> BTreeSet<u64> {
                 masks |= 1 << r;
             }
             masks |= 1 << 126;
+            if name.contains("MOVREL") {
+                non_uniform_sgprs = !0;
+            } else if (name == "V_READFIRSTLANE_B32" && rfl_per_lane.contains(&d.pc)) || reads_non_uniform {
+                non_uniform_sgprs |= touch.1;
+            } else {
+                non_uniform_sgprs &= !touch.1;
+            }
         }
     }
     reads

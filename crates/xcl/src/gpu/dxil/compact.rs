@@ -582,6 +582,7 @@ pub fn plan(cfg: &Cfg, lw: &Lw) -> Option<Plan> {
                 }
                 key.push(lw.ps_masks.get(&d.pc).map_or(0, |&f| f as u64 + 1));
                 meet_key(lw, d.pc, &mut key);
+                key.push(lw.waterfall_rfl_per_lane.contains(&d.pc) as u64);
                 if d.inst.name == "S_GETPC_B64" {
                     key.push(if param_pc { d.pc.wrapping_sub(blk.pc) } else { d.pc });
                 }

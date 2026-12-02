@@ -342,7 +342,9 @@ fn translate_on_this_thread(
     if gfx && !crate::gpu::recomp::graphics_reductions(&cfg.insts, &leaders, o.wave64).reads.is_empty() {
         return Err("graphics whole-wave reduction needs the HLSL path".into());
     }
-    let waterfall_ssamp = super::waterfall::collapse(&mut cfg);
+    // `Entry::Kernel` dumps every touched SGPR, VCC, SCC, and EXEC from lane 0 at `s_endpgm`
+    // for HLSL register-dump parity; skip waterfall collapse there so dumps stay exact.
+    let waterfall_rfl_per_lane = if kernel { Default::default() } else { super::waterfall::collapse(&mut cfg) };
     // With LDS, larger slots would cut into the guest LDS (no batches), and an exchange
     // that is left out could have put the two halves' LDS stores in order: compute asks
     // for that order itself (`Lw::lds_store_order`), a mesh program keeps every exchange.
@@ -355,7 +357,11 @@ fn translate_on_this_thread(
         },
         _ => Default::default(),
     };
-    let masks = if planned { super::mask_exchange::plan_of(&cfg, compute, !lds, compute, tid) } else { Default::default() };
+    let masks = if planned {
+        super::mask_exchange::plan_of_with_rfl(&cfg, compute, !lds, compute, tid, &waterfall_rfl_per_lane)
+    } else {
+        Default::default()
+    };
     // (a small program: a larger one may run as a dispatch chain, which replays the split
     // form's thread numbers)
     let apart = compute && masks.apart && !lds && cfg.insts.len() <= APART_INSTRUCTIONS;
@@ -369,7 +375,7 @@ fn translate_on_this_thread(
     lw.lane_waits = masks.lane;
     lw.how = masks.how;
     lw.lds_store_order = planned && lds;
-    lw.waterfall_ssamp = waterfall_ssamp;
+    lw.waterfall_rfl_per_lane = waterfall_rfl_per_lane;
     // In non-kernel entries, constant data after the program is only reachable via `s_getpc_b64`
     // (which supplies `CODE_ADDRESS_HI`). Without `s_getpc_b64`, probing every loaded dword against
     // `xcl_rodata` is dead code (~15% IR bloat on large wave32 compute shaders).
@@ -805,7 +811,7 @@ impl Lw {
             meet_before: Default::default(),
             lane_waits: Default::default(),
             how: Default::default(),
-            waterfall_ssamp: Default::default(),
+            waterfall_rfl_per_lane: Default::default(),
             pending_masks: Vec::new(),
             guard_override: None,
             mask_override: None,

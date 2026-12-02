@@ -375,7 +375,7 @@ pub struct Lw {
     /// split form, lazy meets: the instructions this half lowers from what it has alone
     /// (`mask_exchange::Plan::how`)
     pub(super) how: std::collections::BTreeMap<u64, super::mask_exchange::How>,
-    pub(super) waterfall_ssamp: std::collections::BTreeMap<u64, u64>,
+    pub(super) waterfall_rfl_per_lane: std::collections::BTreeSet<u64>,
     pub(super) pending_masks: Vec<(Dst, Value)>,
     /// pixel shaders: compares whose mask needs less than the per-quad form (`recomp::ps_masks`)
     pub ps_masks: std::collections::BTreeMap<u64, crate::gpu::recomp::ps_masks::Form>,

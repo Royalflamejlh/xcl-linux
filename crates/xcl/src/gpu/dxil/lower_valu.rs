@@ -1053,6 +1053,15 @@ impl Lw {
                 }
             }
             "v_readfirstlane_b32" => {
+                // Collapsed waterfall: active lanes copy their own per-lane value; inactive
+                // lanes (EXEC=0) get 0 instead of an uninitialized VGPR key.
+                if self.waterfall_rfl_per_lane.contains(&self.pc) {
+                    let act = self.act();
+                    let z = self.c(0);
+                    let v = self.sel(act, a, z);
+                    self.write32(&dst, v);
+                    return Ok(());
+                }
                 // every lane has the value: this half's own first lane (`mask_exchange::How`)
                 if self.how.get(&self.pc) == Some(&super::mask_exchange::How::OwnFirst) {
                     let (l, _) = self.own_first();
