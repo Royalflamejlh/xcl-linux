@@ -49,6 +49,14 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   views lost their unpacked bytes. Four changes from Jockerino/xcl-fork fix those: one top level now has 194,385
   nodes and 217 bottom levels (before: about 1,000 at most). Interiors still look mostly dark; `XCL_BVH_LOG=1` logs
   the structures after their builds (node counts, bottom levels by window, CPU-cast ray hits) to settle it.
+- **Where the time goes now (2026-12-01, 1 run each).** Past the memory-lock fix the card is the limit: 91 % busy, 2.6
+  CPU cores, 1.5 frames a second in the world, about 4,600 draws and 4,500 dispatches a frame. `XCL_GPU_TIMES=3,120`
+  measured 230 to 400 ms of GPU work a frame: three wave32 compute programs dispatched indirectly take about 69 ms,
+  one wave64 program the split form runs (5x3 groups; folding it gave too large a program, so it does not fold) 31 ms,
+  and dozens of two-pass mesh draws, each cheap and called 50 to 300 times a frame, add up beside them. Frames are
+  uneven: one took 2.5 s of wall time for 406 ms of GPU work, while the title's physical-page calls took 1.5 s of a
+  2 s window. The black or stale 128x128 squares are the title's screen-probe light where its rays miss (more of
+  them with `XCL_BVH_EMPTY=1`), not textures.
 - **The same run reached frame 2,390 and ended at 802 s on the title writing to its own memory** (an access
   violation in the range whose GPU view the view windows serve; upstream #2140 reports a failfast a few bytes away,
   on Linux). Being looked into.
