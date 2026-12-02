@@ -32,7 +32,7 @@ jobs:
           days-before-pr-stale: 3
           days-before-pr-close: 4
           stale-pr-label: stale
-          exempt-pr-labels: goal:world-load,keep-open,ready-to-merge
+          exempt-pr-labels: goal:world-load,keep-open,ready-to-merge,needs:amd-test,needs:nvidia-test,needs:title-run
           sort-by: updated
           ascending: true
           operations-per-run: 500
