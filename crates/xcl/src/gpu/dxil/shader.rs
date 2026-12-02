@@ -646,11 +646,11 @@ impl Shader {
     /// True if any surviving instruction calls `dx.op.tertiary.*` with opcode
     /// `46` (`Tertiary::FMad`).
     fn uses_fmad(&self) -> bool {
-        use super::module::{Block, InstInfo};
+        use super::module::{Block, Op};
         for b in 0..self.m.block_count() {
             for &inst in self.m.block_insts(Block(b as u32)) {
-                let InstInfo::Call(name, args) = self.m.inst_info(inst) else { continue };
-                if name.starts_with("dx.op.tertiary.")
+                let Op::Call(f, args) = self.m.inst_op(inst) else { continue };
+                if self.m.func_name(*f).starts_with("dx.op.tertiary.")
                     && args.first().and_then(|&v| self.m.const_u64(v)) == Some(46)
                 {
                     return true;

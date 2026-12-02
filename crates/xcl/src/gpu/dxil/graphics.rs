@@ -12,7 +12,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::container::{self, PsvFull, PsvSigElement, SigPartElement, Stage};
-use super::module::{Block, FnAttrs, InstInfo, Md, Ty, Value};
+use super::module::{Block, FnAttrs, InstInfo, Md, Op, Ty, Value};
 use super::shader::{Feature, ResClass, Shader, DATALAYOUT, TRIPLE};
 
 /// The data layout DXC writes with `-enable-16bit-types`.
@@ -754,179 +754,103 @@ fn compute_deps(s: &Shader, inputs: &[Placed], outputs: &[Placed], prims: &[Plac
     // A load depends on every write to its root, including each write's address
     // and the branch that controls whether it happens.
     let mut root_stores: HashMap<Value, Vec<(Vec<Value>, usize)>> = HashMap::new();
+    let in_base: Vec<Option<u32>> = inputs.iter().map(|e| e.at.map(|(r, c)| r * 4 + c as u32)).collect();
+    // Dependency sets are unions. An input contributes to an output exactly when
+    // walking data and control edges backwards from that output reaches its load.
+    // Visit each definition once per output, including in a cycle of loop phis.
+    enum Source { Value(Value), Block(usize) }
+    let mut seeds: HashMap<(u8, u32), Vec<Source>> = HashMap::new();
+    let mut value_count = 0;
     for b in 0..nb {
         for &i in m.block_insts(Block(b as u32)) {
-            if let InstInfo::Store(p, v) = m.inst_info(i) {
-                root_stores.entry(root(s, p)).or_default().push((vec![p, v], b));
-            }
-            if let InstInfo::Atomic(ops) = m.inst_info(i) {
-                root_stores.entry(root(s, ops[0])).or_default().push((ops, b));
-            }
-        }
-    }
-    let in_base: Vec<Option<u32>> = inputs.iter().map(|e| e.at.map(|(r, c)| r * 4 + c as u32)).collect();
-    /// What is known of a value's (or a block's) inputs: `pass` is the pass that worked it
-    /// out last, `open` while that is going on.
-    #[derive(Default)]
-    struct Known {
-        set: BTreeSet<u32>,
-        pass: u32,
-        open: bool,
-    }
-    /// The sets so far. A loop makes a value depend on itself: a value reached again while it
-    /// is `open` answers with what earlier passes know of it (`cut`), so what is derived from
-    /// that answer may miss inputs – the outputs are worked out again until no set grows.
-    #[derive(Default)]
-    struct Sets {
-        values: HashMap<Value, Known>,
-        blocks: HashMap<usize, Known>,
-        pass: u32,
-        cut: bool,
-        grew: bool,
-    }
-    impl Sets {
-        /// The answer for `key` without working it out: it is done in this pass, or open.
-        fn known<K: std::hash::Hash + Eq>(map: &HashMap<K, Known>, key: &K, pass: u32, cut: &mut bool) -> Option<BTreeSet<u32>> {
-            let k = map.get(key)?;
-            if k.open {
-                *cut = true;
-            } else if k.pass != pass {
-                return None;
-            }
-            Some(k.set.clone())
-        }
-        fn open<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Known>, key: K) {
-            map.entry(key).or_default().open = true;
-        }
-        /// `d` (with what was known before) is `key`'s set of this pass.
-        fn close<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Known>, key: K, mut d: BTreeSet<u32>, pass: u32, grew: &mut bool) -> BTreeSet<u32> {
-            let k = map.entry(key).or_default();
-            d.extend(k.set.iter().copied());
-            *grew |= d.len() > k.set.len();
-            *k = Known { set: d.clone(), pass, open: false };
-            d
-        }
-    }
-    let mut sets = Sets::default();
-
-    struct Cx<'a> {
-        s: &'a Shader,
-        ctrl: &'a Vec<Vec<usize>>,
-        cond: &'a Vec<Option<Value>>,
-        root_stores: &'a HashMap<Value, Vec<(Vec<Value>, usize)>>,
-        in_base: &'a [Option<u32>],
-        inputs: &'a [Placed],
-    }
-    fn block_deps(cx: &Cx, b: usize, st: &mut Sets) -> BTreeSet<u32> {
-        if let Some(d) = Sets::known(&st.blocks, &b, st.pass, &mut st.cut) {
-            return d;
-        }
-        Sets::open(&mut st.blocks, b);
-        let mut d = BTreeSet::new();
-        for &a in &cx.ctrl[b] {
-            if let Some(c) = cx.cond[a] {
-                d.extend(value_deps(cx, c, st));
-            }
-            if a != b {
-                d.extend(block_deps(cx, a, st));
-            }
-        }
-        Sets::close(&mut st.blocks, b, d, st.pass, &mut st.grew)
-    }
-    fn value_deps(cx: &Cx, v: Value, st: &mut Sets) -> BTreeSet<u32> {
-        let Value::Inst(i) = v else { return BTreeSet::new() };
-        if let Some(d) = Sets::known(&st.values, &v, st.pass, &mut st.cut) {
-            return d;
-        }
-        Sets::open(&mut st.values, v);
-        let m = &cx.s.m;
-        let mut d = BTreeSet::new();
-        match m.inst_info(i) {
-            InstInfo::Call(name, args) if name.starts_with("dx.op.loadInput.") => {
-                let id = m.const_u64(args[1]).unwrap() as usize;
-                let col = m.const_u64(args[3]).unwrap() as u32;
-                if let Some(base) = cx.in_base[id] {
-                    match m.const_u64(args[2]) {
-                        Some(r) => {
-                            d.insert(base + r as u32 * 4 + col);
-                        }
-                        None => {
-                            for r in 0..cx.inputs[id].e.nrows() {
-                                d.insert(base + r * 4 + col);
-                            }
-                            d.extend(value_deps(cx, args[2], st));
-                        }
-                    }
-                }
-            }
-            InstInfo::Call(_, args) => {
-                for &a in args {
-                    d.extend(value_deps(cx, a, st));
-                }
-            }
-            InstInfo::Phi(list) => {
-                for &(x, from) in list {
-                    d.extend(value_deps(cx, x, st));
-                    d.extend(block_deps(cx, from.0 as usize, st));
-                    if let Some(c) = cx.cond[from.0 as usize] {
-                        d.extend(value_deps(cx, c, st));
-                    }
-                }
-            }
-            InstInfo::Load(p) => {
-                d.extend(value_deps(cx, p, st));
-                if let Some(writes) = cx.root_stores.get(&root(cx.s, p)) {
-                    for (operands, block) in writes {
-                        for &x in operands {
-                            d.extend(value_deps(cx, x, st));
-                        }
-                        d.extend(block_deps(cx, *block, st));
-                    }
-                }
-            }
-            InstInfo::Atomic(ops) | InstInfo::Other(ops) => {
-                for x in ops {
-                    d.extend(value_deps(cx, x, st));
-                }
-            }
-            InstInfo::Store(..) | InstInfo::Term(..) => {}
-        }
-        Sets::close(&mut st.values, v, d, st.pass, &mut st.grew)
-    }
-
-    let cx = Cx { s, ctrl: &ctrl, cond: &cond, root_stores: &root_stores, in_base: &in_base, inputs };
-    let mut out: HashMap<(u8, u32), BTreeSet<u32>> = HashMap::new();
-    let bases = |p: &[Placed]| -> Vec<Option<u32>> { p.iter().map(|e| e.at.map(|(r, c)| r * 4 + c as u32)).collect() };
-    let (ob, pb) = (bases(outputs), bases(prims));
-    // (code without a loop is done after one pass: nothing was cut)
-    loop {
-        sets.pass += 1;
-        (sets.cut, sets.grew) = (false, false);
-        for b in 0..nb {
-            for &i in m.block_insts(Block(b as u32)) {
-                let InstInfo::Call(name, args) = m.inst_info(i) else { continue };
-                let (dir, base) = if name.starts_with("dx.op.storeOutput.") || name.starts_with("dx.op.storeVertexOutput.") {
-                    (0u8, &ob)
-                } else if name.starts_with("dx.op.storePrimitiveOutput.") {
-                    (1u8, &pb)
-                } else {
+            value_count = value_count.max(i as usize + 1);
+            let op = m.inst_op(i);
+            let (name, args) = match op {
+                Op::Call(f, args) => (m.func_name(*f), args),
+                Op::Store(p, _, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _) => {
+                    let mut operands = Vec::with_capacity(3);
+                    op.for_each_operand(|v| operands.push(v));
+                    root_stores.entry(root(s, *p)).or_default().push((operands, b));
                     continue;
-                };
-                let id = m.const_u64(args[1]).unwrap() as usize;
-                let Some(base) = base[id] else { continue };
-                let col = m.const_u64(args[3]).unwrap() as u32;
-                let row = m.const_u64(args[2]).unwrap() as u32;
-                let mut d = value_deps(&cx, args[4], &mut sets);
-                d.extend(block_deps(&cx, b, &mut sets));
-                if args.len() > 5 {
-                    d.extend(value_deps(&cx, args[5], &mut sets));
                 }
-                out.entry((dir, base + row * 4 + col)).or_default().extend(d);
+                _ => continue,
+            };
+            let (dir, sig) = if name.starts_with("dx.op.storeOutput.") || name.starts_with("dx.op.storeVertexOutput.") {
+                (0, outputs)
+            } else if name.starts_with("dx.op.storePrimitiveOutput.") {
+                (1, prims)
+            } else { continue };
+            let id = m.const_u64(args[1]).unwrap() as usize;
+            let Some((r, c)) = sig[id].at else { continue };
+            let row = m.const_u64(args[2]).unwrap() as u32;
+            let col = m.const_u64(args[3]).unwrap() as u32;
+            let sources = seeds.entry((dir, (r + row) * 4 + c as u32 + col)).or_default();
+            sources.push(Source::Block(b));
+            sources.extend(args[4..].iter().take(2).copied().map(Source::Value));
+        }
+    }
+
+    let mut out = HashMap::new();
+    let mut seen_values = vec![usize::MAX; value_count];
+    let mut seen_blocks = vec![usize::MAX; nb];
+    for (pass, (key, mut stack)) in seeds.into_iter().enumerate() {
+        let mut deps = BTreeSet::new();
+        let mut stores_seen = std::collections::HashSet::new();
+        while let Some(source) = stack.pop() {
+            let i = match source {
+                Source::Block(b) => {
+                    if seen_blocks[b] != pass {
+                        seen_blocks[b] = pass;
+                        for &a in &ctrl[b] {
+                            stack.push(Source::Block(a));
+                            stack.extend(cond[a].map(Source::Value));
+                        }
+                    }
+                    continue;
+                }
+                Source::Value(Value::Inst(i)) => i,
+                Source::Value(_) => continue,
+            };
+            if seen_values[i as usize] == pass { continue; }
+            seen_values[i as usize] = pass;
+            match m.inst_op(i) {
+                Op::Call(f, args) if m.func_name(*f).starts_with("dx.op.loadInput.") => {
+                    let id = m.const_u64(args[1]).unwrap() as usize;
+                    let col = m.const_u64(args[3]).unwrap() as u32;
+                    if let Some(base) = in_base[id] {
+                        if let Some(row) = m.const_u64(args[2]) {
+                            deps.insert(base + row as u32 * 4 + col);
+                        } else {
+                            deps.extend((0..inputs[id].e.nrows()).map(|r| base + r * 4 + col));
+                            stack.push(Source::Value(args[2]));
+                        }
+                    }
+                }
+                Op::Phi(list) => {
+                    for &(value, from) in list {
+                        let b = from.0 as usize;
+                        stack.push(Source::Value(value));
+                        stack.push(Source::Block(b));
+                        stack.extend(cond[b].map(Source::Value));
+                    }
+                }
+                Op::Load(p, _) => {
+                    stack.push(Source::Value(*p));
+                    let base = root(s, *p);
+                    if stores_seen.insert(base) {
+                        if let Some(writes) = root_stores.get(&base) {
+                            for (values, block) in writes {
+                                stack.push(Source::Block(*block));
+                                stack.extend(values.iter().copied().map(Source::Value));
+                            }
+                        }
+                    }
+                }
+                Op::Alloca(..) | Op::Store(..) | Op::Br(_) | Op::CondBr(..) | Op::Switch(..) | Op::Ret | Op::Unreachable => {}
+                op => op.for_each_operand(|v| stack.push(Source::Value(v))),
             }
         }
-        if !(sets.cut && sets.grew) {
-            break;
-        }
+        out.insert(key, deps);
     }
     Deps { out }
 }
@@ -1025,7 +949,8 @@ impl Shader {
             let (mut inner_cov, mut mesh_deriv) = (false, false);
             for b in 0..self.m.block_count() {
                 for &inst in self.m.block_insts(Block(b as u32)) {
-                    let InstInfo::Call(name, args) = self.m.inst_info(inst) else { continue };
+                    let Op::Call(f, args) = self.m.inst_op(inst) else { continue };
+                    let name = self.m.func_name(*f);
                     let op = args.first().and_then(|&v| self.m.const_u64(v));
                     inner_cov |= name.starts_with("dx.op.innerCoverage.") && op == Some(92);
                     mesh_deriv |= (name.starts_with("dx.op.unary.") && op.is_some_and(|o| (83..=86).contains(&o)))

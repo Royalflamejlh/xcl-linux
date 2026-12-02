@@ -307,7 +307,11 @@ mod tests {
 
     #[test]
     fn split_epilogue_clamps_lds_to_lds_top_and_validates() {
-        let code = [enc("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 0x22)], None), enc("S_ENDPGM", "ENC_SOPP", &[], None)].concat();
+        let code = [
+            enc("DS_WRITE_B32", "ENC_DS", &[("ADDR", 0), ("DATA0", 0)], None),
+            enc("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 0x22)], None),
+            enc("S_ENDPGM", "ENC_SOPP", &[], None),
+        ].concat();
         let g = gs_iface(3, 0);
         for split in [false, true] {
             let k = translate_geometry(&code, KernelOptions { wave64: true, split, mem_windows: 1, sampler_base: 0 }, &g).unwrap();
