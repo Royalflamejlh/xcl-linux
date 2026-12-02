@@ -235,6 +235,16 @@ fn config_root(exe: &Path) -> Option<PathBuf> {
     None
 }
 
+fn title_for_root(root: &Path) -> String {
+    let (_, identity) = read_game_config(root);
+    sanitize(&identity.unwrap_or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+}
+
+/// Per-title data folder (`<XCL_DATA_ROOT | %LOCALAPPDATA%\XCL>\<title>`) for a package root.
+pub(crate) fn title_data_dir(root: &Path) -> PathBuf {
+    data_root().join(title_for_root(root))
+}
+
 fn resolve_location(target: &Path) -> Result<(PathBuf, Option<PathBuf>, String), String> {
     let target = std::fs::canonicalize(target).map_err(|e| format!("{}: {e}", target.display()))?;
     let target = PathBuf::from(target.to_string_lossy().trim_start_matches("\\\\?\\"));
@@ -246,8 +256,7 @@ fn resolve_location(target: &Path) -> Result<(PathBuf, Option<PathBuf>, String),
         }
         (config_root(&target).unwrap_or(target.parent().ok_or("no parent folder")?.to_path_buf()), Some(target))
     };
-    let (_, identity) = read_game_config(&root);
-    let title = sanitize(&identity.unwrap_or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    let title = title_for_root(&root);
     Ok((root, exe, title))
 }
 
