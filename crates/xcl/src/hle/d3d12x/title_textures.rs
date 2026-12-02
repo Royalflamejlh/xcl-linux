@@ -45,6 +45,9 @@ struct Due {
     device: usize,
     /// where its bytes are read
     src: usize,
+    /// the bytes from `src` it owns (`Entry::extent`): its written pages and its fingerprint are
+    /// taken there
+    extent: usize,
     tex: Arc<xg::Texture>,
     states: Vec<D3D12_RESOURCE_STATES>,
     known: texture_upload::Known,
@@ -98,6 +101,11 @@ struct Entry {
     /// and each upload reads its pages where they are kept (`texture_upload::PageMap`)
     paged: bool,
     tex: Arc<xg::Texture>,
+    /// `XCL_PAIR_PAGES=1`: the bytes of `va` the texture owns when that is less than `tex.size()`
+    /// (`vram::pair_capped_bytes`); a texture the title places after it does not supersede it.
+    /// The memory past it is that texture's: this one's range and its watch for CPU writes
+    /// (`link_src`) end at the cap
+    cap: Option<usize>,
     /// the state the title's submitted work leaves the texture in (uploads leave it there):
     /// the creation state, then what its transitions give – one state for every subresource,
     /// or one per subresource (D3D12 order) while they differ
@@ -135,6 +143,27 @@ static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 
 // raw COM pointers of the title's objects; uploads hold a reference while they run
 unsafe impl Send for Entry {}
+
+impl Entry {
+    /// the bytes of memory from `va` the entry owns (`cap`, else the whole texture)
+    fn extent(&self) -> usize {
+        let size = self.tex.size() as usize;
+        self.cap.map_or(size, |c| c.min(size))
+    }
+
+    /// whether a written page of `dirty` (sorted, `page` bytes each) lies on the memory the entry
+    /// owns (`extent`): a write past a capped view's cap is to the texture the title put there
+    fn written_in(&self, dirty: &[usize], page: usize) -> bool {
+        let i = dirty.partition_point(|&p| p + page <= self.src);
+        dirty.get(i).is_some_and(|&p| p < self.src + self.extent())
+    }
+}
+
+/// The pages of `dirty` (sorted, `page` bytes each) on `[src, src + extent)`.
+fn dirty_on(dirty: &[usize], page: usize, src: usize, extent: usize) -> &[usize] {
+    let (from, to) = (dirty.partition_point(|&p| p + page <= src), dirty.partition_point(|&p| p < src + extent));
+    &dirty[from..to.max(from)]
+}
 
 struct Table {
     /// Active PC textures (newest at each range) → its place in the title's memory
@@ -294,7 +323,7 @@ impl Table {
         for (ova, ores, _) in self.active_overlaps(va, end) {
             self.by_va.remove(&(ova, ores));
             if let Some(old) = self.by_res.remove(&ores) {
-                self.unlink_src(ores, old.src, old.tex.size() as usize);
+                self.unlink_src(ores, old.src, old.extent());
                 if old.pending {
                     pending_delta -= 1;
                 }
@@ -326,11 +355,11 @@ impl Table {
     /// exact same-range entries stay mapped because they already share every tile.
     fn insert(&mut self, res: usize, mut entry: Entry) -> (isize, Vec<usize>) {
         let va = entry.va;
-        let end = va.saturating_add(entry.tex.size() as usize);
+        let end = va.saturating_add(entry.extent());
         let mut pending_delta = 0isize;
         let mut to_unmap = Vec::new();
         if let Some(old) = self.by_res.remove(&res) {
-            self.unlink_src(res, old.src, old.tex.size() as usize);
+            self.unlink_src(res, old.src, old.extent());
             self.by_va.remove(&(old.va, res));
             if old.pending {
                 pending_delta -= 1;
@@ -345,7 +374,7 @@ impl Table {
             }
             self.by_va.remove(&(ova, ores));
             if let Some(mut old) = self.by_res.remove(&ores) {
-                self.unlink_src(ores, old.src, old.tex.size() as usize);
+                self.unlink_src(ores, old.src, old.extent());
                 if old.pending {
                     pending_delta -= 1;
                 }
@@ -380,7 +409,7 @@ impl Table {
             self.pending_res.insert(res);
         }
         self.by_va.insert((va, res), end);
-        let (src, size) = (entry.src, entry.tex.size() as usize);
+        let (src, size) = (entry.src, entry.extent());
         self.link_src(res, src, size);
         self.by_res.insert(res, entry);
         (pending_delta, to_unmap)
@@ -398,12 +427,12 @@ impl Table {
             return (true, 0, Vec::new(), st);
         }
         let Some(old) = self.by_res.remove(&res) else { return (false, 0, Vec::new(), None) };
-        self.unlink_src(res, old.src, old.tex.size() as usize);
+        self.unlink_src(res, old.src, old.extent());
         let st = (old.states.len() == 1).then(|| old.states[0]);
         self.by_va.remove(&(old.va, res));
         let mut pending_delta = if old.pending { -1 } else { 0 };
         let va = old.va;
-        let end = va.saturating_add(old.tex.size() as usize);
+        let end = va.saturating_add(old.extent());
         let mut cands: Vec<(u64, usize, usize, usize)> = self
             .shadowed_overlaps(va, end)
             .into_iter()
@@ -430,7 +459,7 @@ impl Table {
                     pending_delta += 1;
                 }
                 self.by_va.insert((sva, sres), send);
-                let (src, size) = (e.src, e.tex.size() as usize);
+                let (src, size) = (e.src, e.extent());
                 self.link_src(sres, src, size);
                 if e.pending {
                     self.pending_res.insert(sres);
@@ -573,6 +602,7 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
     }
     let in_gpu_view = crate::hle::kernelx::mirrors::source(va).is_some();
     let placed = super::vram::is_placed_texture(res as usize);
+    let cap = super::vram::pair_capped_bytes(res as usize).map(|b| b as usize).filter(|&b| b < tex.size() as usize);
     let e = Entry {
         device: device as usize,
         committed_bytes: committed_allocation_bytes(device, res, placed),
@@ -581,6 +611,7 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
         in_gpu_view,
         paged,
         tex: Arc::new(tex),
+        cap,
         states: vec![state],
         pending: true,
         gpu_written: false,
@@ -593,7 +624,7 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
         known: Default::default(),
         target: u32::from_le_bytes(desc[0x30..0x34].try_into().unwrap()) & 0x7 != 0,
     };
-    let (hot_src, hot_bytes) = (e.src, e.tex.size() as usize);
+    let (hot_src, hot_bytes) = (e.src, e.extent());
     let to_unmap = {
         let mut t = TEXTURES.lock().unwrap();
         let (delta, unmap_ptrs) = t.insert(res as usize, e);
@@ -667,6 +698,8 @@ pub(super) unsafe fn register_gpu_owned(
         src,
         in_gpu_view: crate::hle::kernelx::mirrors::source(va).is_some(),
         tex: Arc::new(tex),
+        // (a texture the GPU writes is never capped: `publish_download` reads all of it back)
+        cap: None,
         states: vec![state],
         pending: false,
         gpu_written: true,
@@ -816,7 +849,7 @@ fn recheck_gpu_view_sources() {
     let mut again: Vec<usize> = Vec::new();
     let Table { by_res, shadowed, .. } = t;
     let mut look = |res: usize, e: &mut Entry, active: bool| {
-        let (old, size) = (e.src, e.tex.size() as usize);
+        let (old, size) = (e.src, e.extent());
         if recheck_source(e) {
             changed = true;
             if active {
@@ -2162,10 +2195,7 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
                 e.cpu_backed,
                 e.pending || again != texture_upload::Change::None,
                 e.gpu_written,
-                || {
-                    let i = dirty.partition_point(|&p| p + page as usize <= e.src);
-                    dirty.get(i).is_some_and(|&p| p < e.src + e.tex.size() as usize)
-                },
+                || e.written_in(&dirty, page as usize),
             );
             if !wanted {
                 continue;
@@ -2186,6 +2216,7 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
                     res: r.clone(),
                     device: e.device,
                     src: e.src,
+                    extent: e.extent(),
                     tex: Arc::clone(&e.tex),
                     states: e.states.clone(),
                     known: Arc::clone(&e.known),
@@ -2412,7 +2443,7 @@ unsafe fn seed_stream_recheck(todo: &[Due], watched: &[(usize, usize)], frame: u
     let mut seeded = Vec::new();
     let mut unsent = Vec::new();
     for d in todo {
-        let size = d.tex.size() as usize;
+        let size = d.extent;
         // (a texture read through its pages counts as watched: they are found written where they
         // are kept, and a fingerprint of the view's own address would read zeros)
         if size == 0 || d.pages.is_some() || range_is_fully_watched(d.src, size, watched) {
@@ -2481,7 +2512,7 @@ unsafe fn recheck_streamed_unwatched_at(watched: &[(usize, usize)], frame: u64) 
                 Some(e) if e.gpu_written => prune.push(res),
                 Some(e) if e.pending => {}
                 Some(e) => {
-                    let size = e.tex.size() as usize;
+                    let size = e.extent();
                     if e.paged || range_is_fully_watched(e.src, size, watched) {
                         prune.push(res);
                     } else {
@@ -2836,9 +2867,9 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
             .iter()
             .filter(|d| !d.whole)
             .map(|d| {
-                let size = d.tex.size() as usize;
-                let (from, to) = (dirty.partition_point(|&p| p + page <= d.src), dirty.partition_point(|&p| p < d.src + size));
-                let mine = &dirty[from..to.max(from)];
+                // (the pages it owns; the hashes below are still those of its whole layout)
+                let size = d.extent;
+                let mine = dirty_on(dirty, page, d.src, size);
                 // (a look takes the blocks written lately: the others' pages of this texture too, or
                 // it would go up in part as it was and in part as it is; not for one read through
                 // its pages, whose own address is not watched)
@@ -2915,7 +2946,8 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
                 note_content(d.src, &d.res, &subresources_in(d.src, &d.tex, d.pages.as_deref()));
             }
             generations.push(d.generation);
-            items.push(texture_upload::Item { res: d.res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages });
+            let own_tiles = own_tiles_of(&d.res, d.extent, &d.tex);
+            items.push(texture_upload::Item { res: d.res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, own_tiles });
             known.push(d.known);
         }
         let p = device as *mut c_void;
@@ -2976,6 +3008,14 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
     outcome
 }
 
+/// The tiles a capped view (`extent` below its size) owns (`vram::pair_capped_tiles`): each of its
+/// uploads, its first whole one too, stops before the tiles past them, the pages of the texture the
+/// title placed after it. None: all of its tiles. A capped one whose tiles vram does not give owns
+/// none: nothing of it goes up, rather than all of it over the pages past its cap.
+fn own_tiles_of(res: &ID3D12Resource, extent: usize, tex: &xg::Texture) -> Option<u32> {
+    (extent < tex.size() as usize).then(|| super::vram::pair_capped_tiles(res.as_raw() as usize).unwrap_or(0))
+}
+
 /// textures of batches that could not be uploaded, with their registration generation, and when
 /// they are tried again
 static RETRY: Mutex<Vec<(std::time::Instant, usize, u64)>> = Mutex::new(Vec::new());
@@ -3009,7 +3049,7 @@ pub unsafe fn upload_and_wait(dev: &ID3D12Device, queue: &ID3D12CommandQueue, re
     if mem.len() < tex.size() as usize {
         return Err(format!("{} bytes of {}", mem.len(), tex.size()));
     }
-    let item = texture_upload::Item { res: res.clone(), src: mem.as_ptr() as usize, tex, states, changed, known: None, pages: None };
+    let item = texture_upload::Item { res: res.clone(), src: mem.as_ptr() as usize, tex, states, changed, known: None, pages: None, own_tiles: None };
     let (failed, job, _) = own_work(|| texture_upload::submit(dev, queue, &[item]))?;
     texture::wait(dev, queue)?;
     job.into_iter().for_each(texture_upload::give_back);
@@ -4071,7 +4111,10 @@ fn publish_download(download: &ReadyDownload) -> Result<bool, String> {
     let mut table = TEXTURES.lock().unwrap();
     let Some(entry) = table.by_res.get_mut(&download.res) else { return Ok(true) };
     if !download_current(entry, download.generation, download.target, &download.writes) { return Ok(true) }
-    if !unsafe { write_changed_pages(download.target, &current, &console) } { return Ok(false) }
+    // (a capped view (`XCL_PAIR_PAGES=1`) ends at its cap: its layout past it is the next texture's
+    // memory, and its tiles there are the extra pages it shares with the one it is capped to)
+    let mine = entry.extent().min(size);
+    if !unsafe { write_changed_pages(download.target, &current[..mine], &console[..mine]) } { return Ok(false) }
     let n = subresource_count(&entry.tex);
     if entry.gpu_writers.len() != n {
         entry.gpu_writers = vec![entry.gpu_writers.first().copied().flatten(); n];
@@ -4371,14 +4414,19 @@ pub(super) mod tests {
     fn r8_item(texture: &ID3D12Resource, value: u8) -> (texture_upload::Item, Vec<u8>) {
         let tex = Arc::new(xg::Texture::new(&console_desc(3, 64, 64, 1, 1, 61, 1)).unwrap());
         let mem = vec![value; tex.size() as usize];
-        (texture_upload::Item { res: texture.clone(), src: mem.as_ptr() as usize, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None, pages: None }, mem)
+        (texture_upload::Item { res: texture.clone(), src: mem.as_ptr() as usize, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None, pages: None, own_tiles: None }, mem)
     }
 
     unsafe fn read_r8(dev: &ID3D12Device, queue: &ID3D12CommandQueue, texture: &ID3D12Resource) -> Vec<u8> {
+        read_sub(dev, queue, texture, 0)
+    }
+
+    /// The bytes of subresource `sub` of `texture`, row after row.
+    unsafe fn read_sub(dev: &ID3D12Device, queue: &ID3D12CommandQueue, texture: &ID3D12Resource, sub: u32) -> Vec<u8> {
         own_work(|| {
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-            let mut total = 0;
-            dev.GetCopyableFootprints(&texture.GetDesc(), 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
+            let (mut total, mut rows, mut row_bytes) = (0, 0u32, 0u64);
+            dev.GetCopyableFootprints(&texture.GetDesc(), sub, 1, 0, Some(&mut footprint), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
             let mut readback = None;
             dev.CreateCommittedResource(
                 &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE,
@@ -4390,12 +4438,12 @@ pub(super) mod tests {
             let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
             let barrier = |before, after| D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER { pResource: std::mem::transmute_copy(texture), Subresource: 0, StateBefore: before, StateAfter: after }) },
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER { pResource: std::mem::transmute_copy(texture), Subresource: sub, StateBefore: before, StateAfter: after }) },
                 ..Default::default()
             };
             list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&readback), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint } };
-            let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(texture), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+            let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(texture), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub } };
             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
             list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
             list.Close().unwrap();
@@ -4405,12 +4453,28 @@ pub(super) mod tests {
             crate::gpu::fence::wait(&fence, 1, dev, None, 5_000).unwrap();
             let mut data = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut data)).unwrap();
-            let mut out = Vec::with_capacity(64 * 64);
-            for y in 0..64 {
-                out.extend_from_slice(std::slice::from_raw_parts((data as *const u8).add(footprint.Offset as usize + y * footprint.Footprint.RowPitch as usize), 64));
+            let mut out = Vec::with_capacity(rows as usize * row_bytes as usize);
+            for y in 0..rows as usize {
+                out.extend_from_slice(std::slice::from_raw_parts((data as *const u8).add(footprint.Offset as usize + y * footprint.Footprint.RowPitch as usize), row_bytes as usize));
             }
             readback.Unmap(0, None);
             out
+        })
+    }
+
+    /// `texture` the one of the resources on its tiles the next work on `queue` uses (an aliasing
+    /// barrier): what one wrote is read back through the one that wrote it, after it.
+    unsafe fn alias_to(dev: &ID3D12Device, queue: &ID3D12CommandQueue, texture: &ID3D12Resource) {
+        own_work(|| {
+            let allocator: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER { pResourceBefore: std::mem::ManuallyDrop::new(None), pResourceAfter: std::mem::transmute_copy(texture) }) },
+                ..Default::default()
+            }]);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
         })
     }
 
@@ -4906,7 +4970,7 @@ pub(super) mod tests {
             d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
             d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
             let tex = Arc::new(xg::Texture::new(&d).unwrap());
-            let mut e = Entry { device: 0, committed_bytes: 0, va: at, src: mirror_source(at), in_gpu_view: true, paged: false, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false };
+            let mut e = Entry { device: 0, committed_bytes: 0, va: at, src: mirror_source(at), in_gpu_view: true, paged: false, tex, cap: None, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false };
             assert_eq!(e.src, cpu + 0x2_0000);
             assert!(!recheck_source(&mut e), "nothing changed yet");
             assert_eq!(kernelx::MapTitlePhysicalPages(at as *mut c_void, 1, 0, 4, pages.as_mut_ptr()) as usize, at);
@@ -5033,7 +5097,7 @@ pub(super) mod tests {
             let res = 0x7E57_0000_5000usize;
             let known: texture_upload::Known = Default::default();
             texture_upload::all_sent(&known, gpu, PAGE);
-            let e = Entry { device: 0, va: gpu, src: gpu, in_gpu_view: true, paged: true, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true };
+            let e = Entry { device: 0, va: gpu, src: gpu, in_gpu_view: true, paged: true, tex, cap: None, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, committed_bytes: 0, gpu_writers: Vec::new(), cpu_backed: true };
             TEXTURES.lock().unwrap().insert(res, e);
             TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
             let state = || TEXTURES.lock().unwrap().by_res.get(&res).map(|e| (e.gpu_written, e.written_call)).unwrap();
@@ -5381,7 +5445,7 @@ pub(super) mod tests {
 
     const SRV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
     const ALL: u32 = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(in crate::hle::d3d12x) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn gpu_owned_metadata_accepts_exact_colour_layouts_only() {
@@ -5454,6 +5518,7 @@ pub(super) mod tests {
             src: 0x7E57_1000_0000,
             in_gpu_view: false,
             tex: Arc::clone(tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written: false,
@@ -5618,7 +5683,7 @@ pub(super) mod tests {
         assert_eq!(subresource_count(&tex), 6);
         // fake resource / list keys, never dereferenced: GPU-written, so no refresh uploads it
         let (res, other) = (0x7E57_0000_1000usize, 0x7E57_0000_2000usize);
-        TEXTURES.lock().unwrap().insert(res, Entry { device: 0, committed_bytes: 0, va: 0x7E57_0000_0000, src: 0x7E57_0000_0000, in_gpu_view: false, paged: false, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: true, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false });
+        TEXTURES.lock().unwrap().insert(res, Entry { device: 0, committed_bytes: 0, va: 0x7E57_0000_0000, src: 0x7E57_0000_0000, in_gpu_view: false, paged: false, tex, cap: None, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: true, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false });
         TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
         let states = || TEXTURES.lock().unwrap().by_res.get(&res).unwrap().states.clone();
         let e1 = capture_transitions(&[(res, ALL, SRV), (other, ALL, D3D12_RESOURCE_STATE_RENDER_TARGET), (res, 4, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -5934,6 +5999,7 @@ pub(super) mod tests {
             src: 0x1000,
             in_gpu_view: false,
             tex: Arc::clone(&tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written,
@@ -5996,6 +6062,7 @@ pub(super) mod tests {
             src: va,
             in_gpu_view: false,
             tex: Arc::clone(&tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written: false,
@@ -6218,6 +6285,7 @@ pub(super) mod tests {
             in_gpu_view: false,
             paged: false,
             tex: Arc::clone(tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending,
             gpu_written: false,
@@ -6261,6 +6329,374 @@ pub(super) mod tests {
         assert!(tbl.by_res.contains_key(&10) && tbl.by_res.contains_key(&11));
         assert_eq!(tbl.insert(12, entry(0x20_0000, &tex_64k, true, false)), (-1, vec![]));
         assert!(!tbl.by_res.contains_key(&10) && !tbl.by_res.contains_key(&11) && tbl.by_res.contains_key(&12));
+    }
+
+    /// `XCL_PAIR_PAGES=1`: a 1280x720 R9G9B9E5 view placed over a live R32_UINT one is 0x3c0000
+    /// bytes by XG, the title's next resource starts 0x384000 on; the view's range is capped to the
+    /// pages it owns, so that neighbour does not supersede (and unmap) it.
+    #[test]
+    fn capped_placed_view_is_not_superseded_by_its_neighbour() {
+        let f67 = Arc::new(xg::Texture::new(&console_desc(3, 1280, 720, 1, 1, 67, 0x2)).unwrap());
+        let f42 = Arc::new(xg::Texture::new(&console_desc(3, 1280, 720, 1, 1, 42, 0x102)).unwrap());
+        assert_eq!((f67.size(), f42.size()), (0x3c_0000, 0x38_4000));
+        let entry = |va: usize, tex: &Arc<xg::Texture>, cap: Option<usize>| Entry {
+            device: 0,
+            committed_bytes: 0,
+            va,
+            src: va,
+            in_gpu_view: false,
+            paged: false,
+            tex: Arc::clone(tex),
+            cap,
+            states: vec![D3D12_RESOURCE_STATE_COMMON],
+            pending: true,
+            gpu_written: false,
+            written_call: 0,
+            gpu_writers: Vec::new(),
+            cpu_backed: true,
+            placed: true,
+            unmapped: false,
+            generation: 0,
+            known: Default::default(),
+            target: false,
+        };
+        let va = 0x1_0700_0000;
+        // uncapped: the neighbour's range starts inside the view's, which is unmapped
+        let mut tbl = Table::new();
+        assert_eq!(tbl.insert(1, entry(va, &f67, None)), (1, vec![]));
+        assert_eq!(tbl.insert(2, entry(va + 0x38_4000, &f42, None)).1, vec![1]);
+        // capped to the live texture's size: nothing to unmap, both stay active
+        let mut tbl = Table::new();
+        assert_eq!(tbl.insert(1, entry(va, &f67, Some(0x38_4000))), (1, vec![]));
+        assert_eq!(tbl.insert(2, entry(va + 0x38_4000, &f42, None)), (1, vec![]));
+        assert!(tbl.by_res.contains_key(&1) && tbl.by_res.contains_key(&2) && tbl.shadowed.is_empty());
+        assert!(!tbl.by_res[&1].unmapped);
+        // the cap is the range the entry owns: it still covers its own pages, not the neighbour's
+        assert_eq!(tbl.overlapping(va + 0x38_3000, 0x1000), vec![(1, va)]);
+        assert_eq!(tbl.overlapping(va + 0x38_4000, 0x1000), vec![(2, va + 0x38_4000)]);
+        // a write to the neighbour's first page is in a source piece of the view (`touched_by`
+        // names it), but not on the memory the view owns: it does not send the view up again,
+        // and a partial upload of the view does not take that page
+        let (own, next, last) = (va + 0x38_3000, va + 0x38_4000, va + 0x3b_f000);
+        assert!(tbl.touched_by(&[next]).contains(&1));
+        assert!(!tbl.by_res[&1].written_in(&[next, last], 0x1000), "the neighbour's pages");
+        assert!(tbl.by_res[&1].written_in(&[own, next], 0x1000), "its own last page");
+        assert!(entry(va, &f67, None).written_in(&[next], 0x1000), "no cap: all of its size");
+        assert_eq!(dirty_on(&[va - 0x1000, own, next, last], 0x1000, va, tbl.by_res[&1].extent()), [own]);
+        assert_eq!(dirty_on(&[va - 0x1000, own, next, last], 0x1000, va, 0x3c_0000), [own, next, last]);
+    }
+
+    /// `XCL_PAIR_PAGES=1`: the fingerprint of a capped view whose memory is not watched covers
+    /// the memory it owns. What the title writes past the cap (its next texture) does not queue
+    /// the view for a whole upload; a write below the cap does.
+    #[test]
+    fn a_capped_views_fingerprint_ends_at_its_cap() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        unsafe {
+            // (software adapter only: the resource only gives the Due its key)
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
+                crate::gpu::recomp::runner::skip_test("no GPU");
+                return;
+            };
+            let Ok(warp) = factory.EnumWarpAdapter::<IDXGIAdapter>() else {
+                crate::gpu::recomp::runner::skip_test("no GPU");
+                return;
+            };
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                crate::gpu::recomp::runner::skip_test("no GPU");
+                return;
+            }
+            let dev = dev.unwrap();
+            let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let rd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 0x1_0000,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+            let r = r.unwrap();
+            let res = r.as_raw() as usize;
+            let tex = Arc::new(xg::Texture::new(&console_desc(3, 256, 256, 1, 1, 28, 0x109)).unwrap());
+            let size = tex.size() as usize;
+            let cap = size - 0x1_0000;
+            let mut backing = vec![0u8; size];
+            let va = backing.as_ptr() as usize;
+            let e = Entry { device: 0, committed_bytes: 0, va, src: va, in_gpu_view: false, paged: false, tex: Arc::clone(&tex), cap: Some(cap), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: true, unmapped: false, generation: 0, known: Default::default(), target: false };
+            let (extent, generation) = {
+                let mut t = TEXTURES.lock().unwrap();
+                let delta = t.insert(res, e).0;
+                adjust_pending(delta);
+                (t.by_res[&res].extent(), t.by_res[&res].generation)
+            };
+            // the whole upload at frame 0 sets the baseline, through the extent `refresh_parts` gives
+            let due = Due { res: r.clone(), device: 0, src: va, extent, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], known: Default::default(), whole: true, again: texture_upload::Change::None, target: false, pages: None, generation };
+            seed_stream_recheck(&[due], &[], 0);
+            let pending = || TEXTURES.lock().unwrap().by_res[&res].pending;
+            // (past the cap, in the end slice of a whole-size fingerprint)
+            backing[size - 16] = 0xCD;
+            recheck_streamed_unwatched_at(&[], STREAM_RECHECK_MILESTONES[0]);
+            let (queued, stage) = (pending(), STREAM_RECHECK.lock().unwrap().get(&res).map(|s| s.stage));
+            backing[cap - 16] = 0xCD;
+            recheck_streamed_unwatched_at(&[], STREAM_RECHECK_MILESTONES[1]);
+            let queued_below = pending();
+            if queued || queued_below {
+                TEXTURES.lock().unwrap().by_res.get_mut(&res).unwrap().pending = false;
+                PENDING.fetch_sub(1, Ordering::Relaxed);
+            }
+            STREAM_RECHECK.lock().unwrap().remove(&res);
+            forget(res);
+            assert!(!queued, "a write past the cap is not a write to the view");
+            assert_eq!(stage, Some(1), "and its schedule moves on");
+            assert!(queued_below, "a write below the cap queues it");
+        }
+    }
+
+    /// `XCL_PAIR_PAGES=1`, on the GPU: an R32_UINT UAV `written` (`written_bytes(dev)` on the
+    /// console; None: the adapter makes no such texture) and a sampled view placed at one address, the view capped to the written one.
+    /// `written` gets 0x77 in all of its layout, then the registered view's first upload, a whole one,
+    /// goes through `upload_all` from memory full of 0x11; `check` gets `written` and the view's
+    /// extent and own tiles.
+    unsafe fn capped_view_first_upload(pc: [D3D12_RESOURCE_DESC; 2], console: [[u8; 0x38]; 2], written_bytes: impl FnOnce(&ID3D12Device) -> Option<u64>, check: impl FnOnce(&ID3D12Device, &ID3D12CommandQueue, &ID3D12Resource, &ID3D12Resource, Option<usize>, Option<u32>)) {
+        use super::super::vram;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        if !vram::tier2(&dev) {
+            return crate::gpu::recomp::runner::skip_test("no tier-2 reserved resources");
+        }
+        super::super::real::adopt(dev.as_raw(), super::super::real::Kind::Device);
+        let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+        let va = 0x12_3c00_0000usize;
+        let place = |d: &D3D12_RESOURCE_DESC, bytes: u64, owned: bool| {
+            let mut p = std::ptr::null_mut();
+            let hr = vram::place_on_pages(&dev, dev.as_raw(), va, d, D3D12_RESOURCE_STATE_COMMON.0 as u32, std::ptr::null(), Some(bytes), owned, false, true, riid, &mut p);
+            (hr.is_some_and(|hr| hr >= 0) && !p.is_null()).then(|| ID3D12Resource::from_raw(p))
+        };
+        let (written_tex, view_tex) = (Arc::new(xg::Texture::new(&console[0]).unwrap()), Arc::new(xg::Texture::new(&console[1]).unwrap()));
+        let Some(written_bytes) = written_bytes(&dev) else {
+            return crate::gpu::recomp::runner::skip_test("this adapter makes no reserved texture of this shape");
+        };
+        let written = place(&pc[0], written_bytes, true);
+        let view = place(&pc[1], view_tex.size(), false);
+        let (Some(written), Some(view)) = (written, view) else {
+            return crate::gpu::recomp::runner::skip_test("reserved textures not available");
+        };
+        // (the switch for this test only, off again when an assert below fails)
+        struct PairPages;
+        impl Drop for PairPages {
+            fn drop(&mut self) {
+                super::super::vram::PAIR_PAGES_FOR_TEST.store(false, Ordering::Relaxed);
+            }
+        }
+        vram::PAIR_PAGES_FOR_TEST.store(true, Ordering::Relaxed);
+        let on = PairPages;
+        let registered = register(dev.as_raw(), view.as_raw(), va, &console[1], D3D12_RESOURCE_STATE_COMMON);
+        let extent = TEXTURES.lock().unwrap().by_res.get(&(view.as_raw() as usize)).map(|e| e.extent());
+        let own = extent.and_then(|extent| own_tiles_of(&view, extent, &view_tex));
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let _queue_uploads = DirectQueueUploads::new(&queue);
+        // what the GPU wrote, then the view's first upload as a submit sends it
+        let written_mem = vec![0x77u8; written_tex.size() as usize];
+        let item = texture_upload::Item { res: written.clone(), src: written_mem.as_ptr() as usize, tex: written_tex, states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None, pages: None, own_tiles: None };
+        let wrote = own_work(|| submit_on(&dev, &queue, &[item]));
+        let view_mem = vec![0x11u8; view_tex.size() as usize];
+        if let Some(extent) = extent.filter(|_| wrote.is_ok()) {
+            alias_to(&dev, &queue, &view);
+            let due = Due { res: view.clone(), device: dev.as_raw() as usize, src: view_mem.as_ptr() as usize, extent, tex: view_tex, states: vec![D3D12_RESOURCE_STATE_COMMON], known: Default::default(), whole: true, again: texture_upload::Change::None, target: false, pages: None, generation: 0 };
+            upload_all(vec![due], &[], 0x1000, Some(&queue));
+        }
+        drop(on);
+        forget(view.as_raw() as usize);
+        registered.unwrap();
+        wrote.unwrap();
+        check(&dev, &queue, &written, &view, extent, own);
+    }
+
+    /// `XCL_PAIR_PAGES=1`, on the GPU: a 1280x720 R9G9B9E5 view capped to the R32_UINT texture it is
+    /// placed over owns 57 of its 60 tiles; tiles 57..59 are the written texture's last ones (the
+    /// extra pages they share). The view's first upload, a whole one, stops at its cap and leaves
+    /// the written texels there.
+    #[test]
+    fn gpu_a_capped_views_first_upload_leaves_the_tiles_past_its_cap() {
+        let _vram_guard = super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let desc = |format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1280, Height: 720, DepthOrArraySize: 1, MipLevels: 1, Format: format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: flags, ..Default::default() };
+        let pc = [desc(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), desc(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D12_RESOURCE_FLAG_NONE)];
+        let console = [console_desc(3, 1280, 720, 1, 1, 42, 0x102), console_desc(3, 1280, 720, 1, 1, 67, 0x2)];
+        unsafe {
+            capped_view_first_upload(pc, console, |_| Some(0x38_4000), |dev, queue, written, view, extent, own| {
+                assert_eq!((extent, own), (Some(0x38_4000), Some(57)), "the view owns the written texture's pages");
+                // (the view's upload through the view, then all of it through the written texture,
+                // each after an aliasing barrier)
+                let uploaded = read_r8(dev, queue, view);
+                alias_to(dev, queue, written);
+                let texels = read_r8(dev, queue, written);
+                let mut shape = D3D12_TILE_SHAPE::default();
+                dev.GetResourceTiling(written, None, None, Some(&mut shape), None, 0, std::ptr::null_mut());
+                let (tw, th) = (shape.WidthInTexels as usize, shape.HeightInTexels as usize);
+                let across = 1280usize.div_ceil(tw);
+                assert_eq!((texels.len(), uploaded.len()), (1280 * 720 * 4, 1280 * 720 * 4));
+                let (mut mine, mut shared, mut past) = (0usize, 0usize, 0usize);
+                for (i, (b, u)) in texels.chunks_exact(4).zip(uploaded.chunks_exact(4)).enumerate() {
+                    let tile = (i / 1280 / th) * across + (i % 1280) / tw;
+                    if tile < 57 && u != [0x11; 4] {
+                        mine += 1;
+                    }
+                    if tile < 57 && b != [0x11; 4] {
+                        shared += 1;
+                    }
+                    if tile >= 57 && b != [0x77; 4] {
+                        past += 1;
+                    }
+                }
+                assert_eq!(past, 0, "the tiles past the cap keep the written texels");
+                assert_eq!(mine, 0, "the view's own tiles get its upload");
+                // (the title's case: both 32 bpp on the same standard tiles, read through the other)
+                assert_eq!(shared, 0, "the written texture reads the view's upload on the view's own tiles");
+            });
+        }
+    }
+
+    /// `XCL_PAIR_PAGES=1`, on the GPU: a 256x256 R8G8B8A8 array of 2 slices and 9 mips, capped to an
+    /// R32_UINT one of the same shape one tile into slice 1. Each slice has its own packed mips, at
+    /// the end of its run of tiles: slice 0's are the view's, slice 1's are past the cap (the extra
+    /// pages it shares with the written texture) and keep the written texels.
+    #[test]
+    fn gpu_a_capped_arrays_first_upload_stops_at_its_cap_in_a_later_slice() {
+        let _vram_guard = super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let desc = |format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 2, MipLevels: 9, Format: format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: flags, ..Default::default() };
+        let pc = [desc(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), desc(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE)];
+        let console = [console_desc(3, 256, 256, 2, 9, 42, 0x105), console_desc(3, 256, 256, 2, 9, 28, 0x105)];
+        // (the tiles of a slice, and slice 0's packed mips)
+        let tiling = |dev: &ID3D12Device, res: &ID3D12Resource| {
+            let (mut total, mut packed) = (0u32, D3D12_PACKED_MIP_INFO::default());
+            unsafe { dev.GetResourceTiling(res, Some(&mut total), Some(&mut packed), None, None, 0, std::ptr::null_mut()) };
+            (total / 2, packed)
+        };
+        let per_slice = std::cell::Cell::new(0u32);
+        unsafe {
+            // (the cap: one tile into slice 1; an adapter that reports tier 2 but refuses a reserved
+            // array with packed mips, as GitHub's runner does, gives E_INVALIDARG)
+            let cap = |dev: &ID3D12Device| {
+                let mut r: Option<ID3D12Resource> = None;
+                let tiled = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..pc[1] };
+                dev.CreateReservedResource(&tiled, D3D12_RESOURCE_STATE_COMMON, None, &mut r).ok()?;
+                per_slice.set(tiling(dev, &r?).0);
+                Some((per_slice.get() as u64 + 1) * 0x1_0000)
+            };
+            capped_view_first_upload(pc, console, cap, |dev, queue, written, view, extent, own| {
+                let (n, packed) = tiling(dev, written);
+                assert_eq!((n, own, extent), (per_slice.get(), Some(n + 1), Some((n as usize + 1) * 0x1_0000)), "the view owns slice 0 and one tile of slice 1");
+                assert!(packed.NumPackedMips > 0 && packed.NumStandardMips > 0, "mips from {} on packed", packed.NumStandardMips);
+                // (each read through the texture that wrote it: packed mips of two descriptions are
+                // not laid out alike)
+                for slice in 0..2u32 {
+                    alias_to(dev, queue, if slice == 0 { view } else { written });
+                    for level in packed.NumStandardMips as u32..9 {
+                        let texels = read_sub(dev, queue, if slice == 0 { view } else { written }, slice * 9 + level);
+                        let (want, what) = if slice == 0 { (0x11, "slice 0's packed mips get the view's upload") } else { (0x77, "slice 1's packed mips are past the cap and keep the written texels") };
+                        assert!(!texels.is_empty() && texels.iter().all(|&b| b == want), "{what} (level {level}: {} of {} bytes are {want:#x}, first {:?})", texels.iter().filter(|&&b| b == want).count(), texels.len(), texels.first());
+                    }
+                }
+            });
+        }
+    }
+
+    /// `XCL_PAIR_PAGES=1`: a capped view whose tiles vram does not give (no `Target`) owns none, so
+    /// none of it goes up over the pages past its cap; an uncapped one owns all of its tiles.
+    #[test]
+    fn a_capped_view_without_its_tiles_owns_none() {
+        let _vram_guard = super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1280, Height: 720, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res).unwrap();
+            let res = res.unwrap();
+            let tex = xg::Texture::new(&console_desc(3, 1280, 720, 1, 1, 67, 0x2)).unwrap();
+            struct PairPages;
+            impl Drop for PairPages {
+                fn drop(&mut self) {
+                    super::super::vram::PAIR_PAGES_FOR_TEST.store(false, Ordering::Relaxed);
+                }
+            }
+            super::super::vram::PAIR_PAGES_FOR_TEST.store(true, Ordering::Relaxed);
+            let _on = PairPages;
+            assert_eq!(own_tiles_of(&res, 0x38_4000, &tex), Some(0), "a capped view vram has no tiles for owns none");
+            assert_eq!(own_tiles_of(&res, tex.size() as usize, &tex), None, "an uncapped one owns all of its tiles");
+        }
+    }
+
+    /// `XCL_PAIR_PAGES=1`, on the GPU: a capped view a list wrote is read back into the title's
+    /// memory up to its cap only; past it is the next texture's memory and keeps its bytes.
+    #[test]
+    fn gpu_a_capped_views_download_ends_at_its_cap() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            super::super::real::adopt(dev.as_raw(), super::super::real::Kind::Device);
+            let tex = Arc::new(xg::Texture::new(&console_desc(3, 256, 256, 1, 1, 61, 1)).unwrap());
+            let size = tex.size() as usize;
+            let mut texture: Option<ID3D12Resource> = None;
+            let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture).unwrap();
+            let texture = texture.unwrap();
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let _queue_uploads = DirectQueueUploads::new(&queue);
+            super::super::list_x::on_queue_create(queue.as_raw() as usize, dev.as_raw() as usize, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            // what the GPU wrote: 0x22
+            let wrote = vec![0x22u8; size];
+            let item = texture_upload::Item { res: texture.clone(), src: wrote.as_ptr() as usize, tex: Arc::clone(&tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None, pages: None, own_tiles: None };
+            own_work(|| submit_on(&dev, &queue, &[item])).unwrap();
+            // the title's memory: the view up to its cap, then the next texture
+            let cap = size / 2;
+            let mut mem = vec![0xAAu8; size];
+            let (res, src) = (texture.as_raw() as usize, mem.as_mut_ptr() as usize);
+            let generation = {
+                let mut t = TEXTURES.lock().unwrap();
+                t.insert(res, Entry { device: dev.as_raw() as usize, committed_bytes: 0, va: 0x7E58_0000_0000, src, in_gpu_view: false, paged: false, tex, cap: Some(cap), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false });
+                t.by_res[&res].generation
+            };
+            let id = super::super::list_x::queue_identity(queue.as_raw() as usize).unwrap();
+            publish_gpu_writes(id, &[GpuWrite { res, generation, subresource: 0 }]);
+            let prepared = prepare_downloads(queue.as_raw());
+            let ready = match submit_prepared_downloads(queue.as_raw(), prepared) {
+                Ok(ready) => ready,
+                Err(_) => Vec::new(),
+            };
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            crate::gpu::fence::wait(&fence, 1, &dev, None, 5_000).unwrap();
+            let published = ready.iter().map(publish_download).collect::<Vec<_>>();
+            ready.iter().for_each(unschedule);
+            forget(res);
+            super::super::list_x::on_queue_release(queue.as_raw() as usize);
+            assert_eq!(published.len(), 1, "one download");
+            assert!(matches!(published[0], Ok(true)), "it is published");
+            assert!(mem[..cap].iter().all(|&b| b == 0x22), "the view's memory gets what the GPU wrote");
+            assert!(mem[cap..].iter().all(|&b| b == 0xAA), "the memory past its cap keeps its bytes");
+        }
     }
 
     /// Real GPU (#248): placed title textures share `vram::Pages` so streaming unreleased
@@ -6627,6 +7063,7 @@ pub(super) mod tests {
             src: 0x20_0000,
             in_gpu_view: false,
             tex: Arc::clone(&tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written: !cpu_backed,
@@ -6676,6 +7113,7 @@ pub(super) mod tests {
             in_gpu_view: false,
             paged: false,
             tex: Arc::clone(&tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written: false,
@@ -6696,6 +7134,7 @@ pub(super) mod tests {
             in_gpu_view: false,
             paged: false,
             tex: Arc::clone(&tex),
+            cap: None,
             states: vec![D3D12_RESOURCE_STATE_COMMON],
             pending: false,
             gpu_written: true,
@@ -6808,6 +7247,7 @@ pub(super) mod tests {
                 in_gpu_view: false,
                 paged: false,
                 tex: Arc::clone(&tex),
+                cap: None,
                 states: vec![D3D12_RESOURCE_STATE_COMMON],
                 pending: false,
                 gpu_written: false,
@@ -6831,6 +7271,7 @@ pub(super) mod tests {
                 res: res.clone(),
                 device: 0,
                 src: va,
+                extent: size,
                 tex: Arc::clone(&tex),
                 states: vec![D3D12_RESOURCE_STATE_COMMON],
                 known: Default::default(),
@@ -6921,6 +7362,7 @@ pub(super) mod tests {
                 in_gpu_view: false,
                 paged: false,
                 tex: Arc::clone(&tex),
+                cap: None,
                 states: vec![D3D12_RESOURCE_STATE_COMMON],
                 pending: false,
                 gpu_written: false,
@@ -6944,6 +7386,7 @@ pub(super) mod tests {
                 res: res.clone(),
                 device: 0,
                 src: va,
+                extent: size,
                 tex: Arc::clone(&tex),
                 states: vec![D3D12_RESOURCE_STATE_COMMON],
                 known: Default::default(),
