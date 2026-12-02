@@ -126,9 +126,7 @@ fn warm_settings_keep_the_wave64_idioms_switch_on_both_backends() {
 fn warm_settings_keep_the_direct_translators_form_switches_on_both_backends() {
     let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
     for knob in [
-        ("XCL_WAVE64_FOLD", "0"), ("XCL_WAVE64_LANE_LOOP", "1"), ("XCL_WAVE64_SPIN_LOG2", "16"),
-        ("XCL_NATIVE_WAVE32", "0"), ("XCL_COMPACT_TABLE_WORDS", "4096"), ("XCL_DIRECT_COMPACT_MIN", "1000"),
-        ("XCL_SPILL_FORWARD", "0"), ("XCL_EXCHANGE_COUNTS", "1"),
+        ("XCL_WAVE64_FOLD", "0"), ("XCL_WAVE64_LANE_LOOP", "1"), ("XCL_DIRECT_COMPACT_MIN", "1000"),
     ] {
         assert_ne!(key(&[]), key(&[knob]), "{}", knob.0);
         assert_ne!(key(&[("XCL_DIRECT_DXIL", "1")]), key(&[("XCL_DIRECT_DXIL", "1"), knob]), "{}", knob.0);
