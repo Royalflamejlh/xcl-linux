@@ -14,26 +14,31 @@ use std::collections::HashMap;
 use super::module::{Block, Ty, Value};
 use super::shader::Shader;
 
-/// Multiplicative hash for the small integer keys of the definition maps (SipHash
-/// dominated the reads of long programs).
+/// Multiplicative hash for register numbers and integer instruction operands.
 #[derive(Default, Clone, Copy)]
-struct VarHasher(u64);
+pub(super) struct WordHasher(pub(super) u64);
 
-impl std::hash::Hasher for VarHasher {
+impl std::hash::Hasher for WordHasher {
     fn finish(&self) -> u64 {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+            self.write_u64(b as u64);
         }
     }
     fn write_u32(&mut self, v: u32) {
-        self.0 = (self.0.rotate_left(5) ^ v as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        self.write_u64(u64::from(v));
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
     }
 }
 
-type VarMap = HashMap<u32, Value, std::hash::BuildHasherDefault<VarHasher>>;
+type VarMap = HashMap<u32, Value, std::hash::BuildHasherDefault<WordHasher>>;
 
 #[derive(Default)]
 struct SBlock {

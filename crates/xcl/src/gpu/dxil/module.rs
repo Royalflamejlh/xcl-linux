@@ -1393,13 +1393,25 @@ impl Module {
     }
 
     /// Successor blocks of block `b` (from its terminator, if any).
-    fn successors(&self, b: usize) -> Vec<Block> {
+    fn successors_in<'a>(&self, b: usize, scratch: &'a mut Vec<Block>) -> &'a mut [Block] {
+        scratch.clear();
         match self.blocks[b].last().map(|&i| &self.insts[i as usize].op) {
-            Some(Op::Br(t)) => vec![*t],
-            Some(Op::CondBr(_, t, f)) => vec![*t, *f],
-            Some(Op::Switch(_, d, cases)) => std::iter::once(*d).chain(cases.iter().map(|c| c.1)).collect(),
-            _ => Vec::new(),
+            Some(Op::Br(t)) => scratch.push(*t),
+            Some(Op::CondBr(_, t, f)) => scratch.extend([*t, *f]),
+            Some(Op::Switch(_, d, cases)) => {
+                scratch.push(*d);
+                scratch.extend(cases.iter().map(|c| c.1));
+            }
+            _ => {}
         }
+        scratch
+    }
+
+    #[cfg(test)]
+    fn successors(&self, b: usize) -> Vec<Block> {
+        let mut edges = Vec::new();
+        self.successors_in(b, &mut edges);
+        edges
     }
 
     /// The written block order (reverse post-order from the entry block, which
@@ -1409,29 +1421,22 @@ impl Module {
         let n = self.blocks.len();
         let mut seen = vec![false; n];
         let mut post = Vec::with_capacity(n);
-        // Iterative DFS; successors pushed so that earlier-created ones are visited
-        // last, which makes the reverse post-order prefer creation order.
-        let mut stack: Vec<(usize, Vec<Block>)> = vec![(0, {
-            let mut s = self.successors(0);
-            s.sort_by_key(|b| std::cmp::Reverse(b.0));
-            s
-        })];
-        seen[0] = true;
-        while let Some((b, succ)) = stack.last_mut() {
-            match succ.pop() {
-                Some(t) => {
-                    let t = t.0 as usize;
-                    if t < n && !seen[t] {
-                        seen[t] = true;
-                        let mut s = self.successors(t);
-                        s.sort_by_key(|b| std::cmp::Reverse(b.0));
-                        stack.push((t, s));
-                    }
+        // Visit smaller block IDs first, as before. Mark on entry: an edge
+        // pushed by an ancestor can also be reached from the current subtree.
+        enum Step { Enter(usize), Leave(usize) }
+        let mut stack = vec![Step::Enter(0)];
+        let mut scratch = Vec::new();
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Enter(b) if b < n && !seen[b] => {
+                    seen[b] = true;
+                    stack.push(Step::Leave(b));
+                    let edges = self.successors_in(b, &mut scratch);
+                    edges.sort_unstable_by_key(|t| std::cmp::Reverse(t.0));
+                    stack.extend(edges.iter().map(|t| Step::Enter(t.0 as usize)));
                 }
-                None => {
-                    post.push(*b);
-                    stack.pop();
-                }
+                Step::Leave(b) => post.push(b),
+                Step::Enter(_) => {}
             }
         }
         post.reverse();
@@ -2023,6 +2028,28 @@ impl Module {
 mod tests {
     use super::*;
     use crate::gpu::dxil::{container::Stage, shader::{self, Shader}, validate};
+
+    #[test]
+    fn block_layout_orders_shared_targets_and_back_edges_once() {
+        let mut m = Module::new();
+        let head = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        let dead = m.new_block();
+        let (key, zero, one) = (m.i32c(3), m.i32c(0), m.i32c(1));
+        m.switch(key, exit, &[(zero, head), (one, exit)]);
+        m.set_block(head);
+        m.br(latch);
+        m.set_block(latch);
+        let cond = m.i1c(true);
+        m.cond_br(cond, head, exit);
+        m.set_block(exit);
+        m.ret();
+        let (order, pos) = m.block_layout();
+        assert_eq!(order, [0, head.0 as usize, latch.0 as usize, exit.0 as usize]);
+        assert_eq!(pos[dead.0 as usize], None);
+        assert_eq!(m.successors(0), [exit, head, exit]);
+    }
 
     #[test]
     fn sign_extension_does_not_intern_unrelated_integer_types() {
