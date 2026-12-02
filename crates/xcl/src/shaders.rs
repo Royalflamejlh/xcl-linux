@@ -3410,6 +3410,18 @@ pub fn cache_status(path: &Path) -> i32 {
     }
 }
 
+/// `xcl cache forms`: the form of every compute entry in this build's translated cache.
+pub fn cache_forms() -> i32 {
+    let dir = recomp::dxc::cache_dir();
+    let entries = recomp::pso::cached_forms(&dir);
+    for (key, _, form) in &entries {
+        println!("{key} {}", form.as_ref().map_or_else(|| recomp::pso::wave_form::UNKNOWN.to_string(), |f| f.text()));
+    }
+    let programs = recomp::pso::wave_form::programs(entries.iter().map(|(_, record, f)| (*record, f.as_ref())));
+    println!("{}: {} entries, {}", dir.display(), entries.len(), recomp::pso::wave_form::census(programs));
+    0
+}
+
 fn title_inputs(root: &Path) -> Result<Vec<Input>, String> {
     let mut inputs = Vec::new();
     let pack = root.join("shaders.rpf");

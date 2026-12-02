@@ -53,6 +53,10 @@ Usage:
       Run it with the run's XCL_DIRECT_DXIL / XCL_HEAP_WINDOWS: they change the keys.
   xcl cache status <game folder | file.exe>
       Compares the saved native-pipeline receipt with this build without preparing pipelines.
+  xcl cache forms
+      Lists each compute entry in this build's translated cache with the form it got (whole
+      waves or split, direct DXIL or HLSL) and why, then counts the programs by form. Run it
+      with the run's XCL_DXIL_CACHE / XCL_DIRECT_DXIL: they choose the folder.
   xcl rpf <package.rpf> [--top N] [--find NAME] [--extract NAME --out DIR]
       Lists or extracts readable inline records. Archives larger than 1 GB use a
       bounded-memory header probe; --probe requests it explicitly and --full overrides it.
@@ -94,6 +98,7 @@ fn main() {
         Some("pso-precompile") if args.len() >= 2 => xcl::shaders::pso_precompile(&PathBuf::from(&args[1]), &args[2..]),
         Some("cache") if args.get(1).map(String::as_str) == Some("status") && args.len() >= 3 =>
             xcl::shaders::cache_status(&PathBuf::from(&args[2])),
+        Some("cache") if args.get(1).map(String::as_str) == Some("forms") => xcl::shaders::cache_forms(),
         Some("rpf") if args.len() >= 2 => xcl::rpf::run(&PathBuf::from(&args[1]), &args[2..]),
         Some("--version") | Some("-V") => {
             println!("xcl {}", env!("CARGO_PKG_VERSION"));
