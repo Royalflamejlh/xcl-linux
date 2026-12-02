@@ -538,16 +538,34 @@ impl Lw {
         let x = self.or(lo, hi);
         self.sel(sz, w[0], x)
     }
-    /// `st_part`: atomically replace the bits `m` of the dword at `b` by `v`.
-    fn st_part(&mut self, b: Value, m: Value, v: Value) {
-        let nm = self.not(m);
-        self.mraw_atomic(AtomicOp::And, b, nm);
-        let vm = self.and(v, m);
-        self.mraw_atomic(AtomicOp::Or, b, vm);
+    fn with_store_window(&mut self, window: Option<RawUav>, f: &mut dyn FnMut(&mut Lw, RawUav)) {
+        if let Some(m) = window {
+            f(self, m);
+        } else {
+            self.with_mem_void(None, f);
+        }
     }
-    /// `st_bytes`: store the low `n` bytes of `r` at byte address `a` (n ≤ 16; partial
-    /// dwords through atomics so neighbours stay intact).
+    /// Atomically replace the masked bits at an aligned dword address.
+    fn st_part(&mut self, window: Option<RawUav>, b: Value, m: Value, v: Value) {
+        let nm = self.not(m);
+        let vm = self.and(v, m);
+        self.with_store_window(window, &mut |lw, buf| {
+            lw.s.raw_atomic(buf, AtomicOp::And, b, nm);
+            lw.s.raw_atomic(buf, AtomicOp::Or, b, vm);
+        });
+    }
+    /// Store the low n bytes of r (n ≤ 16). All fragments address the same window.
     fn st_bytes(&mut self, a: Value, r: [Value; 4], n: Value) -> LResult<()> {
+        if self.heap_mem.is_none() {
+            // A dynamic root-window switch clones its body into each arm. Keep those
+            // arms small by selecting the resource at the individual write.
+            return self.st_bytes_in(None, a, r, n);
+        }
+        let mut result = Ok(());
+        self.with_mem_void(None, &mut |lw, m| result = lw.st_bytes_in(Some(m), a, r, n));
+        result
+    }
+    fn st_bytes_in(&mut self, window: Option<RawUav>, a: Value, r: [Value; 4], n: Value) -> LResult<()> {
         let s = self.andc(a, 3);
         let s = self.shlc(s, 3);
         let b = self.andc(a, !3);
@@ -556,21 +574,13 @@ impl Lw {
         let nz3 = self.cmpc(Pred::Eq, n3, 0);
         let whole = self.land(sz, nz3);
         self.guarded(whole, &mut |lw| {
-            for k in 0..4u32 {
-                let has = lw.cmpc(Pred::UGt, n, k * 4);
-                let at = lw.addc(b, 4 * k);
-                let v = r[k as usize];
-                lw.guarded(has, &mut |lw| {
-                    lw.mem_st(at, v);
-                    Ok(())
-                })?;
-            }
-            Ok(())
+            lw.for_store_words(b, r, n, |lw, at, word, _| {
+                lw.with_store_window(window, &mut |lw, buf| lw.s.raw_store(buf, at, &[word]));
+                Ok(())
+            })
         })?;
         let part = self.lnot(whole);
         self.guarded(part, &mut |lw| {
-            // dword k of `r` holds bytes 4k..min(4k + 4, n); each lands at b + 4k with shift s
-            // and spills into the next dword when s + its bit width passes 32
             let one = lw.c(1);
             let all = lw.c(u32::MAX);
             let k4 = lw.c(4);
@@ -578,34 +588,75 @@ impl Lw {
             let snz = lw.cmpc(Pred::Ne, s, 0);
             let inv = lw.sub(k32, s);
             let inv = lw.andc(inv, 31);
-            for k in 0..4u32 {
-                let has = lw.cmpc(Pred::UGt, n, k * 4);
-                let rk = r[k as usize];
-                lw.guarded(has, &mut |lw| {
-                    let rem = lw.addc(n, (k * 4).wrapping_neg());
-                    let big = lw.cmpc(Pred::UGe, rem, 4);
-                    let chunk = lw.sel(big, k4, rem);
-                    let c8 = lw.shlc(chunk, 3);
-                    let c8m = lw.andc(c8, 31);
-                    let m = lw.bin(BinOp::Shl, one, c8m);
-                    let m = lw.sub(m, one);
-                    let m = lw.sel(big, all, m);
-                    let at = lw.addc(b, 4 * k);
-                    let ms = lw.bin(BinOp::Shl, m, s);
-                    let vs = lw.bin(BinOp::Shl, rk, s);
-                    lw.st_part(at, ms, vs);
-                    let top = lw.add(s, c8);
-                    let over = lw.cmpc(Pred::UGt, top, 32);
-                    let spill = lw.land(snz, over);
-                    lw.guarded(spill, &mut |lw| {
-                        let at4 = lw.addc(at, 4);
-                        let m2 = lw.bin(BinOp::LShr, m, inv);
-                        let v2 = lw.bin(BinOp::LShr, rk, inv);
-                        lw.st_part(at4, m2, v2);
-                        Ok(())
-                    })
-                })?;
+            lw.for_store_words(b, r, n, |lw, at, word, remaining| {
+                let big = lw.cmpc(Pred::UGe, remaining, 4);
+                let chunk = lw.sel(big, k4, remaining);
+                let c8 = lw.shlc(chunk, 3);
+                let c8m = lw.andc(c8, 31);
+                let m = lw.bin(BinOp::Shl, one, c8m);
+                let m = lw.sub(m, one);
+                let m = lw.sel(big, all, m);
+                let ms = lw.bin(BinOp::Shl, m, s);
+                let vs = lw.bin(BinOp::Shl, word, s);
+                lw.st_part(window, at, ms, vs);
+                let top = lw.add(s, c8);
+                let over = lw.cmpc(Pred::UGt, top, 32);
+                let spill = lw.land(snz, over);
+                lw.guarded(spill, &mut |lw| {
+                    let at4 = lw.addc(at, 4);
+                    let m2 = lw.bin(BinOp::LShr, m, inv);
+                    let v2 = lw.bin(BinOp::LShr, word, inv);
+                    lw.st_part(window, at4, m2, v2);
+                    Ok(())
+                })
+            })
+        })
+    }
+
+    /// Emit the store for each source word in order, including its spill before the next word.
+    fn for_store_words(
+        &mut self, base: Value, words: [Value; 4], n: Value,
+        mut store: impl FnMut(&mut Lw, Value, Value, Value) -> LResult<()>,
+    ) -> LResult<()> {
+        if let Some(bytes) = self.s.m.const_u64(n) {
+            for (i, word) in words.into_iter().enumerate().take(bytes.div_ceil(4) as usize) {
+                let at = self.addc(base, i as u32 * 4);
+                let remaining = self.c(bytes as u32 - i as u32 * 4);
+                store(self, at, word, remaining)?;
             }
+            return Ok(());
+        }
+        let nonempty = self.nz(n);
+        self.guarded(nonempty, &mut |lw| {
+            let max = lw.c(16);
+            let count = lw.umin(n, max);
+            let start = lw.cur();
+            let head = lw.block(Some(2));
+            let done = lw.block(Some(1));
+            lw.br(head);
+            lw.s.m.set_block(head);
+            let ty = lw.s.m.i32();
+            let queue = words.map(|v| {
+                let phi = lw.s.m.phi(ty);
+                lw.s.m.add_incoming(phi, v, start);
+                phi
+            });
+            let at = lw.s.m.phi(ty);
+            let remaining = lw.s.m.phi(ty);
+            lw.s.m.add_incoming(at, base, start);
+            lw.s.m.add_incoming(remaining, count, start);
+            store(lw, at, queue[0], remaining)?;
+            let next_at = lw.addc(at, 4);
+            let next_remaining = lw.addc(remaining, 0u32.wrapping_sub(4));
+            let more = lw.cmpc(Pred::UGt, remaining, 4);
+            let latch = lw.cur();
+            for (v, next) in queue.into_iter().zip([queue[1], queue[2], queue[3], queue[3]]) {
+                lw.s.m.add_incoming(v, next, latch);
+            }
+            lw.s.m.add_incoming(at, next_at, latch);
+            lw.s.m.add_incoming(remaining, next_remaining, latch);
+            lw.cond_br(more, head, done);
+            lw.s.m.set_block(done);
             Ok(())
         })
     }
@@ -654,9 +705,8 @@ impl Lw {
         r
     }
     /// A D16 format load's non-integer channel `s` (decoded f32 bits) of DST_SEL `sel` as f16.
-    /// UNORM / SNORM data is `code / (2^w - 1)`, rounded once to nearest as RDNA2 does: its
-    /// binary expansion repeats the w-bit code, so its first 32 bits decide the rounding (a tie
-    /// cannot happen). Other channels truncate (`f16_rtz`), as RDNA2 does, whatever the host's
+    /// UNORM / SNORM data is `code / (2^w - 1)`, rounded once to nearest as RDNA2 does.
+    /// Other channels truncate (`f16_rtz`), as RDNA2 does, whatever the host's
     /// `legacyF32ToF16` rounds to.
     fn d16_fmt(&mut self, s: Value, sel: Value, info: Value) -> Value {
         let f = self.f(s);
@@ -689,37 +739,24 @@ impl Lw {
         let y = self.fmul(a, df);
         let y = self.un(crate::gpu::dxil::ops_core::op::ROUND_NE, y);
         let y = self.ftoui(y);
-        // first 32 bits of y / dmax
-        let y64 = self.zext64(y);
-        let k32 = self.c64(32);
-        let y64 = self.bin(BinOp::Shl, y64, k32);
-        let d64 = self.zext64(dmax);
-        let p = self.bin(BinOp::UDiv, y64, d64);
-        let p = self.trunc32(p);
-        let lz = self.lzcnt(p);
-        let fourteen = self.c(14);
-        let e = self.sub(fourteen, lz);
-        // normal: 11 bits after the leading one and the round bit
-        let pn = self.bin(BinOp::Shl, p, lz);
-        let b = self.lshrc(pn, 20);
-        let half_ = self.lshrc(b, 1);
-        let rb = self.andc(b, 1);
-        let m = self.add(half_, rb);
-        let em1 = self.sub(e, one);
-        let eh = self.shlc(em1, 10);
-        let normal = self.add(eh, m);
-        // subnormal
-        let s8 = self.lshrc(p, 8);
-        let r7 = self.lshrc(p, 7);
-        let r7 = self.andc(r7, 1);
-        let sub = self.add(s8, r7);
-        let is_normal = self.cmp(Pred::SGe, e, one);
-        let h = self.sel(is_normal, normal, sub);
+        // Scale y / dmax into half-significand units, capped at the subnormal
+        // scale 2^24. For nonzero y the shift is we + 10 - floor(log2(y)).
+        // FirstbitHi(0) is -1, so the unsigned minimum also picks 24 for zero.
+        let leading = self.lzcnt(y);
+        let shift = self.add(we, leading);
+        let shift = self.addc(shift, 0u32.wrapping_sub(21));
+        let k24 = self.c(24);
+        let shift = self.umin(shift, k24);
+        let scaled = self.bin(BinOp::Shl, y, shift);
+        // dmax is odd. Adding its integer half rounds the quotient to nearest
+        // with no tie. For we <= 16 the scaled numerator fits in 27 bits.
+        let bias = self.lshrc(dmax, 1);
+        let rounded = self.add(scaled, bias);
+        let sig = self.bin(BinOp::UDiv, rounded, dmax);
+        let exp = self.sub(k24, shift);
+        let exp = self.shlc(exp, 10);
+        let h = self.add(exp, sig);
         let zero = self.c(0);
-        let y0 = self.cmpc(Pred::Eq, y, 0);
-        let h = self.sel(y0, zero, h);
-        let full = self.cmp(Pred::UGe, y, dmax);
-        let h = self.selc(full, 0x3C00, h);
         let neg = self.fcmp(Pred::FOLt, f, zf);
         let sbit = self.c(0x8000);
         let sgn = self.land(snorm, neg);
@@ -1029,11 +1066,9 @@ impl Lw {
             v
         })
     }
-    fn fmt_encode(&mut self, x: Value, info: Value, c: u32) -> Value {
+    fn fmt_encode(&mut self, x: Value, info: Value, w: Value) -> Value {
         let ty = self.lshrc(info, 3);
         let ty = self.andc(ty, 7);
-        let w = self.lshrc(info, 8 + 6 * c);
-        let w = self.andc(w, 63);
         let f = self.f(x);
         let big = self.cmpc(Pred::UGe, w, 32);
         let one = self.c(1);
@@ -1111,54 +1146,86 @@ impl Lw {
         res
     }
     fn fmt_pack(&mut self, v: [Value; 4], info: Value) -> [Value; 4] {
-        let z = self.c(0);
-        let mut r = [z; 4];
-        let n = self.andc(info, 7);
-        let mut off = self.c(0);
-        for c in 0..4u32 {
-            let active = self.cmpc(Pred::UGt, n, c);
-            let w = self.lshrc(info, 8 + 6 * c);
-            let w = self.andc(w, 63);
-            let e = self.fmt_encode(v[c as usize], info, c);
-            // put_bits(r, off, w, e)
-            let big = self.cmpc(Pred::UGe, w, 32);
-            let one = self.c(1);
-            let w31 = self.andc(w, 31);
-            let m = self.bin(BinOp::Shl, one, w31);
-            let m = self.sub(m, one);
-            let all = self.c(u32::MAX);
-            let m = self.sel(big, all, m);
-            let e = self.and(e, m);
-            let e = self.sel(active, e, z);
-            let i = self.lshrc(off, 5);
-            let s = self.andc(off, 31);
-            let lo = self.bin(BinOp::Shl, e, s);
-            let k32 = self.c(32);
-            let inv = self.sub(k32, s);
-            let inv = self.andc(inv, 31);
-            let hi = self.bin(BinOp::LShr, e, inv);
-            let snz = self.cmpc(Pred::Ne, s, 0);
-            let sw = self.add(s, w);
-            let over = self.cmpc(Pred::UGt, sw, 32);
-            let spill = self.land(snz, over);
-            let i3 = self.cmpc(Pred::ULt, i, 3);
-            let spill = self.land(spill, i3);
-            for j in 0..4u32 {
-                let at = self.cmpc(Pred::Eq, i, j);
-                let x = self.sel(at, lo, z);
-                let mut nv = self.or(r[j as usize], x);
-                if j > 0 {
-                    let at1 = self.cmpc(Pred::Eq, i, j - 1);
-                    let sp = self.land(at1, spill);
-                    let y = self.sel(sp, hi, z);
-                    nv = self.or(nv, y);
-                }
-                r[j as usize] = nv;
-            }
-            let wa = self.sel(active, w, z);
-            off = self.add(off, wa);
+        let widths = std::array::from_fn(|c| {
+            let field = self.lshrc(info, 8 + 6 * c as u32);
+            self.andc(field, 63)
+        });
+        let encoded = if self.s.m.const_u64(info).is_some() {
+            std::array::from_fn(|c| self.fmt_encode(v[c], info, widths[c]))
+        } else {
+            self.encode_dynamic_components(v, info)
+        };
+        self.pack_components(encoded, widths)
+    }
+
+    /// A runtime format needs the full numeric encoder. Rotate the four components
+    /// through one copy: after the fourth turn the queue contains encoded X, Y, Z, W.
+    fn encode_dynamic_components(&mut self, inputs: [Value; 4], info: Value) -> [Value; 4] {
+        let start = self.cur();
+        let widths = self.lshrc(info, 8);
+        let four = self.c(4);
+        let head = self.block(Some(2));
+        let done = self.block(Some(1));
+        self.br(head);
+        self.s.m.set_block(head);
+        let i32 = self.s.m.i32();
+        let queue = inputs.map(|input| {
+            let phi = self.s.m.phi(i32);
+            self.s.m.add_incoming(phi, input, start);
+            phi
+        });
+        let layout = self.s.m.phi(i32);
+        let left = self.s.m.phi(i32);
+        self.s.m.add_incoming(layout, widths, start);
+        self.s.m.add_incoming(left, four, start);
+
+        let width = self.andc(layout, 63);
+        let encoded = self.fmt_encode(queue[0], info, width);
+        let next = [queue[1], queue[2], queue[3], encoded];
+        let next_layout = self.lshrc(layout, 6);
+        let next_left = self.addc(left, u32::MAX);
+        let more = self.nz(next_left);
+        let latch = self.cur();
+        for (phi, value) in queue.into_iter().zip(next) {
+            self.s.m.add_incoming(phi, value, latch);
         }
-        r
+        self.s.m.add_incoming(layout, next_layout, latch);
+        self.s.m.add_incoming(left, next_left, latch);
+        self.cond_br(more, head, done);
+        self.s.m.set_block(done);
+        next
+    }
+
+    /// Only the low format-sized bytes are stored. The formats longer than a dword
+    /// are 16:16:16:16 or a sequence of whole dwords. All shorter ones fit word 0.
+    fn pack_components(&mut self, encoded: [Value; 4], widths: [Value; 4]) -> [Value; 4] {
+        let one = self.c(1);
+        let all = self.c(u32::MAX);
+        let masked: [Value; 4] = std::array::from_fn(|c| {
+            let width = widths[c];
+            let shift = self.andc(width, 31);
+            let limit = self.bin(BinOp::Shl, one, shift);
+            let partial = self.sub(limit, one);
+            let full = self.cmpc(Pred::Eq, width, 32);
+            let mask = self.sel(full, all, partial);
+            self.and(encoded[c], mask)
+        });
+        let pair = |lw: &mut Lw, i: usize| {
+            let shift = lw.andc(widths[i], 31);
+            let upper = lw.bin(BinOp::Shl, masked[i + 1], shift);
+            lw.or(masked[i], upper)
+        };
+        let xy = pair(self, 0);
+        let zw = pair(self, 2);
+        let xy_width = self.add(widths[0], widths[1]);
+        let shift = self.andc(xy_width, 31);
+        let upper = self.bin(BinOp::Shl, zw, shift);
+        let fits = self.cmpc(Pred::ULt, xy_width, 32);
+        let zero = self.c(0);
+        let upper = self.sel(fits, upper, zero);
+        let packed = self.or(xy, upper);
+        let dwords = self.cmpc(Pred::Eq, widths[0], 32);
+        [self.sel(dwords, masked[0], packed), self.sel(dwords, masked[1], zw), masked[2], masked[3]]
     }
 
     // ------------------------------------------------------------ d16
@@ -1200,9 +1267,7 @@ impl Lw {
 
     // ------------------------------------------------------------ SMEM
 
-    /// The descriptor and its two possible read windows are common subexpressions
-    /// across scalar loads from the same SSA descriptor. Select on the low add's
-    /// carry only after computing both safe slots (including the high-zero alias).
+    /// Select the carried window before deriving the safe slot and byte limit.
     fn scalar_flat_read(&mut self, hi: Value, carry: Value, aligned: Value, count: u32, limit: Value, coherent: bool) -> (Vec<Value>, Value) {
         let z = self.c(0);
         let uma = self.uma_base();
@@ -1211,14 +1276,10 @@ impl Lw {
         let w0 = self.sel(null_hi, z, distance);
         // hi is the low 16 bits of V# word one: hi + 1 cannot alias high zero.
         let w1 = self.addc(distance, 1);
-        let cases = [w0, w1].map(|w| {
-            let valid = self.cmpc(Pred::ULt, w, self.mems.len() as u32);
-            let slot = self.sel(valid, w, z);
-            let slot = self.addc(slot, crate::gpu::recomp::MEM_HEAP_BASE);
-            (valid, slot)
-        });
-        let [(ok0, slot0), (ok1, slot1)] = cases;
-        let slot = self.sel(carry, slot1, slot0);
+        let w = self.sel(carry, w1, w0);
+        let valid = self.cmpc(Pred::ULt, w, self.mems.len() as u32);
+        let slot = self.sel(valid, w, z);
+        let slot = self.addc(slot, crate::gpu::recomp::MEM_HEAP_BASE);
         let m = self.s.heap_raw_buffer_uav(slot, coherent);
         let mut vals = Vec::with_capacity(count as usize);
         for (at, mask) in self.dword_chunks(aligned, count) {
@@ -1227,9 +1288,7 @@ impl Lw {
         // (a load that may read the code's constant data does not come here: `code_loads`)
         // No unsigned byte offset is less than zero. A zero limit masks all
         // dwords of an invalid window with the ordinary SMEM bounds check.
-        let lim0 = self.sel(ok0, limit, z);
-        let lim1 = self.sel(ok1, limit, z);
-        (vals, self.sel(carry, lim1, lim0))
+        (vals, self.sel(valid, limit, z))
     }
 
     pub fn smem(&mut self, d: &Decoded, name: &str) -> LResult<()> {
@@ -1396,7 +1455,10 @@ impl Lw {
         let a = self.add(a, off);
         let si = self.mul(stride, index);
         let a = self.add(a, si);
-        self.buffer_window(d0, d1, &[Ea::U(soff), Ea::U(voff), Ea::K(imm_off), Ea::Mul(stride, index)], name.contains("store"));
+        // Without IDXEN the index is zero or a lane number, so its product
+        // with the 14-bit stride fits in the low dword.
+        let product = if idxen { Ea::Mul(stride, index) } else { Ea::U(si) };
+        self.buffer_window(d0, d1, &[Ea::U(soff), Ea::U(voff), Ea::K(imm_off), product], name.contains("store"));
         let act = self.act();
         let szero = self.cmpc(Pred::Eq, stride, 0);
         let idx_ok = self.cmp(Pred::ULt, index, d2);
@@ -1410,6 +1472,22 @@ impl Lw {
                 None => ok,
             };
             lw.sel(szero, ok, idx_ok)
+        };
+        let dword_bounds = |lw: &mut Lw, count: u64| -> Vec<Value> {
+            if count == 1 {
+                let bytes = lw.c(4);
+                return vec![in_range(lw, bytes)];
+            }
+            // Every dword has a positive end offset. Invalid byte offsets can
+            // therefore share a zero limit, even when the offset addition wraps.
+            let valid = lw.cmp(Pred::ULe, off, d2);
+            let valid = if let Some(nw) = off_no_wrap { lw.land(valid, nw) } else { valid };
+            let zero = lw.c(0);
+            let remaining = lw.sub(d2, off);
+            let remaining = lw.sel(valid, remaining, zero);
+            let indexed = lw.selc(idx_ok, u32::MAX, zero);
+            let limit = lw.sel(szero, remaining, indexed);
+            (1..=count).map(|i| lw.cmpc(Pred::UGe, limit, 4 * i as u32)).collect()
         };
         if let Some((n, signed, store, half)) = d16s {
             let nb = self.c(n);
@@ -1456,12 +1534,7 @@ impl Lw {
         }
         match kind {
             BufKind::Load => {
-                let oks: Vec<Value> = (0..count)
-                    .map(|i| {
-                        let b = self.c(4 * i as u32 + 4);
-                        in_range(self, b)
-                    })
-                    .collect();
+                let oks = dword_bounds(self, count);
                 self.count_in_range(oks[0]);
                 let loaded = self.mem_ld_n(Some(act), a, count as u32);
                 let z = self.c(0);
@@ -1473,12 +1546,7 @@ impl Lw {
             }
             BufKind::Store => {
                 let vals: Vec<Value> = (0..count).map(|i| self.vreg(vdata + i)).collect();
-                let oks: Vec<Value> = (0..count)
-                    .map(|i| {
-                        let b = self.c(4 * i as u32 + 4);
-                        in_range(self, b)
-                    })
-                    .collect();
+                let oks = dword_bounds(self, count);
                 for i in 0..count as usize {
                     let at = self.addc(a, 4 * i as u32);
                     let c = self.land(act, oks[i]);
@@ -2094,7 +2162,8 @@ impl Lw {
         let a = self.add(a, off);
         let si = self.mul(stride, index);
         let a = self.add(a, si);
-        self.buffer_window(d0, d1, &[Ea::U(soff), Ea::U(voff), Ea::K(imm_off), Ea::Mul(stride, index)], true);
+        let product = if idxen { Ea::Mul(stride, index) } else { Ea::U(si) };
+        self.buffer_window(d0, d1, &[Ea::U(soff), Ea::U(voff), Ea::K(imm_off), product], true);
         let a = self.andc(a, !(bytes - 1));
         let szero = self.cmpc(Pred::Eq, stride, 0);
         let e = self.addc(off, bytes);
@@ -2879,6 +2948,114 @@ mod stage_guard_tests {
 
     fn opts(wave64: bool, split: bool) -> KernelOptions {
         KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 }
+    }
+
+    #[test]
+    fn buffer_window_uses_a_wide_product_only_for_a_register_index() {
+        let mut options = opts(false, false);
+        options.mem_windows = 16 | crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT;
+        for name in ["BUFFER_LOAD_DWORD", "BUFFER_ATOMIC_ADD"] {
+            for idxen in [0, 1] {
+                let code = prog(&[(name, "ENC_MUBUF", &[("IDXEN", idxen), ("VDATA", 4), ("VADDR", 2), ("SRSRC", 3), ("SOFFSET", 128)])]);
+                let k = kernel::translate_full(&code, options).unwrap();
+                validate::validate(&k.dxil).unwrap();
+                let dis = validate::disassemble(&k.dxil).unwrap();
+                assert_eq!(dis.contains("@dx.op.binaryWithTwoOuts.i32(i32 42,"), idxen == 1, "{name} IDXEN={idxen}");
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_buffer_load_checks_the_carried_window_once() {
+        let code = prog(&[("S_BUFFER_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 24), ("SBASE", 12), ("OFFSET", 16), ("SOFFSET", 125)])]);
+        let mut options = opts(false, false);
+        options.mem_windows = 16 | crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT;
+        let k = kernel::translate_full(&code, options).unwrap();
+        validate::validate(&k.dxil).unwrap();
+        let dis = validate::disassemble(&k.dxil).unwrap();
+        assert_eq!(dis.lines().filter(|l| l.contains("icmp ult i32 ") && l.trim_end().ends_with(", 16")).count(), 1);
+    }
+
+    #[test]
+    fn multiword_buffer_accesses_share_a_byte_limit() {
+        for name in ["BUFFER_LOAD_DWORDX4", "BUFFER_STORE_DWORDX4"] {
+            let code = prog(&[(name, "ENC_MUBUF", &[("VDATA", 4), ("SRSRC", 3), ("SOFFSET", 128), ("OFFEN", 1), ("OFFSET", 12)])]);
+            let k = kernel::translate_full(&code, opts(false, false)).unwrap();
+            validate::validate(&k.dxil).unwrap();
+            let dis = validate::disassemble(&k.dxil).unwrap();
+            let bounds: Vec<_> = dis.lines().filter_map(|line| line.split_once("icmp uge i32 ").map(|(_, args)| args)).collect();
+            let limit = bounds.iter().find_map(|args| args.strip_suffix(", 16")).expect(name);
+            for bytes in [4, 8, 12] {
+                assert!(bounds.contains(&format!("{limit}, {bytes}").as_str()), "{name} {bytes}");
+            }
+        }
+    }
+
+    #[test]
+    fn variable_byte_stores_share_their_word_and_spill_instructions() {
+        use super::super::{kernel::Entry, lower::Lw};
+        let mut lw = Lw::new(&[], &Default::default(), opts(false, false), &Entry::Kernel);
+        let addr = lw.s.thread_id(0);
+        let bytes = lw.s.thread_id(1);
+        let words = [0xba98_7654, 0x1234_5678, 0x9876_5432, 0xabcd_ef01].map(|v| lw.c(v));
+        lw.st_bytes_in(Some(lw.res.unwrap()), addr, words, bytes).unwrap();
+        let dxil = lw.s.try_finish([32, 1, 1], Some(32)).unwrap();
+        validate::validate(&dxil).unwrap();
+        let dis = validate::disassemble(&dxil).unwrap();
+        assert_eq!(dis.matches("call void @dx.op.rawBufferStore.i32(").count(), 1);
+        assert_eq!(dis.matches("call i32 @dx.op.atomicBinOp.i32(").count(), 4);
+    }
+
+    #[test]
+    fn a_fragmented_store_selects_its_heap_window_once() {
+        let code = prog(&[("BUFFER_STORE_FORMAT_XYZW", "ENC_MUBUF", &[("VDATA", 4), ("SRSRC", 3), ("SOFFSET", 128)])]);
+        let mut options = opts(false, false);
+        options.mem_windows = 16 | crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT;
+        let k = kernel::translate_full(&code, options).unwrap();
+        let dis = validate::disassemble(&k.dxil).unwrap();
+        assert_eq!(dis.matches("call %dx.types.Handle @dx.op.createHandleFromHeap(").count(), 1);
+        assert!(dis.contains("call i32 @dx.op.atomicBinOp.i32("));
+    }
+
+    #[test]
+    fn a_dynamic_four_component_store_shares_its_numeric_encoder() {
+        let code = prog(&[("BUFFER_STORE_FORMAT_XYZW", "ENC_MUBUF", &[("VDATA", 4), ("SRSRC", 3), ("SOFFSET", 128)])]);
+        let k = kernel::translate_full(&code, opts(false, false)).unwrap();
+        let dis = validate::disassemble(&k.dxil).unwrap();
+        assert_eq!(dis.matches("call i32 @dx.op.legacyF32ToF16(").count(), 1);
+    }
+
+    #[test]
+    fn normalized_d16_format_load_uses_a_dword_quotient() {
+        let code = prog(&[("BUFFER_LOAD_FORMAT_D16_X", "ENC_MUBUF", &[("VDATA", 4), ("SRSRC", 3), ("SOFFSET", 128)])]);
+        let k = kernel::translate_full(&code, opts(false, false)).unwrap();
+        validate::validate(&k.dxil).unwrap();
+        let dis = validate::disassemble(&k.dxil).unwrap();
+        assert!(dis.contains("udiv i32 "));
+        assert!(!dis.contains("udiv i64 "));
+    }
+
+    #[test]
+    fn packed_components_match_the_bytes_of_every_buffer_format() {
+        use crate::gpu::recomp::emit::{buf_format_info, BUF_FORMATS};
+        let mut lw = super::Lw::new(&[], &Default::default(), opts(false, false), &kernel::Entry::Kernel);
+        let values = [0xba98_7654u32, 0x1234_5678, 0x9876_5432, 0xabcd_ef01];
+        let encoded = values.map(|v| lw.c(v));
+        for (i, name) in BUF_FORMATS.iter().enumerate() {
+            let info = buf_format_info(i);
+            let widths: [u32; 4] = std::array::from_fn(|c| (info >> (8 + 6 * c)) & 63);
+            let fields = widths.map(|w| lw.c(w));
+            let words = lw.pack_components(encoded, fields);
+            let mut expected = 0u128;
+            let mut offset = 0;
+            for (value, width) in values.into_iter().zip(widths) {
+                expected |= ((value as u128) & ((1u128 << width) - 1)) << offset;
+                offset += width;
+            }
+            let actual = words.iter().flat_map(|&v| (lw.s.m.const_u64(v).unwrap() as u32).to_le_bytes()).collect::<Vec<_>>();
+            let size = (offset / 8) as usize;
+            assert_eq!(actual[..size], expected.to_le_bytes()[..size], "{name}");
+        }
     }
 
     fn cs_iface() -> CsInterface {

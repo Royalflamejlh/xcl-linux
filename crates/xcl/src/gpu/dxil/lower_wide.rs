@@ -745,85 +745,71 @@ impl Lw {
 
     /// `f32_to_f16_rm(f, 0)`: binary32 → binary16, round to nearest even (software).
     pub fn f32_to_f16_rne(&mut self, f: Value) -> Value {
-        let z = self.c(0);
-        self.f32_to_f16_rm(f, z)
+        let x = self.bits(f);
+        let ax = self.andc(x, 0x7fff_ffff);
+        let sign = self.lshrc(x, 16);
+        let sign = self.andc(sign, 0x8000);
+
+        // At 0.5, adjacent binary32 values are one binary16 subnormal
+        // apart (2^-24). A single round-to-nearest add supplies the
+        // subnormal significand, including ties at zero and min normal.
+        let magnitude = self.f(ax);
+        let bias = self.fc(0.5);
+        let biased = self.fadd(magnitude, bias);
+        let biased = self.bits(biased);
+        let subnormal = self.addc(biased, 0u32.wrapping_sub(0x3f00_0000));
+
+        // Drop 13 significand bits. Adding half an ulp minus one, plus the
+        // retained low bit, rounds a tie to even. Rebase the exponent in
+        // the same add; a rounded significand carry reaches the exponent.
+        let retained = self.lshrc(ax, 13);
+        let odd = self.andc(retained, 1);
+        let rounded = self.addc(ax, 0xc800_0fff);
+        let rounded = self.add(rounded, odd);
+        let normal = self.lshrc(rounded, 13);
+        let small = self.cmpc(Pred::ULt, ax, 0x3880_0000);
+        let finite = self.sel(small, subnormal, normal);
+
+        let nan = self.cmpc(Pred::UGt, ax, 0x7f80_0000);
+        let payload = self.andc(retained, 0x01ff);
+        let quiet_nan = self.orc(payload, 0x7e00);
+        let infinity = self.c(0x7c00);
+        let overflow = self.sel(nan, quiet_nan, infinity);
+        let large = self.cmpc(Pred::UGe, ax, 0x4780_0000);
+        let magnitude = self.sel(large, overflow, finite);
+        self.or(sign, magnitude)
     }
 
     /// `f32_to_f16_rm`: binary32 → binary16 under MODE[3:2] `rm` (0 RNE, 1 +inf, 2 -inf, 3 RTZ).
     pub fn f32_to_f16_rm(&mut self, f: Value, rm: Value) -> Value {
+        let nearest = self.f32_to_f16_rne(f);
+        if self.s.m.const_u64(rm) == Some(0) {
+            return nearest;
+        }
+        // A directed result is the nearest result or one adjacent binary16 value.
+        // Compare unsigned magnitude bits so a flushed binary32 subnormal still
+        // rounds to the smallest half when directed away from zero.
         let x = self.bits(f);
-        let sign = self.lshrc(x, 16);
-        let sign = self.andc(sign, 0x8000);
-        let ax = self.andc(x, 0x7FFF_FFFF);
-        let isinfnan = self.cmpc(Pred::UGe, ax, 0x7F80_0000);
-        let isinf = self.cmpc(Pred::Eq, ax, 0x7F80_0000);
-        let pl = self.lshrc(ax, 13);
-        let pl = self.andc(pl, 0x1FF);
-        let nanv = self.orc(pl, 0x7E00);
-        let infnan = self.selc(isinf, 0x7C00, nanv);
-        let infnan = self.or(sign, infnan);
-        let zero = self.cmpc(Pred::Eq, ax, 0);
-        let rne = self.cmpc(Pred::Eq, rm, 0);
-        let pos = self.cmpc(Pred::Eq, sign, 0);
-        let neg = self.lnot(pos);
-        let up = self.cmpc(Pred::Eq, rm, 1);
-        let down = self.cmpc(Pred::Eq, rm, 2);
-        let dir_up = self.land(up, pos);
-        let dir_dn = self.land(down, neg);
-        let dir = self.lor(dir_up, dir_dn);
-        let away = self.lor(rne, dir);
-        let ovf = self.cmpc(Pred::UGe, ax, 0x4780_0000);
-        let k7bff = self.c(0x7BFF);
-        let ovm = self.selc(away, 0x7C00, k7bff);
-        let ovfv = self.or(sign, ovm);
-        let tiny = self.cmpc(Pred::ULt, ax, 0x3380_0000);
-        let half_t = self.cmpc(Pred::UGt, ax, 0x3300_0000);
-        let inc_t = self.sel(rne, half_t, dir);
-        let inc_t = self.u(inc_t);
-        let tinyv = self.or(sign, inc_t);
-        let normal = self.cmpc(Pred::UGe, ax, 0x3880_0000);
-        let e = self.lshrc(ax, 23);
-        let k112 = self.c(112);
-        let e = self.sub(e, k112);
-        let e = self.shlc(e, 10);
-        let mm = self.lshrc(ax, 13);
-        let mm = self.andc(mm, 0x3FF);
-        let hn = self.or(e, mm);
-        let remn = self.andc(ax, 0x1FFF);
-        let halfn = self.c(0x1000);
-        let k126 = self.c(126);
-        let ex = self.lshrc(ax, 23);
-        let sh = self.sub(k126, ex);
-        let sh = self.andc(sh, 31);
-        let sig = self.andc(ax, 0x7F_FFFF);
-        let sig = self.orc(sig, 0x80_0000);
-        let hs = self.bin(BinOp::LShr, sig, sh);
+        let ax = self.andc(x, 0x7fff_ffff);
+        let magnitude = self.andc(nearest, 0x7fff);
+        let back = self.s.f16_to_f32(magnitude);
+        let back = self.bits(back);
+        let low = self.cmp(Pred::ULt, back, ax);
+        let high = self.cmp(Pred::UGt, back, ax);
+        let negative = self.cmpc(Pred::SLt, x, 0);
         let one = self.c(1);
-        let shm = self.sub(sh, one);
-        let shm = self.andc(shm, 31);
-        let halfs = self.bin(BinOp::Shl, one, shm);
-        let full = self.bin(BinOp::Shl, one, sh);
-        let msk = self.sub(full, one);
-        let rems = self.and(sig, msk);
-        let h = self.sel(normal, hn, hs);
-        let rem = self.sel(normal, remn, rems);
-        let hb = self.sel(normal, halfn, halfs);
-        let gt = self.cmp(Pred::UGt, rem, hb);
-        let eq = self.cmp(Pred::Eq, rem, hb);
-        let odd = self.andc(h, 1);
-        let odd = self.nz(odd);
-        let tie = self.land(eq, odd);
-        let rne_inc = self.lor(gt, tie);
-        let rnz = self.nz(rem);
-        let dir_inc = self.land(rnz, dir);
-        let inc = self.sel(rne, rne_inc, dir_inc);
-        let inc = self.u(inc);
-        let r = self.add(h, inc);
-        let r = self.or(sign, r);
-        let r = self.sel(tiny, tinyv, r);
-        let r = self.sel(ovf, ovfv, r);
-        let r = self.sel(zero, sign, r);
-        self.sel(isinfnan, infnan, r)
+        let away_mode = self.selc(negative, 2, one);
+        let away = self.cmp(Pred::Eq, rm, away_mode);
+        let plus = self.u(low);
+        let minus = self.u(high);
+        let zero = self.c(0);
+        let minus = self.sub(zero, minus);
+        let step = self.sel(away, plus, minus);
+        let finite = self.cmpc(Pred::ULt, ax, 0x7f80_0000);
+        let directed = self.nz(rm);
+        let adjust = self.land(finite, directed);
+        let step = self.sel(adjust, step, zero);
+        self.add(nearest, step)
     }
 
     // ------------------------------------------------------------ 64-bit

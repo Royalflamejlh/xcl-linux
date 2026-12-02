@@ -1086,6 +1086,57 @@ fn gpu_direct_image_store_d16_sint_sign_extends() {
     assert!(t[4..].iter().all(|&v| v == 0), "only texel (0, 0) is written");
 }
 
+#[test]
+fn default_half_conversion_rounds_subnormal_units_with_one_add() {
+    let code = prog(&[("V_CVT_F16_F32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 256)], None)]);
+    let options = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let dxil = translate(&code, options).unwrap();
+    super::validate::validate(&dxil).unwrap();
+    let dis = super::validate::disassemble(&dxil).unwrap();
+    assert_eq!(dis.lines().filter(|line| line.contains(" = fadd float ") && line.ends_with(", 5.000000e-01")).count(), 1);
+    assert!(!dis.contains("legacyF32ToF16"));
+}
+
+#[test]
+fn unsigned_float_conversion_combines_nan_with_the_lower_bound() {
+    let code = prog(&[("V_CVT_U32_F32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 256)], None)]);
+    let options = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let dxil = translate(&code, options).unwrap();
+    super::validate::validate(&dxil).unwrap();
+    let dis = super::validate::disassemble(&dxil).unwrap();
+    assert!(dis.contains("fcmp ule float ") && dis.contains("fcmp oge float "));
+    assert!(!dis.contains("@dx.op.isSpecialFloat.f32(i32 8,"));
+}
+
+#[test]
+fn packed_half_rtz_corrects_only_an_ordered_overshoot() {
+    let code = prog(&[("V_CVT_PKRTZ_F16_F32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 256), ("VSRC1", 1)], None)]);
+    let options = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let dxil = translate(&code, options).unwrap();
+    super::validate::validate(&dxil).unwrap();
+    let dis = super::validate::disassemble(&dxil).unwrap();
+    assert_eq!(dis.matches("fcmp ogt float ").count(), 2);
+    assert!(!dis.contains("@dx.op.isSpecialFloat.f32(i32 8,"));
+}
+
+#[test]
+fn directed_half_conversion_compares_the_nearest_magnitude() {
+    use super::{kernel::Entry, lower::Lw, validate};
+    let options = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let mut lw = Lw::new(&[], &Default::default(), options, &Entry::Kernel);
+    let input = lw.s.thread_id(0);
+    let float = lw.f(input);
+    let mode = lw.s.thread_id(1);
+    let half = lw.f32_to_f16_rm(float, mode);
+    let offset = lw.c(0);
+    lw.s.raw_store(lw.res.unwrap(), offset, &[half]);
+    let dxil = lw.s.try_finish([32, 1, 1], Some(32)).unwrap();
+    validate::validate(&dxil).unwrap();
+    let dis = validate::disassemble(&dxil).unwrap();
+    assert_eq!(dis.lines().filter(|line| line.contains(" = fadd float ") && line.ends_with(", 5.000000e-01")).count(), 1);
+    assert_eq!(dis.matches("call float @dx.op.legacyF16ToF32").count(), 1);
+}
+
 /// Without a program-set `MODE[3:2]`, `v_cvt_f16_f32`, `v_mul_f16` and `v_pk_mul_f16`
 /// must round to nearest-even (matching RDNA2 and the HLSL path) rather than using
 /// `dx.op.legacyF32ToF16` (which rounds toward zero / flushes below the smallest f16 denormal).

@@ -17,10 +17,8 @@ pub fn rdna_float_enabled() -> bool {
 impl Lw {
     /// `cvt_u32`: NaN / ≤ 0 → 0, ≥ 2^32 → 0xFFFFFFFF.
     pub fn cvt_u32(&mut self, f: Value) -> Value {
-        let n = self.isnan(f);
         let z = self.fc(0.0);
-        let le = self.fcmp(Pred::FOLe, f, z);
-        let low = self.lor(n, le);
+        let low = self.fcmp(Pred::FULe, f, z);
         let big = self.fc(4294967296.0);
         let ge = self.fcmp(Pred::FOGe, f, big);
         let v = self.ftoui(f);
@@ -59,17 +57,12 @@ impl Lw {
     pub fn f16_rtz(&mut self, f: Value) -> Value {
         let h = self.s.f32_to_f16(f);
         let h = self.andc(h, 0xFFFF);
-        let n = self.isnan(f);
-        let nn = self.lnot(n);
-        let mag = self.andc(h, 0x7FFF);
-        let nz = self.nz(mag);
         let back = self.s.f16_to_f32(h);
         let ab = self.fabs(back);
         let af = self.fabs(f);
+        // The ordered magnitude comparison is false for NaN and for a zero half.
         let gt = self.fcmp(Pred::FOGt, ab, af);
-        let c = self.land(nn, nz);
-        let c = self.land(c, gt);
-        let one = self.u(c);
+        let one = self.u(gt);
         self.sub(h, one)
     }
 
