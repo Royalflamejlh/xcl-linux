@@ -579,7 +579,7 @@ fn console_heap_cbv_srv_uav_and_sampler_write_expected_abi_descriptors() {
             desc::xcl_image_for_view(slot7.index, fmt_r32f, ImageType::D2, 16, 16, 1, 1)
         );
 
-        // Null resource SRV zeroes the slot.
+        // Null resource SRV: a 1x1 T# of the slot's own (null) PC view, not window 0's descriptor.
         let null_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -587,7 +587,11 @@ fn console_heap_cbv_srv_uav_and_sampler_write_expected_abi_descriptors() {
             ..Default::default()
         };
         title_create_srv(hook_srv, raw_dev, null_mut(), &null_srv, vslot(6));
-        assert_eq!(console_heap::words_at(rel32(uma, vslot(6))).unwrap(), [0; 8]);
+        let slot6 = console_heap::slot(vslot(6)).unwrap();
+        assert_eq!(
+            console_heap::words_at(rel32(uma, vslot(6))).unwrap(),
+            desc::xcl_image_for_view(slot6.index, fmt_rgba8, ImageType::D2, 1, 1, 1, 1)
+        );
 
         // 3) UAV (slot 19): buffer V#, Texture2D mip-scaled T# + GPU clear, and depth null-UAV fallback.
         let (uav_heap, uav_cpu, _) = console_heap_pair(raw_dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32, 4, true);
