@@ -134,6 +134,14 @@ fn ps_skips_run_through_on_nvidia_unless_switched() {
     assert!(ps_skip_run_through_for(Some("1"), || Some(0x1002)));
 }
 
+/// `XCL_DIRECT_COMPACT_MIN` (`compact::compact_min`), for the caches' identities.
+pub fn compact_min() -> Option<usize> {
+    super::compact::compact_min()
+}
+
+#[cfg(test)]
+pub(crate) use super::compact::COMPACT_MIN_FOR_TEST;
+
 /// Non-default `XCL_DIRECT_COMPACT_NEST` and `XCL_WAVE64_IDIOMS=0` cache tag for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
     let tags = [
@@ -287,6 +295,8 @@ fn translate_entry_with(
     // a register's definition and its use): a thread with a large stack for big programs
     let code = code.to_vec();
     #[cfg(test)]
+    let compact_min = super::compact::COMPACT_MIN_FOR_TEST.with(|c| c.get());
+    #[cfg(test)]
     let no_select_fold = super::module::NO_SELECT_FOLD.with(|c| c.get());
     #[cfg(test)]
     let idioms = super::idioms::IDIOMS_IN_TEST.with(|c| c.get());
@@ -296,6 +306,8 @@ fn translate_entry_with(
         .name("xcl-dxil-translate".into())
         .stack_size(256 << 20)
         .spawn(move || {
+            #[cfg(test)]
+            super::compact::COMPACT_MIN_FOR_TEST.with(|c| c.set(compact_min));
             #[cfg(test)]
             super::module::NO_SELECT_FOLD.with(|c| c.set(no_select_fold));
             #[cfg(test)]
@@ -504,7 +516,10 @@ fn translate_on_this_thread(
         _ if !compute && !kernel => None,
         Some(false) => None,
         Some(true) => super::compact::plan(&cfg, &lw),
-        None => super::compact::automatic_plan(&cfg, &lw, compute && split),
+        None => match super::compact::compact_min() {
+            Some(min) if compute => super::compact::sized_plan(&cfg, &lw, min).or_else(|| super::compact::automatic_plan(&cfg, &lw, split)),
+            _ => super::compact::automatic_plan(&cfg, &lw, compute && split),
+        },
     };
     if let Some(p) = &plan {
         crate::xlog_info!("[SHADER] direct DXIL compact form: {} blocks of {} kinds", p.order.len(), p.rep.len());

@@ -289,6 +289,41 @@ pub fn automatic_plan(cfg: &Cfg, lw: &Lw, split_compute: bool) -> Option<Plan> {
     repeated.then_some(p)
 }
 
+/// `XCL_DIRECT_COMPACT_MIN=<instructions>` (unset: off): a compute program of at least that
+/// many reachable non-terminator instructions takes the compact form whenever it has one whose
+/// table fits (`sized_plan`), however little of it repeats. The automatic choice is about size;
+/// this one is about speed: on a big program the driver's register allocation of the plain
+/// form can spill most of the program's values (a retail title's 6,000-instruction shadow-mask
+/// program: 256 VGPRs and 18 KB of scratch a lane on RDNA4), and the compact form's blocks,
+/// each lowered on its own, need none.
+pub fn compact_min() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(v) = COMPACT_MIN_FOR_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("XCL_DIRECT_COMPACT_MIN").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `compact_min` for the translations of this test thread
+    pub(crate) static COMPACT_MIN_FOR_TEST: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The compact form of a program of at least `min` reachable instructions whose table fits
+/// (`compact_min`).
+pub fn sized_plan(cfg: &Cfg, lw: &Lw, min: usize) -> Option<Plan> {
+    if insts(cfg) < min {
+        return None;
+    }
+    plan(cfg, lw).filter(|p| p.words() <= MAX_TABLE_WORDS)
+}
+
+fn insts(cfg: &Cfg) -> usize {
+    cfg.rpo.iter().map(|&b| cfg.blocks[b].insts.len()).sum()
+}
+
 /// Reachable non-terminator instruction count threshold for trying the compact form.
 const LARGE_INSTS: usize = 10_000;
 /// Reachable basic-block count threshold for trying the compact form: branch-heavy
@@ -299,8 +334,7 @@ const LARGE_BLOCKS: usize = 2_000;
 
 /// Whether to consider compaction based on the reachable instruction and block counts.
 pub fn large(cfg: &Cfg) -> bool {
-    cfg.rpo.len() >= LARGE_BLOCKS
-        || cfg.rpo.iter().map(|&b| cfg.blocks[b].insts.len()).sum::<usize>() >= LARGE_INSTS
+    cfg.rpo.len() >= LARGE_BLOCKS || insts(cfg) >= LARGE_INSTS
 }
 
 pub const END: u32 = u32::MAX;
