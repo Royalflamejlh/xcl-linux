@@ -719,6 +719,7 @@ unsafe extern "system" fn copy_into(p: *mut c_void, dst: *mut u8, plane: u32, su
             to.copy_from_slice(std::slice::from_raw_parts(src.add(from), row));
         }
         t.chain.tile_volume(std::slice::from_raw_parts_mut(dst.add(at as usize), t.size() as usize), i, &linear);
+        crate::hle::d3d12x::title_textures::mark_hot(dst as usize + at as usize, t.size() as usize);
         return S_OK;
     }
     let mut linear = vec![0u8; row * m.height];
@@ -727,6 +728,9 @@ unsafe extern "system" fn copy_into(p: *mut c_void, dst: *mut u8, plane: u32, su
     }
     let slice = std::slice::from_raw_parts_mut(dst.add(at as usize + k * t.chain.slice_bytes), t.chain.slice_bytes);
     t.chain.tile_level(slice, i, k, &linear);
+    // (a title submits right after this: the looks take these blocks now, not once the walk
+    // finds them, which can be after that submit for a block idle longer than `hot_for`)
+    crate::hle::d3d12x::title_textures::mark_hot(slice.as_ptr() as usize, slice.len());
     S_OK
 }
 
@@ -830,6 +834,35 @@ mod tests {
                 assert_eq!(back6[row.clone()], lin[row.clone()], "6-argument form, row {y}");
                 assert_eq!(back7[row.clone()], lin[row], "7-argument form, row {y}");
             }
+            release(c);
+        }
+    }
+
+    /// CopyIntoSubresource makes the write-watch blocks it wrote hot at once, both of them when
+    /// the texture spans two: a title submits right after it, before the walk finds the pages of
+    /// a block idle longer than `hot_for` (#3382).
+    #[test]
+    fn a_subresource_copy_makes_its_blocks_hot() {
+        use crate::hle::d3d12x::title_textures::hot_block;
+        if std::env::var("XCL_WATCH_HOT").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        type Six = unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
+        const BLOCK: usize = 2 << 20;
+        let d = desc(64, 32, 1, 1, 28, 0x109);
+        let mut c: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert!(XGCreateTextureComputer(d.as_ptr(), &mut c) >= 0);
+            let size = Texture::new(&d).unwrap().size() as usize;
+            let lin = vec![0x5Au8; 64 * 4 * 32];
+            let into: Six = std::mem::transmute(*(*(c as *const *const usize)).add(8));
+            // a destination across a block boundary, in neither block's hot list
+            let mut mem = vec![0u8; 2 * BLOCK + size];
+            let dst = ((mem.as_mut_ptr() as usize + BLOCK) & !(BLOCK - 1)) - size / 2;
+            hot_block(dst, true);
+            hot_block(dst + size - 1, true);
+            assert_eq!(into(c, dst as *mut u8, 0, 0, lin.as_ptr(), 64 * 4, 0), S_OK);
+            assert!(hot_block(dst, false) && hot_block(dst + size - 1, false), "both blocks it wrote are hot");
             release(c);
         }
     }
