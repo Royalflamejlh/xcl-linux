@@ -4,6 +4,7 @@
 //! in no window, by path (`view_want::Path`), the first few of each logged where they are. Off by
 //! default: each counter is then one branch.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -50,21 +51,32 @@ const ZEROS: [AtomicU64; TRAFFIC] = [ZERO; TRAFFIC];
 static COUNTS: [[AtomicU64; TRAFFIC]; SLOTS] = [ZEROS; SLOTS];
 static OUTSIDE: [AtomicU64; PATHS] = [ZERO; PATHS];
 
-#[inline]
-pub(super) fn count(va: usize, what: Traffic, n: u64) {
-    if !enabled() {
-        return;
+fn on() -> Option<&'static Uma> {
+    if enabled() {
+        crate::gpu::uma::get()
+    } else {
+        None
     }
-    let Some(u) = crate::gpu::uma::get() else { return };
+}
+
+fn add(u: &Uma, va: usize, what: Traffic, n: u64) {
     COUNTS[u.window_of(va).unwrap_or(MAX_HEAP_WINDOWS)][what as usize].fetch_add(n, Ordering::Relaxed);
 }
 
 #[inline]
-pub(super) fn uploaded(runs: &[(usize, usize)]) {
-    if enabled() {
-        for &(a, n) in runs {
-            count(a, Traffic::Up, n as u64);
-            if let Some(u) = crate::gpu::uma::get().filter(|_| super::shader_mem::enabled()) {
+pub(super) fn count(va: usize, what: Traffic, n: u64) {
+    if let Some(u) = on() {
+        add(u, va, what, n);
+    }
+}
+
+/// The copies of a submitted upload (window address, CPU address, bytes).
+#[inline]
+pub(super) fn uploaded(copies: &[(usize, usize, usize)]) {
+    if let Some(u) = on() {
+        for &(a, _, n) in copies {
+            add(u, a, Traffic::Up, n as u64);
+            if super::shader_mem::enabled() {
                 super::shader_mem::uploaded(u, a, n);
             }
         }
@@ -73,10 +85,10 @@ pub(super) fn uploaded(runs: &[(usize, usize)]) {
 
 #[inline]
 pub(super) fn written(pages: &[usize]) {
-    if enabled() {
+    if let Some(u) = on() {
         for &p in pages {
-            count(p, Traffic::Written, 1);
-            if let Some(u) = crate::gpu::uma::get().filter(|_| super::shader_mem::enabled()) {
+            add(u, p, Traffic::Written, 1);
+            if super::shader_mem::enabled() {
                 super::shader_mem::written(u, p);
             }
         }
@@ -87,10 +99,15 @@ pub(super) fn written(pages: &[usize]) {
 /// the first `FIRST` of each path logged.
 #[inline]
 pub(super) fn given(path: Path, va: u64, len: u64) {
-    if va == 0 || !enabled() {
+    if va == 0 {
         return;
     }
-    let Some(u) = crate::gpu::uma::get() else { return };
+    if let Some(u) = on() {
+        given_in(u, path, va, len);
+    }
+}
+
+fn given_in(u: &Uma, path: Path, va: u64, len: u64) {
     if place(u, va as usize).is_some() {
         return;
     }
@@ -192,25 +209,32 @@ fn outside_line(outside: &[u64; PATHS], written: u64) -> String {
     format!("D3D12.X: outside every window: since the last line {total} addresses given to the GPU{by_path}, {written} pages written")
 }
 
-fn log(now: &Totals, before: &Totals) {
-    let Some(u) = crate::gpu::uma::get() else { return };
-    let mapped = super::sparse::mapped_by_window();
-    let gpu = super::shader_mem::take(u);
+fn lines(u: &Uma, mapped: &BTreeMap<usize, u64>, gpu: Option<&super::shader_mem::Taken>, now: &Totals, before: &Totals) -> Vec<String> {
+    let mut out = Vec::new();
     for k in 0..MAX_HEAP_WINDOWS {
         let Some(kind) = kind(u, k) else { continue };
         let (start, len) = u.window(k);
         let bytes = if u.is_committed_window(k) { len as u64 } else { mapped.get(&start).copied().unwrap_or(0) };
         let t = delta(&now.counts[k], &before.counts[k]);
-        let g = gpu.as_ref().map(|g| g.windows[k]);
+        let g = gpu.map(|g| g.windows[k]);
         if bytes != 0 || t.iter().any(|&n| n != 0) || g.is_some_and(|g| g != [0, 0]) {
             let part = g.map(super::shader_mem::gpu_part).unwrap_or_default();
-            crate::xlog_info!("{}{part}", window_line(k, kind, (start, len), bytes, t));
+            out.push(format!("{}{part}", window_line(k, kind, (start, len), bytes, t)));
         }
     }
     let outside: [u64; PATHS] = std::array::from_fn(|i| now.outside[i].wrapping_sub(before.outside[i]));
     let written = delta(&now.counts[MAX_HEAP_WINDOWS], &before.counts[MAX_HEAP_WINDOWS])[Traffic::Written as usize];
     let part = gpu.map(|g| format!("{}, {} new pages", super::shader_mem::gpu_part(g.outside), g.new_pages)).unwrap_or_default();
-    crate::xlog_info!("{}{part}", outside_line(&outside, written));
+    out.push(format!("{}{part}", outside_line(&outside, written)));
+    out
+}
+
+fn log(now: &Totals, before: &Totals) {
+    let Some(u) = crate::gpu::uma::get() else { return };
+    let gpu = super::shader_mem::take(u);
+    for line in lines(u, &super::sparse::mapped_by_window(), gpu.as_ref(), now, before) {
+        crate::xlog_info!("{line}");
+    }
 }
 
 /// Starts the lines (`XCL_WINDOW_STATS`).
@@ -264,6 +288,35 @@ mod tests {
         assert_eq!(place(&u, b + 3 * WINDOW), Some((3, "coherent")));
         assert_eq!(place(&u, b + 5 * WINDOW + 0x1000), None);
         assert!(!u.is_view(b + 5 * WINDOW + 0x1000));
+    }
+
+    #[test]
+    fn traffic_adds_to_its_window_and_addresses_in_one_are_not_outside() {
+        let u = Uma::for_runtime_windows(16 << 20, 16 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let b = u.base();
+        let before = totals();
+        add(&u, b + 0x1000, Traffic::Up, 0x3000);
+        add(&u, b + 5 * WINDOW + 0x10, Traffic::Back, 0x400);
+        add(&u, b + 5 * WINDOW + 0x10, Traffic::Filled, 1);
+        add(&u, b + 11 * WINDOW, Traffic::Written, 1);
+        add(&u, b - 0x1000, Traffic::Written, 1);
+        given_in(&u, Path::RootView, (b + 5 * WINDOW) as u64, 64);
+        given_in(&u, Path::RootView, (b + 4 * WINDOW + (16 << 20)) as u64, 64);
+        given_in(&u, Path::MeshStage, (b + 11 * WINDOW) as u64, 64);
+        let now = totals();
+        assert_eq!(delta(&now.counts[0], &before.counts[0]), [0x3000, 0, 0, 0]);
+        assert_eq!(delta(&now.counts[5], &before.counts[5]), [0, 0, 0x400, 1]);
+        assert_eq!(delta(&now.counts[MAX_HEAP_WINDOWS], &before.counts[MAX_HEAP_WINDOWS]), [0, 2, 0, 0]);
+        let mapped = BTreeMap::from([(b, 2 << 20), (b + 2 * WINDOW, 0)]);
+        assert_eq!(
+            lines(&u, &mapped, None, &now, &before),
+            [
+                window_line(0, "sparse", (b, WINDOW), 2 << 20, [0x3000, 0, 0, 0]),
+                window_line(4, "coherent", (b + 4 * WINDOW, 16 << 20), 16 << 20, [0; TRAFFIC]),
+                window_line(5, "view", (b + 5 * WINDOW, WINDOW), 0, [0, 0, 0x400, 1]),
+                "D3D12.X: outside every window: since the last line 2 addresses given to the GPU (1 root views, 1 mesh stage views), 2 pages written".to_string(),
+            ]
+        );
     }
 
     #[test]

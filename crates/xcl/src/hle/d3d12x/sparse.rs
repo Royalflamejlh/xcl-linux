@@ -4704,7 +4704,6 @@ impl State {
     /// chunk the CPU changed too.
     unsafe fn copy_back(&mut self, p: *mut u8, dst: usize, off: usize, len: usize, gen: u32, gpu_written: bool) {
         super::mem_map::sparse_read_back(dst, len);
-        super::window_stats::count(dst, super::window_stats::Traffic::Back, len as u64);
         let mut at = dst;
         let mut src_off = off;
         let end = dst + len;
@@ -4720,6 +4719,7 @@ impl State {
                     let page = std::slice::from_raw_parts_mut((here + (pg - t)) as *mut u8, PAGE);
                     let source = std::slice::from_raw_parts(p.add(src_off), step);
                     let wrote = land_page(&mut entry.sent[idx], page, at - pg, source, gpu_written);
+                    super::window_stats::count(at, super::window_stats::Traffic::Back, step as u64);
                     if wrote {
                         crate::hle::write_log::record("sparse: GPU-written bytes copied back", here + (at - t), step);
                     }
@@ -5016,7 +5016,6 @@ impl State {
             return UploadStep::Done(PreparationOutcome::Ready);
         }
         super::mem_map::sparse_uploaded(runs);
-        super::window_stats::uploaded(runs);
         if !self.uploads_ordered {
             return UploadStep::Done(PreparationOutcome::ExecutedUntracked);
         }
@@ -5210,7 +5209,7 @@ impl State {
         p: *mut u8,
         reclaim: bool,
     ) -> Result<PreparedDirtyBatch, PreparationOutcome> {
-        for (at, src, n) in staged.drain(..) {
+        for &(at, src, n) in staged.iter() {
             let mut c = at.next_multiple_of(CHUNK);
             let hi = (at + n) & !(CHUNK - 1);
             while c < hi {
@@ -5220,7 +5219,12 @@ impl State {
             }
         }
         run_copies(jobs, p);
-        self.submit_dirty_batch(batch, reclaim)
+        let done = self.submit_dirty_batch(batch, reclaim);
+        if done.is_ok() {
+            super::window_stats::uploaded(staged);
+        }
+        staged.clear();
+        done
     }
 
     /// Where the CPU bytes of window addresses `[a, a + n)` are: (CPU address of `a`, bytes from
@@ -7570,8 +7574,12 @@ impl State {
 pub(super) fn mapped_by_window() -> BTreeMap<usize, u64> {
     let g = lock_state();
     let _held = holding(Holder::Other);
+    g.as_ref().map_or_else(BTreeMap::new, |s| by_window(&s.mapped))
+}
+
+fn by_window(mapped: &FxHashMap<usize, TileEntry>) -> BTreeMap<usize, u64> {
     let mut out = BTreeMap::new();
-    for (&t, e) in g.as_ref().map(|s| &s.mapped).into_iter().flatten() {
+    for (&t, e) in mapped {
         if e.pool != LAZY {
             *out.entry(t & !(crate::gpu::uma::WINDOW - 1)).or_default() += TILE as u64;
         }
@@ -11892,6 +11900,17 @@ pub(crate) mod tests {
             *(t as *mut u64).add(i) = next(&mut x);
         }
         (t..t + TILE).step_by(PAGE).collect()
+    }
+
+    #[test]
+    fn mapped_bytes_add_up_per_window_without_lazy_tiles() {
+        let w = crate::gpu::uma::WINDOW;
+        let mut mapped = FxHashMap::default();
+        mapped.insert(5 * w, TileEntry::with_holes((0, 0), 0));
+        mapped.insert(5 * w + TILE, TileEntry::with_holes((0, 1), 0xF0));
+        mapped.insert(5 * w + 2 * TILE, TileEntry::with_holes(LAZY, 0xFFFF));
+        mapped.insert(7 * w + w - TILE, TileEntry::with_holes((1, 0), 0));
+        assert_eq!(by_window(&mapped), BTreeMap::from([(5 * w, 2 * TILE as u64), (7 * w, TILE as u64)]));
     }
 
     /// With `XCL_SPARSE_LAZY` a committed tile gets no video memory until the CPU's first bytes

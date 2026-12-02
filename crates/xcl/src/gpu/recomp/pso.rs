@@ -1885,6 +1885,9 @@ fn console_geometry_cs_with(
     compile: impl FnOnce(&[u8], super::GsInterface) -> Result<Compiled, String>,
 ) -> Result<(Compiled, super::MsInterface), String> {
     let (code, g) = super::geometry_program(vs, gs)?;
+    if windows & super::MEM_STATS != 0 {
+        crate::hle::d3d12x::shader_mem::named(crate::gpu::dxil::lower_window::program_id(&code), crate::gpu::shader::fnv64(gs));
+    }
     let record = g.record();
     let compile_one = || compile(&code, g);
     // As `console_mesh_cs_with`: in RAM (`ShaderCache`) and on disk (`translated/v2`) across all
@@ -3244,6 +3247,22 @@ mod shader_cache_tests {
         assert_eq!(compiles.load(Ordering::SeqCst), 2);
         // (the VS's length keeps the boundary between the two containers in the key)
         assert_ne!(geometry_key_blob(b"ab", b"c"), geometry_key_blob(b"a", b"bc"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_geometry_pass_is_named_by_its_gs() {
+        let (vs, gs) = synthetic_geometry_pair(2);
+        let dir = std::env::temp_dir().join(format!("xcl-geometry-named-{}", std::process::id()));
+        let cache = Mutex::new(ShaderCache::new(64 << 20));
+        let mut code = Vec::new();
+        console_geometry_cs_with(&vs, &gs, false, 1 | super::super::MEM_STATS, &dir, &cache, |c, _| {
+            code = c.to_vec();
+            Ok(compiled(0x5A))
+        })
+        .expect("geometry pass");
+        let id = crate::gpu::dxil::lower_window::program_id(&code);
+        assert_eq!(crate::hle::d3d12x::shader_mem::name_of(id), Some(crate::gpu::shader::fnv64(&gs)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

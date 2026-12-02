@@ -118,7 +118,7 @@ impl Lw {
                             hi = self.addc(hi, u32::MAX);
                         } else {
                             let borrow = self.cmpc(Pred::ULt, lo, neg_k);
-                            if has_more {
+                            if has_more || self.mem_stats {
                                 lo = self.add(lo, v);
                             }
                             let i32 = self.s.m.i32();

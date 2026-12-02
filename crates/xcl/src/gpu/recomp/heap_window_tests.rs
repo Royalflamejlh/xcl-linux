@@ -781,3 +781,32 @@ fn gpu_mem_stats_name_the_last_writers_of_a_page() {
     super::runner::run_in_arena_counted(&dxil, &st, &arena, &mut stats).unwrap();
     assert_eq!(stats[stored..stored + 4], [id, 0x11, 0x22, 0x33], "the oldest writer goes");
 }
+
+/// `MEM_STATS`: a load 16 bytes below a 64 KiB page boundary, by a negative instruction offset,
+/// counts the page below it.
+#[test]
+fn gpu_mem_stats_count_a_negative_offset_on_the_page_below() {
+    use crate::gpu::dxil::kernel::{translate, KernelOptions};
+    use crate::gpu::dxil::lower_window::STAT_FAULTS;
+
+    if !gpu_kernel_ready() {
+        return;
+    }
+    let e = |n: &str, enc: &str, f: &[(&str, u64)]| crate::gpu::rdna2::encode(n, enc, f, None).unwrap();
+    let mut code = Vec::new();
+    code.extend(e("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 4), ("ADDR", 0), ("SADDR", 0x7D), ("OFFSET", 0xFF0)]));
+    code.extend(e("S_ENDPGM", "ENC_SOPP", &[]));
+    let arena = crate::gpu::uma::Uma::with_windows(2, 1 << 20).unwrap();
+    let base_hi = (arena.window(0).0 as u64 >> 32) as u32;
+    let mut st = super::runner::KernelState::default();
+    for r in st.vgpr.iter_mut() {
+        r[0] = 0x2_0000;
+        r[1] = base_hi + 1;
+    }
+    let opt = KernelOptions { wave64: true, split: super::runner::split_wave64(), mem_windows: 2 | super::HEAP_WINDOWS | super::MEM_STATS, sampler_base: 0 };
+    let dxil = translate(&code, opt).unwrap();
+    let mut stats = Vec::new();
+    super::runner::run_in_arena_counted(&dxil, &st, &arena, &mut stats).unwrap();
+    let count = |page: u32| stats[(STAT_FAULTS + 2 * page) as usize];
+    assert_eq!((count(1 << 16 | 1), count(1 << 16 | 2)), (1, 0));
+}

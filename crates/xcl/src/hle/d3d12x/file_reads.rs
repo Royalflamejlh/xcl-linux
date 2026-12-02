@@ -38,6 +38,7 @@ pub unsafe fn returned(ok: bool, error: u32, at: *mut c_void, len: u32, got: *co
     }
     if ok {
         let got = if got.is_null() { n } else { (got.read_unaligned() as usize).min(n) };
+        crate::hle::write_log::record("ReadFile", a, got);
         super::title_textures::note_known_write(a, got);
     } else if error == ERROR_IO_PENDING && !overlapped.is_null() {
         PENDING.lock().unwrap().push(Pending { overlapped: overlapped as usize, at: a, len: n, since: Instant::now() });
@@ -56,6 +57,7 @@ pub unsafe fn take_finished() {
         if pending && p.since.elapsed() < GIVE_UP {
             return true;
         }
+        crate::hle::write_log::record("ReadFile (overlapped)", p.at, p.len);
         super::title_textures::note_known_write(p.at, p.len);
         false
     });
@@ -92,6 +94,8 @@ mod tests {
             assert_eq!(known(), vec![(at, 0x300), (at + 0x4000, 0x2000)], "done (the refused one is not)");
             take_finished();
             assert_eq!(known().len(), 2, "once");
+            let reads: Vec<_> = crate::hle::write_log::overlapping(at, 0x1_0000).into_iter().filter(|w| w.why.starts_with("ReadFile")).map(|w| (w.start, w.len, w.why)).collect();
+            assert_eq!(reads, [(at + 0x4000, 0x2000, "ReadFile (overlapped)"), (at, 0x300, "ReadFile")]);
             super::super::title_textures::forget_known_in(at, 0x1_0000);
             u.free(at);
         }

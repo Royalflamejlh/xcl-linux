@@ -105,13 +105,21 @@ pub(super) fn uploaded(u: &Uma, va: usize, n: usize) {
     }
 }
 
-/// The title's allocations of 64 KiB or more: base → (bytes, route), as `XCL_TRACE_MEM` names them.
+/// The title's allocations of 64 KiB or more in the windows: base → (bytes, route), as
+/// `XCL_TRACE_MEM` names them.
 static ALLOCATIONS: Mutex<BTreeMap<usize, (usize, &'static str)>> = Mutex::new(BTreeMap::new());
 
 /// kernelx gave the title `[at, at + bytes)` by `route` (`kernelx::trace_mem`).
 pub fn allocated(route: &'static str, at: usize, bytes: usize) {
-    if at != 0 && enabled() {
+    if enabled() && crate::gpu::uma::existing().is_some_and(|u| page_of(u, at).is_some()) {
         ALLOCATIONS.lock().unwrap().insert(at, (bytes, route));
+    }
+}
+
+/// The title released the allocation at `at`.
+pub fn freed(at: usize) {
+    if enabled() {
+        ALLOCATIONS.lock().unwrap().remove(&at);
     }
 }
 
@@ -121,6 +129,11 @@ static NAMES: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
 /// The program `id` (`program_id`) is one of the shader `[SHADER]` `hash` names.
 pub fn named(id: u32, hash: u64) {
     NAMES.lock().unwrap().insert(id, hash);
+}
+
+#[cfg(test)]
+pub fn name_of(id: u32) -> Option<u64> {
+    NAMES.lock().unwrap().get(&id).copied()
 }
 
 /// What the counts were at the line before and the totals since the start, per window page
@@ -209,7 +222,8 @@ pub(super) fn take(u: &Uma) -> Option<Taken> {
     }
     drop(names);
     s.lines += 1;
-    write_table(u, &s.total, s.lines);
+    let table = table(u, &s.total, &ALLOCATIONS.lock().unwrap());
+    write_table(&table, s.lines);
     Some(t)
 }
 
@@ -218,7 +232,7 @@ pub(super) fn take(u: &Uma) -> Option<Taken> {
 /// console lane 0 only.
 pub fn writers(va: usize, len: usize) -> Vec<String> {
     let at = AT.load(Ordering::Acquire) as *const u32;
-    let Some(u) = crate::gpu::uma::get().filter(|_| !at.is_null()) else { return Vec::new() };
+    let Some(u) = crate::gpu::uma::existing().filter(|_| !at.is_null()) else { return Vec::new() };
     // (from the crash report: a lock held by the thread that faulted is left alone)
     let names = NAMES.try_lock().ok();
     let seen = SEEN.try_lock().ok();
@@ -279,7 +293,7 @@ pub(super) fn suggest(kind: &str, gpu: u64, written: u64, up: u64) -> &'static s
 
 /// A row of the table: (gpu reads, gpu writes, cpu pages written, bytes uploaded) of window
 /// pages `pages`.
-fn sums(total: &[u64], pages: std::ops::Range<usize>) -> [u64; 4] {
+fn sums(total: &[u64], pages: impl Iterator<Item = usize>) -> [u64; 4] {
     let cpu = cpu_counts();
     let mut r = [0u64; 4];
     for p in pages {
@@ -304,14 +318,17 @@ fn plain_row(base: usize, bytes: usize, route: &str, window: &str, kind: &str, s
     format!("{base:#x}\t{bytes}\t{route}\t{window}\t{kind}\t{}\t{}\t{}\t{}\t{suggestion}\n", s[0], s[1], s[2], s[3] >> 10)
 }
 
-fn write_table(u: &Uma, total: &[u64], n: u32) {
-    let Some(dir) = crate::state::boot().map(|b| b.logs_dir()) else { return };
+/// The table: a row per allocation with counts (a page in two, as a commit in a reservation,
+/// counted in the first by address), per window for the pages none holds, and for what lies
+/// outside every window, the most accessed first.
+fn table(u: &Uma, total: &[u64], allocations: &BTreeMap<usize, (usize, &'static str)>) -> String {
     let mut rows: Vec<(u64, String)> = Vec::new();
     let mut held = vec![false; STAT_PAGES as usize];
-    for (&base, &(bytes, route)) in ALLOCATIONS.lock().unwrap().iter() {
+    for (&base, &(bytes, route)) in allocations {
         let (Some(first), Some(last)) = (page_of(u, base), page_of(u, base + bytes - 1)) else { continue };
-        held[first..=last].iter_mut().for_each(|h| *h = true);
-        let s = sums(total, first..last + 1);
+        let own: Vec<usize> = (first..=last).filter(|&p| !held[p]).collect();
+        own.iter().for_each(|&p| held[p] = true);
+        let s = sums(total, own.into_iter());
         if s.iter().any(|&x| x != 0) {
             let k = first >> 16;
             let kind = super::window_stats::kind(u, k).unwrap_or("none");
@@ -319,13 +336,7 @@ fn write_table(u: &Uma, total: &[u64], n: u32) {
         }
     }
     for k in 0..MAX_HEAP_WINDOWS {
-        let mut s = [0u64; 4];
-        for p in (k << 16)..((k + 1) << 16) {
-            if !held[p] {
-                let r = sums(total, p..p + 1);
-                s.iter_mut().zip(r).for_each(|(a, b)| *a += b);
-            }
-        }
+        let s = sums(total, ((k << 16)..((k + 1) << 16)).filter(|&p| !held[p]));
         if s.iter().any(|&x| x != 0) {
             let kind = super::window_stats::kind(u, k).unwrap_or("none");
             rows.push((s[0] + s[1], unheld_row(u.window(k).0, k, kind, s)));
@@ -339,15 +350,23 @@ fn write_table(u: &Uma, total: &[u64], n: u32) {
     for (_, r) in rows {
         out.push_str(&r);
     }
+    out
+}
+
+fn write_table(table: &str, n: u32) {
+    let Some(dir) = crate::state::boot().map(|b| b.logs_dir()) else { return };
     let path = dir.join(format!("placement_{n}.tsv"));
-    if let Err(e) = std::fs::write(&path, out) {
+    if let Err(e) = std::fs::write(&path, table) {
         crate::xlog_warn!("XCL_SHADER_MEM_STATS: {}: {e}", path.display());
     }
 }
 
 /// The run ends: a last line's worth of counts in a table (`report::write_final`).
 pub fn end() {
-    if let Some(u) = crate::gpu::uma::get() {
+    if !enabled() {
+        return;
+    }
+    if let Some(u) = crate::gpu::uma::existing() {
         let _ = take(u);
     }
 }
@@ -395,6 +414,28 @@ mod tests {
     }
 
     #[test]
+    fn a_page_held_by_two_allocations_is_counted_in_the_first() {
+        let u = Uma::for_runtime_windows(16 << 20, 512 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let r = u.base() + WINDOW;
+        let mut total = vec![0u64; 2 * (STAT_PAGES as usize + 1)];
+        total[2 * (1 << 16 | 1)] = 500;
+        total[2 * (1 << 16 | 8) + 1] = 7;
+        let allocations = BTreeMap::from([(r, (0x4_0000, "reserve")), (r + 0x1_0000, (0x1_0000, "commit"))]);
+        let t = table(&u, &total, &allocations);
+        let other_tests = |l: &&str| l.split('\t').nth(3) != Some("7");
+        assert_eq!(
+            t.split_inclusive('\n').filter(other_tests).collect::<String>(),
+            [
+                "base\tbytes\troute\twindow\tkind\tgpu_reads\tgpu_writes\tcpu_pages_written\tupload_kb\tsuggestion\n".to_string(),
+                row(r, 0x4_0000, "reserve", "1", "sparse", [500, 0, 0, 0]),
+                unheld_row(r, 1, "sparse", [0, 7, 0, 0]),
+                row(0, 0, "(outside every window)", "-", "none", [0; 4]),
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
     fn the_suggestion_weighs_what_would_cross_pcie() {
         assert_eq!(suggest("coherent", 10_000, 10, 0), "video memory");
         assert_eq!(suggest("coherent", 10_000, 1_000, 0), "");
@@ -406,6 +447,10 @@ mod tests {
             row(0x50_0000_0000, 0x10_0000, "VirtualAlloc (graphics, coherent window)", "4", "coherent", [900, 100, 2, 8192]),
             "0x5000000000\t1048576\tVirtualAlloc (graphics, coherent window)\t4\tcoherent\t900\t100\t2\t8\tvideo memory\n"
         );
+    }
+
+    #[test]
+    fn a_page_outside_is_logged_where_it_lies() {
         assert_eq!(
             fault_line(0x1_0000, "no memory committed", 0x1a2b_3c4d, Some(0x0123_4567_89ab_cdef), 40),
             "D3D12.X: XCL_SHADER_MEM_STATS: a shader reached the 64 KiB page at 0x10000, in no memory window: no memory committed; by GPU program 1a2b3c4d (shader 0123456789abcdef) by frame 40"
