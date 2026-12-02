@@ -383,6 +383,11 @@ fn async_graphics_pso_registers_real_pso_and_cleans_up_on_drop() {
 
     drop(real_pso);
     drop(pso);
+    // the real pipeline goes on the late-release thread, once the queues are past it
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while real::is_translated_graphics(real_raw) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
     assert!(!real::is_translated_graphics(real_raw));
     assert_eq!(pso_async::resolve(standin_raw), standin_raw);
 }
