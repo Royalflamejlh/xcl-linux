@@ -4447,9 +4447,9 @@ fn gpu_ps_image_sample_offset_sampler_bias() {
     assert_two_mip_sample_with("sample_b_o", &sample_b_o(1.0 / 16.0), false, 1.0 / 16.0, &|u| texel_moved(1, u), w2, 0);
 }
 
-/// Comparison samples with a bias or gradients are SampleCmp in a PS (the pixel's own LOD, 0
-/// here: SM 6.6 has no comparison sample that takes either) and SampleCmpLevelZero in a VS;
-/// their offset moves by the mip that sample reads, not by the bias' or the gradients' (1).
+/// Comparison samples with gradients are SampleCmp in a PS (the pixel's own LOD, 0 here), with a
+/// bias SampleCmp on the pixel's footprint scaled by it (#349, mip 1 here), and SampleCmpLevelZero
+/// in a VS; their offset moves by the mip that sample reads, not by the gradients' (1).
 #[test]
 fn gpu_image_sample_c_b_d_offset_moves_by_the_mip_read() {
     if !gpu_ready() {
