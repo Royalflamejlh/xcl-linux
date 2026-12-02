@@ -481,6 +481,11 @@ pub(super) fn uma_dxgi_bytes_for(device: usize) -> (u64, u64) {
     if dev == device && device != 0 { (non_local, local) } else { (0, 0) }
 }
 
+/// The device the UMA windows were opened on (`uma_window_va` is its address), 0: none.
+pub(super) fn uma_device() -> usize {
+    UMA_DXGI_BYTES.lock().map_or(0, |g| g.0)
+}
+
 fn uma_heap_for(k: usize, offset: usize, len: usize) -> Option<(usize, usize)> {
     let g = UMA_HEAPS.lock().unwrap();
     let segs = g.get(k)?;
