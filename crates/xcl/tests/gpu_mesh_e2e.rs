@@ -167,6 +167,11 @@ fn resolve_two_pass(pso: &ID3D12PipelineState, before: (u64, u64), kind: &str, e
 fn assert_drop_frees_two_pass(raw: usize, tp: Arc<real::TwoPassPso>, resolved: ID3D12PipelineState, pso: ID3D12PipelineState) {
     let count = real::two_pass_count();
     drop((tp, resolved, pso));
+    // the real pipeline, which holds the entry, goes on the late-release thread once the queues are past it
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while real::two_pass_count() >= count && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
     assert_eq!(real::two_pass_count(), count - 1, "dropping PSO must free its two-pass entry");
     assert_eq!(pso_async::resolve(raw), raw);
     assert!(real::two_pass_of(raw).is_none());
