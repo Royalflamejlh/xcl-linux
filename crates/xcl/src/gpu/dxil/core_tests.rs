@@ -159,41 +159,54 @@ fn split_lds_reads_meet_after_writes() {
         let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
         let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
         let d = super::validate::disassemble(&super::kernel::translate_compute(&prog(list), o, &cs).unwrap_or_else(|e| panic!("{threads} threads: {e}")).dxil).unwrap();
-        let total = d.matches("atomicrmw").count();
-        let calls = d.matches("call i32 @xcl.spin.wait(").count();
-        if calls == 0 { return total; }
-        let mut exchanges = d.lines().filter_map(|l| l.split_once("call i32 @xcl.spin.wait("))
-            .map(|(_, args)| args.split_once(", ").unwrap())
-            .map(|(own, rest)| (own, rest.split_once(", ").unwrap().0));
-        let counters = exchanges.next().unwrap();
-        assert!(exchanges.all(|args| args == counters), "every exchange uses the same arrival counters");
-        let body = d.split_once("define internal i32 @xcl.spin.wait(").unwrap().1.split_once("\n}").unwrap().0;
-        assert_eq!(body.matches("atomicrmw add ").count(), 2);
-        assert_eq!(body.matches("cmpxchg ").count(), 1);
-        // The no-partner edge skips both fences. Participating lanes reconverge
-        // at the broadcast after the leader finishes polling.
-        let bypass = body.lines().find(|l| l.trim_start().starts_with("br i1 ")).unwrap();
-        let exit = bypass.rsplit_once("label %").unwrap().1.trim();
-        let (sync, joined) = body.split_once(&format!("<label>:{exit} ")).unwrap();
-        let skipped = sync.lines().find(|l| l.contains(" = select i1 ") && l.ends_with(", i32 0, i32 %4")).unwrap();
-        let skipped = skipped.trim().split_once(" = ").unwrap().0;
-        assert!(joined.lines().nth(1).unwrap().contains(&format!("phi i32 [ {skipped},")));
-        let (before, after) = sync.split_once("call i32 @dx.op.waveReadLaneFirst.i32(").unwrap();
-        assert_eq!(before.matches("call void @dx.op.barrier(i32 80, i32 8)").count(), 1);
-        assert_eq!(after.matches("call void @dx.op.barrier(i32 80, i32 8)").count(), 1);
-        let elected = before.lines().find(|l| l.contains(" = call i1 @dx.op.waveIsFirstLane(")).unwrap();
-        let predicate = elected.trim().split_once(" = ").unwrap().0;
-        let branch = before.lines().find(|l| l.trim_start().starts_with(&format!("br i1 {predicate},"))).unwrap();
-        let done = branch.rsplit_once("label %").unwrap().1.trim();
-        let (_, broadcast) = before.split_once(&format!("<label>:{done} ")).unwrap();
-        assert!(broadcast.lines().nth(1).unwrap().contains("phi i32 [ 1,"));
-        total - 2 + 2 * calls
+        assert!(!d.contains("@xcl.spin.wait") && !d.contains("define internal"), "helper left as a function");
+        d.matches("atomicrmw").count()
     };
     for threads in [64, 128] {
         assert_eq!(atomics(threads, &[write, read]), atomics(threads, &[write]) + 2, "{threads} threads");
         assert_eq!(atomics(threads, &[write, read, write]), atomics(threads, &[write]) + 4, "{threads} threads");
     }
     assert_eq!(atomics(32, &[write, read]), atomics(32, &[write]), "32 threads: no partner half");
+}
+
+/// The split-wave rendezvous and the safe group barrier are written into the entry, not as
+/// internal functions taking groupshared pointers: vkd3d-proton's dxil-spirv cannot type a
+/// pointer parameter and ends the process (`std::terminate`) building such a compute PSO. Also
+/// with the rendezvous inside a loop, where the cut block's successors have phis from it.
+#[test]
+fn split_compute_rendezvous_and_barriers_have_no_helper_functions() {
+    use crate::gpu::recomp::CsInterface;
+    type Inst<'a> = (&'a str, &'a str, &'a [(&'a str, u64)], Option<u32>);
+    let write: Inst = ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)], None);
+    let read: Inst = ("DS_READ_B32", "ENC_DS", &[("VDST", 2), ("ADDR", 1)], None);
+    let barrier: Inst = ("S_BARRIER", "ENC_SOPP", &[], None);
+    let mut l: Vec<Inst> = vec![("S_MOV_B32", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 131)], None)];
+    let body = [write, barrier, read, write];
+    l.extend_from_slice(&body);
+    // back to the loop's first instruction: the DS instructions are 2 words each, S_BARRIER 1
+    let back = 0x1_0000 - (2 * 3 + 1 + 3);
+    l.extend_from_slice(&[
+        ("S_SUB_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 129)], None),
+        ("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)], None),
+    ]);
+    let mut code = prog(&l);
+    code.truncate(code.len() - 4);
+    code.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back)], None).unwrap());
+    code.extend(encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap());
+    code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    for threads in [64, 256] {
+        let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
+        let k = super::kernel::translate_compute(&code, o, &cs).unwrap_or_else(|e| panic!("{threads} threads: {e}"));
+        let Ok(d) = super::validate::disassemble(&k.dxil) else {
+            crate::gpu::recomp::runner::skip_test("no DXC");
+            return;
+        };
+        super::validate::validate(&k.dxil).unwrap_or_else(|e| panic!("{threads} threads: {e}\n{d}"));
+        assert_eq!(d.matches("define ").count(), 1, "{threads} threads: one function, the entry:\n{d}");
+        assert!(!d.contains("@xcl.spin.wait") && !d.contains("@xcl.barrier.arrive"), "{threads} threads:\n{d}");
+        assert!(d.contains("cmpxchg "), "{threads} threads: the exchange's or barrier's loop is there:\n{d}");
+    }
 }
 
 #[test]
