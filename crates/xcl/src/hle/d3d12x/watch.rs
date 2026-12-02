@@ -555,8 +555,20 @@ mod tests {
         assert_eq!(watch_step(Stall::default(), 6100, Some((2600, 2, 9)), 2000), (Stall { since: 3500, said: 6100 }, Say::Stalled(2600, 2, 9)));
     }
 
+    /// Every slot went to an earlier thread of the test process (slots are not given back).
+    fn no_slot_left() -> bool {
+        let none = NEXT_SLOT.load(Ordering::Relaxed) >= SLOTS;
+        if none {
+            crate::gpu::recomp::runner::skip_test("all driver-call slots went to earlier threads of this process");
+        }
+        none
+    }
+
     #[test]
     fn a_held_submit_goes_on_when_the_hold_ends_and_at_once_inside_a_timed_call() {
+        if no_slot_left() {
+            return;
+        }
         // (holds of their own: other tests' submits are not held)
         static HELD: AtomicBool = AtomicBool::new(true);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -605,6 +617,9 @@ mod tests {
 
     #[test]
     fn a_thread_in_the_driver_is_seen_until_it_returns() {
+        if no_slot_left() {
+            return;
+        }
         // (its own thread: the slot is the thread's)
         std::thread::spawn(|| {
             let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
