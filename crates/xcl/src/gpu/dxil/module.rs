@@ -729,14 +729,21 @@ impl Module {
     /// Runs on the finished module, after optimisation and dispatch-chain planning, which count
     /// on a rendezvous being one indivisible call.
     pub(super) fn inline_helpers(&mut self) {
-        loop {
-            let site = self.blocks.iter().enumerate().find_map(|(b, list)| {
-                list.iter().position(|&i| matches!(&self.insts[i as usize].op,
-                    Op::Call(f, _) if self.funcs[*f as usize].helper_body.is_some())).map(|k| (b, k))
-            });
-            let Some((b, k)) = site else { break };
-            self.inline_call(b, k);
+        // One pass over the blocks: a call cuts its block, and the rest of it (the new tail block,
+        // appended) is scanned when the pass reaches it. The calls' results are replaced at the
+        // end, in one walk (a later call may take an earlier one's result as an argument).
+        let mut results = HashMap::new();
+        let mut b = 0;
+        while b < self.blocks.len() {
+            let site = self.blocks[b].iter().position(|&i| matches!(&self.insts[i as usize].op,
+                Op::Call(f, _) if self.funcs[*f as usize].helper_body.is_some()));
+            if let Some(k) = site {
+                let (call, result) = self.inline_call(b, k);
+                results.insert(Value::Inst(call), result);
+            }
+            b += 1;
         }
+        self.replace_uses(&results);
         for f in &mut self.funcs {
             f.helper_body = None;
         }
@@ -744,7 +751,8 @@ impl Module {
 
     /// Inlines the helper call at `self.blocks[b][k]`: the block is cut there, the helper's
     /// blocks follow it, and the rest of the block goes on after the helper's last block.
-    fn inline_call(&mut self, b: usize, k: usize) {
+    /// Returns the call and the value that replaces its result.
+    fn inline_call(&mut self, b: usize, k: usize) -> (u32, Value) {
         let call = self.blocks[b][k];
         let Op::Call(f, args) = self.insts[call as usize].op.clone() else { unreachable!() };
         let body = (**self.funcs[f as usize].helper_body.as_ref().unwrap()).clone();
@@ -818,7 +826,7 @@ impl Module {
                 inc.iter_mut().filter(|p| p.1 == Block(b as u32)).for_each(|p| p.1 = tail);
             }
         }
-        self.replace_uses(&HashMap::from([(Value::Inst(call), map(body.result))]));
+        (call, map(body.result))
     }
 
     pub fn func_value(&self, f: u32) -> Value {
@@ -2151,6 +2159,92 @@ impl Module {
 mod tests {
     use super::*;
     use crate::gpu::dxil::{container::Stage, shader::{self, Shader}, validate};
+
+    /// The split-wave rendezvous, once written into its caller (`inline_helpers`), keeps the shape
+    /// dxil-spirv and NVIDIA's compiler need: one loop with one back edge and one exit, every
+    /// atomic behind the first-lane branch, both group-shared fences on the participating path
+    /// only (the no-partner edge skips them), and no helper call or function left.
+    #[test]
+    fn inlined_rendezvous_is_one_loop_with_one_exit_and_first_lane_atomics() {
+        let mut m = Module::new();
+        m.define_entry("main");
+        let word = m.i32();
+        let own = m.global("own", word, 3, None, false, 4);
+        let other = m.global("other", word, 3, None, false, 4);
+        let epoch = m.i32c(1);
+        let partners = m.i32c(32);
+        let prior = m.i32c(0);
+        let status = m.spin_wait(own, other, epoch, partners, prior);
+        m.store(own, status, 4);
+        m.ret();
+        m.inline_helpers();
+        let (order, pos) = m.block_layout();
+        let op = |m: &Module, i: u32| m.insts[i as usize].op.clone();
+        let calls = |m: &Module, name: &str| -> Vec<(usize, u32)> {
+            order.iter().flat_map(|&b| m.blocks[b].iter().map(move |&i| (b, i)))
+                .filter(|&(_, i)| matches!(op(m, i), Op::Call(f, _) if m.funcs[f as usize].name == name)).collect()
+        };
+        assert!(calls(&m, SPIN_WAIT).is_empty(), "the rendezvous is still a call");
+        assert!(m.funcs.iter().all(|f| f.helper_body.is_none()));
+
+        // one back edge (to a block holding the poll counter's phi) and one edge out of the loop
+        let back: Vec<(usize, usize)> = order.iter()
+            .flat_map(|&u| m.successors(u).into_iter().map(move |v| (u, v.0 as usize)))
+            .filter(|&(u, v)| pos[v].unwrap() <= pos[u].unwrap()).collect();
+        assert_eq!(back.len(), 1, "one back edge: {back:?}");
+        let (latch, header) = back[0];
+        assert!(matches!(op(&m, m.blocks[header][0]), Op::Phi(_)), "the loop header starts with the poll counter");
+        // the loop: the header and every block that reaches the latch without passing the header
+        let mut body = vec![header, latch];
+        let mut work = vec![latch];
+        while let Some(x) = work.pop() {
+            for &p in &order {
+                if x != header && m.successors(p).contains(&Block(x as u32)) && !body.contains(&p) {
+                    body.push(p);
+                    work.push(p);
+                }
+            }
+        }
+        let exits: Vec<(usize, usize)> = body.iter()
+            .flat_map(|&u| m.successors(u).into_iter().map(move |v| (u, v.0 as usize)))
+            .filter(|(_, v)| !body.contains(v)).collect();
+        assert_eq!(exits.len(), 1, "one way out of the polling loop: {exits:?}");
+
+        // every atomic sits in a block entered only from a branch on the first lane
+        let first = calls(&m, "dx.op.waveIsFirstLane");
+        assert_eq!(first.len(), 1);
+        let first = Value::Inst(first[0].1);
+        let preds = |b: usize| -> Vec<usize> { order.iter().copied().filter(|&p| m.successors(p).contains(&Block(b as u32))).collect() };
+        let mut atomics = 0;
+        for &b in &order {
+            for &i in &m.blocks[b] {
+                if !matches!(op(&m, i), Op::AtomicRmw(..) | Op::CmpXchg(..)) {
+                    continue;
+                }
+                atomics += 1;
+                let p = preds(b);
+                assert_eq!(p.len(), 1, "atomic block {b}: one predecessor");
+                let term = *m.blocks[p[0]].last().unwrap();
+                assert!(matches!(op(&m, term), Op::CondBr(c, t, _) if t.0 as usize == b && (c == first || {
+                    // (the timeout CAS: first lane and out of budget)
+                    matches!(c, Value::Inst(ci) if matches!(op(&m, ci), Op::Bin(BinOp::And, _, f, _) if f == first))
+                })), "atomic block {b} is not behind the first-lane branch");
+            }
+        }
+        assert_eq!(atomics, 3, "the arrival add, the poll and the timeout CAS");
+
+        // two fences, on the participating path only; the no-partner edge goes around both
+        let fences = calls(&m, "dx.op.barrier");
+        assert_eq!(fences.len(), 2);
+        let entry_fence = fences.iter().map(|&(b, _)| b).min_by_key(|&b| pos[b]).unwrap();
+        let p = preds(entry_fence);
+        assert_eq!(p.len(), 1);
+        let Op::CondBr(_, t, skip) = op(&m, *m.blocks[p[0]].last().unwrap()) else { panic!("participation is a branch") };
+        assert_eq!(t.0 as usize, entry_fence);
+        let skip = skip.0 as usize;
+        assert!(!fences.iter().any(|&(b, _)| b == skip), "the no-partner edge passes no fence");
+        assert!(matches!(op(&m, m.blocks[skip][0]), Op::Phi(_)), "it joins the participating path at the end");
+    }
 
     #[test]
     fn sign_extension_does_not_intern_unrelated_integer_types() {

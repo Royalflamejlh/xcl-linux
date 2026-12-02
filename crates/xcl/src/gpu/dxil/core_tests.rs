@@ -160,6 +160,25 @@ fn split_lds_reads_meet_after_writes() {
         let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
         let d = super::validate::disassemble(&super::kernel::translate_compute(&prog(list), o, &cs).unwrap_or_else(|e| panic!("{threads} threads: {e}")).dxil).unwrap();
         assert!(!d.contains("@xcl.spin.wait") && !d.contains("define internal"), "helper left as a function");
+        // Each rendezvous, written into the entry: the first lane adds the arrival to its own
+        // counter, polls the partner's (`add 0`) and, past the budget, marks it with a CAS; every
+        // exchange uses the same two counters; a group-shared fence before and after each.
+        let exchanges = d.matches("cmpxchg ").count();
+        if exchanges > 0 {
+            let adds: Vec<(&str, &str)> = d.lines().filter_map(|l| l.split_once("atomicrmw add i32 addrspace(3)* "))
+                .map(|(_, rest)| rest.split(" seq_cst").next().unwrap().rsplit_once(", i32 ").unwrap()).collect();
+            let polls: Vec<&str> = adds.iter().filter(|a| a.1 == "0").map(|a| a.0).collect();
+            assert_eq!(polls.len(), exchanges, "one poll per exchange:\n{d}");
+            assert!(polls.iter().all(|p| *p == polls[0]), "every exchange polls the same counter:\n{d}");
+            let marks: Vec<&str> = d.lines().filter_map(|l| l.split_once("cmpxchg i32 addrspace(3)* "))
+                .map(|(_, rest)| rest.rsplitn(3, ", i32 ").last().unwrap()).collect();
+            assert!(marks.iter().all(|p| *p == polls[0]), "the timeout CAS marks the polled counter:\n{d}");
+            let signals: Vec<&str> = adds.iter().filter(|a| a.1 != "0" && a.0 != polls[0]).map(|a| a.0).collect();
+            let own = signals.iter().max_by_key(|p| signals.iter().filter(|q| q == p).count()).copied();
+            assert_eq!(signals.iter().filter(|p| Some(**p) == own).count(), exchanges, "one arrival per exchange on one counter:\n{d}");
+            assert!(d.matches("call void @dx.op.barrier(i32 80, i32 8)").count() >= 2 * exchanges, "a fence before and after each:\n{d}");
+            assert!(d.matches("@dx.op.waveIsFirstLane(").count() >= exchanges, "a first lane elected per exchange:\n{d}");
+        }
         d.matches("atomicrmw").count()
     };
     for threads in [64, 128] {
@@ -198,10 +217,10 @@ fn split_compute_rendezvous_and_barriers_have_no_helper_functions() {
     for threads in [64, 256] {
         let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
         let k = super::kernel::translate_compute(&code, o, &cs).unwrap_or_else(|e| panic!("{threads} threads: {e}"));
-        let Ok(d) = super::validate::disassemble(&k.dxil) else {
-            crate::gpu::recomp::runner::skip_test("no DXC");
-            return;
-        };
+        if crate::gpu::recomp::dxc::create_instance().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no DXC");
+        }
+        let d = super::validate::disassemble(&k.dxil).unwrap_or_else(|e| panic!("{threads} threads: {e}"));
         super::validate::validate(&k.dxil).unwrap_or_else(|e| panic!("{threads} threads: {e}\n{d}"));
         assert_eq!(d.matches("define ").count(), 1, "{threads} threads: one function, the entry:\n{d}");
         assert!(!d.contains("@xcl.spin.wait") && !d.contains("@xcl.barrier.arrive"), "{threads} threads:\n{d}");
