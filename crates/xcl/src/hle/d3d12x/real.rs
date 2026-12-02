@@ -15500,6 +15500,7 @@ mod mesh_stream_tests {
             record: crate::gpu::recomp::MsInterface { outputs: Vec::new(), threads: 32, max_vertices: 3, max_primitives: 1 },
             mesh_groups_per_record: 1,
             samplers: vec![sampler],
+            cs_chain: None,
         };
         let ms = [0x24u8, 0x26, 0x4D, 0x53];
         let mut stream = StreamOut::default();

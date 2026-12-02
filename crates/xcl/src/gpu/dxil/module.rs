@@ -1856,7 +1856,6 @@ impl Module {
         scratch
     }
 
-    #[cfg(test)]
     fn successors(&self, b: usize) -> Vec<Block> {
         let mut edges = Vec::new();
         self.successors_in(b, &mut edges);

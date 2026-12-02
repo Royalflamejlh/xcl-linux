@@ -4884,6 +4884,8 @@ mod tests {
             levels: Some(levels),
             texels: None,
             recycle: None,
+            pair: None,
+            capped: false,
         };
         assert_eq!(held_pages(&target), 3, "pages by level count");
         target.levels = None;
