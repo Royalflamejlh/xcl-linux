@@ -218,6 +218,7 @@ pub mod mirrors {
         if t & PAGES_64K != PAGES_64K || t & 0x1000 != 0 {
             return false;
         }
+        crate::hle::d3d12x::sparse::invalidate_source_range(base, size);
         let mut s = STATE.lock().unwrap();
         if p & GRAPHICS_NOACCESS != 0 && p & 0xFF == super::mem::PAGE_NOACCESS {
             if let Some(cpu) = unpaired_cpu(&s, size) {
@@ -911,6 +912,20 @@ unsafe fn note_protection(addr: *const c_void, size: usize, protection: u32) {
 }
 
 pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: u32, p: u32) -> *mut c_void {
+    // (a commit that leaves pages unreadable changes their protection: out of the region cache
+    // around it, as in `VirtualProtect`)
+    if addr.is_null() || t & 0x1000 == 0 || read_write(sanitize_protect(p)) {
+        return virtual_alloc(addr, size, t, p);
+    }
+    crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
+    let q = virtual_alloc(addr, size, t, p);
+    if !q.is_null() {
+        crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
+    }
+    q
+}
+
+unsafe fn virtual_alloc(addr: *const c_void, size: usize, t: u32, p: u32) -> *mut c_void {
     let _cost = super::api_cost::time(super::api_cost::Call::Memory);
     if let Some(q) = placeholders::alloc(addr, size, t, sanitize_protect(p)) {
         trace_mem("VirtualAlloc (placeholder)", addr as usize, size, t as u64, p, q as usize);
@@ -1199,6 +1214,49 @@ unsafe fn source_part_going<R>(part: Option<(usize, usize)>, release: bool, os: 
 /// Blocks of the unified memory region go back to it (MEM_RELEASE) or stay (MEM_DECOMMIT
 /// zeroes them); others to Windows.
 pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32) -> BOOL {
+    // (the region cache answers for none of it while it goes, nor after)
+    let span = if size != 0 { Some(size) } else { whole_len(addr as usize) };
+    if let Some(n) = span {
+        crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, n);
+    }
+    let ok = virtual_free(addr, size, t);
+    if let Some(n) = span.filter(|_| ok != 0) {
+        crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, n);
+    }
+    ok
+}
+
+/// The bytes a free of size 0 at `a` (the whole of its reservation) takes away, for the region
+/// cache, as XCL and Windows have them before the call: None when none of it can be cached (a
+/// block of a committed window stays committed), 0 when it is not known (the cache is cleared).
+unsafe fn whole_len(a: usize) -> Option<usize> {
+    if let Some(u) = crate::gpu::uma::get() {
+        if let Some((start, n)) = u.sparse_reservation(a).or_else(|| u.view_reservation(a)) {
+            return Some(start + n - a);
+        }
+        if u.in_committed_window(a, 1) {
+            return None;
+        }
+    }
+    if let Some(&n) = GRAPHICS_RESERVATIONS.lock().unwrap().get(&a) {
+        return Some(n);
+    }
+    // (other memory: the regions of the allocation at `a`)
+    let mut end = a;
+    loop {
+        let mut mbi: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if mem::VirtualQuery(end as *const c_void, &mut mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>()) == 0
+            || mbi.State == mem::MEM_FREE
+            || mbi.AllocationBase as usize != a
+            || mbi.RegionSize == 0
+        {
+            return Some(end - a);
+        }
+        end = mbi.BaseAddress as usize + mbi.RegionSize;
+    }
+}
+
+unsafe fn virtual_free(addr: *mut c_void, size: usize, t: u32) -> BOOL {
     let _cost = super::api_cost::time(super::api_cost::Call::Memory);
     if let Some(ok) = placeholders::free(addr, size, t) {
         return ok;
@@ -1323,6 +1381,13 @@ pub unsafe extern "system" fn VirtualFreeEx(proc_: HANDLE, addr: *mut c_void, si
         if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(a) || u.contains(a) || u.is_view(a)) || in_graphics_reservation(a) {
             return VirtualFree(addr, size, t);
         }
+        let n = if size != 0 { size } else { whole_len(a).unwrap_or(0) };
+        crate::hle::d3d12x::sparse::invalidate_source_range(a, n);
+        let ok = mem::VirtualFreeEx(proc_, addr, size, t);
+        if ok != 0 {
+            crate::hle::d3d12x::sparse::invalidate_source_range(a, n);
+        }
+        return ok;
     }
     mem::VirtualFreeEx(proc_, addr, size, t)
 }
@@ -1339,10 +1404,15 @@ pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p
     let writable = read_write(protection);
     if !writable {
         note_protection(addr, size, protection);
+        crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
     }
     let ok = mem::VirtualProtect(addr, size, protection, old);
-    if ok != 0 && writable {
-        note_protection(addr, size, protection);
+    if ok != 0 {
+        if writable {
+            note_protection(addr, size, protection);
+        } else {
+            crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
+        }
     }
     ok
 }
@@ -1353,10 +1423,15 @@ pub unsafe extern "system" fn VirtualProtectEx(proc_: HANDLE, addr: *const c_voi
     let writable = read_write(protection);
     if own && !writable {
         note_protection(addr, size, protection);
+        crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
     }
     let ok = mem::VirtualProtectEx(proc_, addr, size, protection, old);
-    if ok != 0 && own && writable {
-        note_protection(addr, size, protection);
+    if ok != 0 && own {
+        if writable {
+            note_protection(addr, size, protection);
+        } else {
+            crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, size);
+        }
     }
     ok
 }
@@ -2119,7 +2194,9 @@ unsafe fn give_back_homes(away: &mut Away) {
             crate::hle::d3d12x::sparse::decommitted(start, end - start);
         }
         // (a tile may show a page kept at its home: `source_part`)
+        crate::hle::d3d12x::sparse::invalidate_source_range(start, end - start);
         source_going(start, end - start, false, || mem::VirtualFree(start as *mut c_void, end - start, mem::MEM_DECOMMIT));
+        crate::hle::d3d12x::sparse::invalidate_source_range(start, end - start);
     }
 }
 
@@ -2322,7 +2399,9 @@ unsafe fn release_at(at: usize) {
         crate::hle::d3d12x::sparse::decommitted(at, PHYS_PAGE);
     }
     // (most pages are mapped in the CPU view of a pair: the tiles of its GPU view show them)
+    crate::hle::d3d12x::sparse::invalidate_source_range(at, PHYS_PAGE);
     source_going(at, PHYS_PAGE, false, || mem::VirtualFree(at as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT));
+    crate::hle::d3d12x::sparse::invalidate_source_range(at, PHYS_PAGE);
 }
 
 /// A page mapped away from home (at `old`) that the title maps at `at`: what `old` holds copied
@@ -2460,6 +2539,7 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
     drop(away);
     for (home, count) in homes {
         // (a tile may show a page kept in the block: `source_part`)
+        crate::hle::d3d12x::sparse::invalidate_source_range(home, count * PHYS_PAGE);
         source_going(home, count * PHYS_PAGE, true, || {
             if u.is_sparse(home) {
                 crate::hle::d3d12x::sparse::free(home);
@@ -2469,6 +2549,7 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
                 mem::VirtualFree(home as *mut c_void, 0, mem::MEM_RELEASE);
             }
         });
+        crate::hle::d3d12x::sparse::invalidate_source_range(home, count * PHYS_PAGE);
     }
     1
 }
