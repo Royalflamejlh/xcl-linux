@@ -280,8 +280,36 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   With presentation disabled, preparation runs without a window. A staged corpus still gates
   launch when the null renderer is selected. For an unstaged title set `XCL_PREPARE=0`
   to skip startup preparation, or `XCL_PREPARE_GRAPHICS=0` to skip optional graphics history.
-  `XCL_PREPARE_CACHE_ONLY=1` instead stops launch if the complete native cache cannot be reused.
-  `xcl cache status <game>` reports the saved and current identities without preparing pipelines.
+  Prepared pipelines from a staged `.xcl\pso-corpus` live in native pipeline libraries under
+  `<game>\.xcl\pipeline-libraries\<windows>\` (`4`, `8`, `16-heap`, …: one folder per
+  `XCL_UMA_WINDOWS` / `XCL_HEAP_WINDOWS` layout, so layouts coexist). A library entry is named
+  after the exact translated shaders and state it was built from, so nothing is thrown away when
+  the translator, a setting or the staged corpus changes: the next launch builds only the
+  pipelines whose names are missing and imports the rest. Only a new driver makes the libraries
+  unusable. Pipelines built at runtime are kept in `runtime.plib` under XCL's per-title data
+  folder (`%LOCALAPPDATA%\XCL\<title>\pipeline-libraries\<windows>\runtime.plib`, or under
+  `XCL_DATA_ROOT`), so running a title never writes to the game folder. `runtime.plib` is written
+  atomically every 30 s while it grows (less often the larger it is) and at shutdown, so later
+  runs load those pipelines instead of rebuilding them. D3D12 keeps the opened library bytes in
+  RAM for the process and each flush serializes a temporary copy, so commit overhead is roughly
+  1–2× the file size; `XCL_RUNTIME_LIBRARY_MB` (default `2048` MiB; `0` disables `runtime.plib`)
+  bounds `runtime.plib` on both store/save and load so it stops adding pipelines once full rather
+  than overwriting itself past the cap; if it fills with entries from an older build or settings
+  (or you lower the cap below the file size, or delete `runtime.plib` under the per-title data
+  folder), the next launch starts a fresh `runtime.plib`. Do not rename, move or
+  delete the prepared library folders under `<game>\.xcl\pipeline-libraries\` to get a clean run;
+  old `.plib` files in `<game>\.xcl\pso-corpus\` are
+  imported once on the first preparation for a layout if no library exists in
+  `.xcl\pipeline-libraries\<windows>\` yet, and can be deleted afterward.
+  `XCL_PREPARE_CACHE_ONLY=1` instead stops launch when the libraries are absent or were prepared
+  from another corpus, translation or setting; launch once without it to build what changed.
+  Every 30 s the log has a `Pipelines:` line with where the title's pipelines came from (prepared
+  library, runtime library, driver blob, built in the driver); a refused driver blob is logged with
+  its HRESULT. `XCL_PIPELINE_MEASURE=1` adds `measurement: valid` or `invalid (N built)` to it and
+  logs the first build: a run that built pipelines in the driver is not a measurement. One thread
+  builds a given pipeline while others asking for it wait (`XCL_ONE_BUILD_WAIT_S`, 60) and then
+  reuse its cached driver blob.
+  `xcl cache status <game>` reports the libraries' state without preparing pipelines.
   Under Series S (`lockhart`) the usage manifests and graphics history use `-lockhart` file names.
   `XCL_PREPARE_HISTORY_PRESENT=N` instead prepares at most 500 compute and exact graphics/mesh
   pipelines used through present `N` in the previous `XCL_PSO_MANIFEST=1` recording; use `tail`
