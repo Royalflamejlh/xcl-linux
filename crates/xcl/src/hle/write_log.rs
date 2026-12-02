@@ -125,9 +125,12 @@ pub fn overlapping(start: usize, len: usize) -> Vec<Write> {
     RING.overlapping(start, len)
 }
 
-/// What wrote `[start, start + len)` of the title's memory, the newest `SHOWN` a line each.
+/// What wrote `[start, start + len)` of the title's memory, a line each: XCL's newest `SHOWN`
+/// writes, then the programs that stored there last (`d3d12x::shader_mem::writers`).
 pub fn writers_of(start: usize, len: usize) -> Vec<String> {
-    RING.writers_of(start, len)
+    let mut out = RING.writers_of(start, len);
+    out.extend(crate::hle::d3d12x::shader_mem::writers(start, len));
+    out
 }
 
 fn line(w: &Write) -> String {

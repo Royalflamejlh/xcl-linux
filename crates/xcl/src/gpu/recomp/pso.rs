@@ -782,6 +782,19 @@ mod translated {
     }
 }
 
+/// `MEM_STATS`: the programs of the console shader `blob` (`[SHADER]` `hash`) by the number they
+/// note their stores with (`shader_mem::writers`).
+fn name_programs(blob: &[u8], hash: u64) {
+    let Some(sh) = xbox::parse(blob) else { return };
+    for f in &sh.fssm {
+        for p in &f.programs {
+            if let Some(code) = f.data.get(p.offset..p.offset + p.len) {
+                crate::hle::d3d12x::shader_mem::named(crate::gpu::dxil::lower_window::program_id(code), hash);
+            }
+        }
+    }
+}
+
 /// A compute program whose HLSL DXC would compile unoptimised (`dxc::UNOPTIMISED_ABOVE`)
 /// goes to the direct DXIL translator. A retail title's fully unrolled probe pass (88 863
 /// instructions): 30 MB of HLSL, 29 MB of DXIL at -O0 (14.7 MB at -O1 after 10 min of DXC),
@@ -1156,6 +1169,9 @@ fn cached_shader(
     blob: &[u8],
     compile_one: impl FnOnce() -> Result<Compiled, String>,
 ) -> Result<Arc<Compiled>, String> {
+    if key.windows & super::MEM_STATS != 0 {
+        name_programs(blob, key.hash);
+    }
     if let Some(shader) = cache.lock().unwrap().get(&key, blob) {
         dxc::note_memory_hit();
         return Ok(shader);
@@ -1642,6 +1658,9 @@ fn console_geometry_cs_with(
     compile: impl FnOnce(&[u8], super::GsInterface) -> Result<Compiled, String>,
 ) -> Result<(Compiled, super::MsInterface), String> {
     let (code, g) = super::geometry_program(vs, gs)?;
+    if windows & super::MEM_STATS != 0 {
+        crate::hle::d3d12x::shader_mem::named(crate::gpu::dxil::lower_window::program_id(&code), crate::gpu::shader::fnv64(gs));
+    }
     let record = g.record();
     let compile_one = || compile(&code, g);
     // As `console_mesh_cs_with`: in RAM (`ShaderCache`) and on disk (`translated/v2`) across all
@@ -2890,6 +2909,22 @@ mod shader_cache_tests {
         assert_eq!(compiles.load(Ordering::SeqCst), 2);
         // (the VS's length keeps the boundary between the two containers in the key)
         assert_ne!(geometry_key_blob(b"ab", b"c"), geometry_key_blob(b"a", b"bc"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_geometry_pass_is_named_by_its_gs() {
+        let (vs, gs) = synthetic_geometry_pair(2);
+        let dir = std::env::temp_dir().join(format!("xcl-geometry-named-{}", std::process::id()));
+        let cache = Mutex::new(ShaderCache::new(64 << 20));
+        let mut code = Vec::new();
+        console_geometry_cs_with(&vs, &gs, false, 1 | super::super::MEM_STATS, &dir, &cache, |c, _| {
+            code = c.to_vec();
+            Ok(compiled(0x5A))
+        })
+        .expect("geometry pass");
+        let id = crate::gpu::dxil::lower_window::program_id(&code);
+        assert_eq!(crate::hle::d3d12x::shader_mem::name_of(id), Some(crate::gpu::shader::fnv64(&gs)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

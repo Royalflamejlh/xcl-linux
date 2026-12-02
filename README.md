@@ -499,7 +499,12 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
     Only memory instructions are counted:
     what textures, vertex and constant buffers read through views is not. Measurement only:
     nothing is moved. It changes every translation, so every pipeline is translated and compiled
-    again, and the bigger programs take the driver longer to compile.
+    again, and the bigger programs take the driver longer to compile. Each 64 KiB page also keeps
+    the last four programs that stored to it (newest first, seen in console lane 0), named by
+    their `[SHADER]` hash and the frame of the last line that saw them write it, for the lines
+    that say what last wrote a page (`write_log::writers_of`; XCL's own writes into the title's
+    memory are kept there without a switch). This costs 16 MB more of the buffer and one atomic
+    exchange per counted store, more when a page's writer changes.
   - `XCL_TRACE_IMPORTS`: logs the arguments and the result of every call of the imports it names.
     A comma-separated list: `1` or `hle` for every function XCL implements (also what a list with
     no word to add means), `all` for the system's functions too (short runs only), any other word
