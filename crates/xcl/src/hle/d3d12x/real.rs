@@ -13596,7 +13596,7 @@ mod console_format_query_tests {
 #[cfg(test)]
 mod gpu_view_tests {
     use super::*;
-    use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS, VIEW_WINDOWS, WINDOW};
+    use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS, WINDOW};
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
 
     /// The 16-window layout of its own (the process's `uma::get()` is whatever the environment
@@ -13639,9 +13639,9 @@ mod gpu_view_tests {
         // nothing
         let sparse = (u.base() + 0x10_0000) as u64;
         assert_eq!(cbv_at(Some(&u), sparse, 64), Some(crate::gpu::desc::cbv_words(sparse, 64)));
-        let first_view = (0..MAX_HEAP_WINDOWS).find(|&k| u.is_view_window(k)).unwrap();
-        let after = (u.base() + (first_view + VIEW_WINDOWS) * WINDOW + 0x100) as u64;
-        assert_eq!(cbv_at(Some(&u), after, 64), None, "an empty window");
+        let last_view = (0..MAX_HEAP_WINDOWS).rfind(|&k| u.is_view_window(k)).unwrap();
+        let after = (u.base() + (last_view + 1) * WINDOW + 0x100) as u64;
+        assert_eq!(cbv_at(Some(&u), after, 64), None, "past the view windows");
         assert_eq!(cbv_at(None, va, 256), None);
         // the 4-window layout has no view windows: the same address is nothing there
         let four = Uma::for_runtime(16 << 20).expect("4-window aperture");

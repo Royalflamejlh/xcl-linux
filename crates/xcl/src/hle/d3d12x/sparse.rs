@@ -6268,13 +6268,22 @@ enum Under {
     Cpu(usize),
 }
 
-/// What window tile `g` of a GPU view shows (`kernelx::mirrors::shows`; locks of its own, which
-/// take no other: it may be asked with `STATE` held). While nothing is mapped, the CPU view's tile
-/// as before.
+/// What window tile `g` of a GPU view or self-backed graphics reservation shows
+/// (`kernelx::mirrors::shows`; locks of its own, which take no other: it may be asked with `STATE`
+/// held). While nothing is mapped, the CPU view's tile as before; a self-backed graphics
+/// reservation placed in a trailing view window (`kernelx::in_graphics_reservation`) shows its own
+/// CPU pages at the same address.
 fn tile_shows(g: usize) -> Under {
     use crate::hle::kernelx::mirrors::{shows, Shows};
     match shows(g) {
-        Shows::NoView => Under::NoView,
+        Shows::NoView => {
+            let t = g & !(TILE - 1);
+            if crate::hle::kernelx::in_graphics_reservation(t) {
+                Under::Cpu(t)
+            } else {
+                Under::NoView
+            }
+        }
         Shows::Same(c) => Under::Cpu(c & !(TILE - 1)),
         Shows::Page { at, tile: true } => Under::Cpu(at & !(TILE - 1)),
         Shows::Page { .. } | Shows::Nothing => Under::Nothing,
@@ -6722,10 +6731,10 @@ impl State {
                 if self.mirror_src.get(&w) != Some(&c) || self.mapped.contains_key(&w) {
                     continue;
                 }
-                if h == 0xFFFF {
+                if h == 0xFFFF && w != c {
                     self.refused.remove(&w);
                 } else if self.new_mirror(w, c, h, false) {
-                    *budget = budget.saturating_sub(PAGES_PER_TILE - h.count_ones() as usize);
+                    *budget = budget.saturating_sub((PAGES_PER_TILE - h.count_ones() as usize).max(1));
                 }
             }
             self.later.drain(..done);
@@ -13564,5 +13573,69 @@ mod tests {
             assert!(ready == ReadyCheck::NothingReady);
             assert_eq!(iso.rb.lock().unwrap().submitting, 0);
         }
+    }
+
+    /// Self-backed graphics reservations placed in trailing 16-window view windows map tiles over
+    /// their own address (`tile_shows(g) == Under::Cpu(g)`), including uncommitted/lazy-marked
+    /// GPU-only scratch tiles (`h == 0xFFFF`), without touching a hardware GPU (WARP-only).
+    #[test]
+    fn self_backed_graphics_reservation_maps_committed_and_uncommitted_tiles_on_warp() {
+        use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, PAGE_READWRITE};
+
+        let u = Uma::for_runtime_windows(16 << 20, 512 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let len = 4 * TILE;
+        let base = u.view_reserve_graphics(len, TILE).expect("graphics reservation in trailing view window");
+        assert!(u.is_view(base) && u.is_title_address(base));
+
+        // Before registration, tile_shows returns NoView; once recorded in GRAPHICS_RESERVATIONS,
+        // tile_shows resolves the tile to itself and cpu_of returns the same address.
+        assert_eq!(tile_shows(base + 0x100), Under::NoView);
+        crate::hle::kernelx::set_graphics_reservation_for_test(base, Some(len));
+        assert_eq!(tile_shows(base + 0x100), Under::Cpu(base));
+        assert_eq!(tile_shows(base + TILE + 0x200), Under::Cpu(base + TILE));
+        assert_eq!(cpu_of(base + 0x100), base + 0x100);
+
+        // Commit tile 0 (e.g. CPU-written vertices) and leave tile 1 uncommitted (GPU-only BVH scratch).
+        unsafe {
+            assert_eq!(VirtualAlloc(base as *const c_void, TILE, MEM_COMMIT, PAGE_READWRITE) as usize, base);
+            *(base as *mut u32) = 0x1234_5678;
+
+            let warp_dev = CreateDXGIFactory1::<IDXGIFactory4>()
+                .ok()
+                .and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>().ok())
+                .and_then(|a| {
+                    let mut d: Option<ID3D12Device> = None;
+                    D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut d).ok()?;
+                    d
+                });
+            if let Some(dev) = warp_dev {
+                let mut buf: Option<ID3D12Resource> = None;
+                dev.CreateReservedResource(&buffer_desc(len as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                    .expect("WARP CreateReservedResource");
+                let buf = buf.expect("WARP reserved resource");
+                let mut s = new_state(&dev, vec![(base, buf)]).expect("WARP sparse state");
+                s.sources = Box::leak(Box::default());
+                s.asks.extend([base, base + TILE]);
+                s.map_mirrors();
+                let e0 = s.mapped.get(&base).expect("committed vertex tile must map");
+                assert_eq!((e0.src, e0.holes), (base, 0));
+                let e1 = s.mapped.get(&(base + TILE)).expect("uncommitted GPU scratch tile must also map");
+                assert_eq!((e1.src, e1.holes), (base + TILE, 0xFFFF));
+                // Decommit drops the mapped tile cleanly.
+                s.source_decommitted_in(base, len);
+                assert!(!s.mapped.contains_key(&base) && !s.mapped.contains_key(&(base + TILE)));
+            } else {
+                eprintln!("SKIPPED self_backed_graphics_reservation_maps_committed_and_uncommitted_tiles_on_warp: WARP device unavailable");
+            }
+
+            let _ = VirtualFree(base as *mut c_void, TILE, MEM_DECOMMIT);
+        }
+
+        crate::hle::kernelx::set_graphics_reservation_for_test(base, None);
+        assert_eq!(tile_shows(base + 0x100), Under::NoView);
+        assert_eq!(u.view_release(base), Some(len));
     }
 }
