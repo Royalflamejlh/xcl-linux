@@ -452,6 +452,7 @@ impl Lw {
     /// pairs (per lane allowed), then reads the partner's slot at `loads`.
     fn spin_exchange(&mut self, stores: &[(Value, Value)], loads: &[Value]) -> Vec<Value> {
         use super::lower::{VAR_XDEAD, VAR_XK};
+        self.has_spin_exchange = true;
         let (xs, base) = self.xs.expect("spin slots");
         let (xc, cbase) = self.xc.expect("spin counters");
         let slot = self.xslot;
@@ -502,12 +503,16 @@ impl Lw {
             let other = lw.add(other, ho);
             let other = lw.addc(other, cbase);
             lw.guarded(first, &mut |lw| {
+                const COUNT_MASK: u32 = 0x3FFF_FFFF;
+                const EXITED: u32 = 0x4000_0000;
                 const FAIL: u32 = 0x8000_0000;
+                const HI2: u32 = EXITED | FAIL;
+                // Either counter reaching bits 30..31 (exited/failed/overflow) invalidates the exchange.
                 let old = lw.s.gs_atomic(super::module::RmwOp::Add, xc, own, lanes);
                 let after = lw.add(old, lanes);
                 let bounds = lw.or(old, after);
                 let bounds = lw.or(bounds, need);
-                let bounds_high = lw.andc(bounds, FAIL);
+                let bounds_high = lw.andc(bounds, HI2);
                 let bounds_fail = lw.cmpc(Pred::Ne, bounds_high, 0);
                 let pre = lw.cur();
                 let lp = lw.block(Some(3));
@@ -531,12 +536,16 @@ impl Lw {
                 lw.cond_br(partner_failed, failure, check_done);
 
                 lw.s.m.set_block(check_done);
-                let done = lw.cmp(Pred::UGe, c, need);
+                let arrived = lw.andc(c, COUNT_MASK);
+                let done = lw.cmp(Pred::UGe, arrived, need);
                 lw.cond_br(done, success, check_timeout);
 
                 lw.s.m.set_block(check_timeout);
                 let n1 = lw.addc(n, 1);
-                let out = lw.cmpc(Pred::UGe, n1, 1 << 20);
+                let peer_exited_bits = lw.andc(c, EXITED);
+                let peer_exited = lw.cmpc(Pred::Ne, peer_exited_bits, 0);
+                let timed_out = lw.cmpc(Pred::UGe, n1, 1 << 12);
+                let out = lw.lor(peer_exited, timed_out);
                 let keep_polling = lw.cur();
                 lw.cond_br(out, timeout, lp);
                 lw.s.m.add_incoming(n, n1, keep_polling);
@@ -551,7 +560,8 @@ impl Lw {
                 lw.cond_br(failed, failure, check_race);
 
                 lw.s.m.set_block(check_race);
-                let raced_done = lw.cmp(Pred::UGe, actual, need);
+                let actual_arrived = lw.andc(actual, COUNT_MASK);
+                let raced_done = lw.cmp(Pred::UGe, actual_arrived, need);
                 lw.cond_br(raced_done, success, retry);
 
                 lw.s.m.set_block(retry);
@@ -638,6 +648,34 @@ impl Lw {
         });
     }
 
+    /// Publish bit 30 (`0x4000_0000`) on this half's spin counter when leaving the program
+    /// (`s_endpgm` or loop budget exhaustion) so a still-running partner half bails out of
+    /// `spin_exchange` immediately instead of burning the full spin budget. Safe even if the
+    /// partner has not yet polled our final exchange: `spin_exchange` checks
+    /// `(c & 0x3FFF_FFFF) >= need` before inspecting bit 30.
+    pub fn spin_exchange_exit(&mut self) {
+        if self.partner != Partner::Spin || !self.has_spin_exchange {
+            return;
+        }
+        let Some((xc, cbase)) = self.xc else { return };
+        let own = self.shlc(self.cw, 1);
+        let own = self.add(own, self.half);
+        let own = self.addc(own, cbase);
+        let signal = |lw: &mut Lw| -> Result<(), String> {
+            let first = lw.s.wave_is_first_lane();
+            lw.guarded(first, &mut |lw| {
+                let exited = lw.c(0x4000_0000);
+                lw.s.gs_atomic(RmwOp::Or, xc, own, exited);
+                Ok(())
+            })
+        };
+        if let Some(entered) = self.spin_entered {
+            let _ = self.guarded(entered, &mut |lw| signal(lw));
+        } else {
+            let _ = signal(self);
+        }
+    }
+
     /// Bounded, early-exit-safe workgroup barrier (`xcl_s_barrier`), matching
     /// `recomp::emit::PRELUDE_SAFE_BARRIER`.
     pub fn safe_barrier_sync(&mut self) {
@@ -700,7 +738,7 @@ impl Lw {
                 lw.cond_br(won, ex, chk_timeout);
 
                 lw.s.m.set_block(chk_timeout);
-                let timed_out = lw.cmpc(Pred::UGe, n, 1 << 20);
+                let timed_out = lw.cmpc(Pred::UGe, n, 1 << 16);
                 let n1 = lw.addc(n, 1);
                 let me = lw.cur();
                 lw.s.m.add_incoming(n, n1, me);
@@ -1392,6 +1430,79 @@ mod ps_ballot_tests {
             let px = runner::draw(&vs, &ps.dxil, &layout, &quad, 8, &[], &[], 32, [9.0; 4]).unwrap();
             let bad: Vec<(usize, usize, [f32; 4])> = (0..1024).filter(|&i| px[i] != [2.0, 0.0, 1.0, 6.0]).map(|i| (i % 32, i / 32, px[i])).collect();
             assert!(bad.is_empty(), "wave64 {wave64}: {} of 1024 pixels wrong, first {:?}", bad.len(), &bad[..bad.len().min(6)]);
+        }
+    }
+
+    #[test]
+    fn gpu_spin_exchange_early_exit_bails_immediately() {
+        match (runner::adapter(), runner::wave32_supported()) {
+            (Ok(_), Ok(true)) => {}
+            _ => return runner::skip_test("no wave32 GPU"),
+        }
+        use super::{Lw, Partner};
+        use crate::gpu::recomp::CsInterface;
+        let threads = [128, 1, 1];
+        let cs = CsInterface { threads, user_sgprs: 2, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+        let ko = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+
+        // Case 1 (divergent early exit): lower half (tid % 64 < 32) exits immediately via
+        // `spin_exchange_exit` while upper half hits an unpartnered `Partner::Spin` exchange
+        // and then stores 0xBEEF to mem[tid]. With bit 30 exit signaling, the upper half bails
+        // out immediately instead of spinning for the full timeout budget.
+        let mut lw = Lw::new(&[], &Default::default(), ko, &kernel::Entry::Compute(cs.clone()));
+        assert!(lw.partner == Partner::Spin);
+        let (tid, _) = lw.setup_lanes_compute(threads, false);
+        let upper_blk = lw.block(Some(1));
+        let exit_blk = lw.block(Some(2));
+        let up = lw.upper;
+        lw.cond_br(up, upper_blk, exit_blk);
+        lw.s.m.set_block(upper_blk);
+        let _unpartnered = lw.exchange(tid);
+        let offset = lw.shlc(tid, 2);
+        let mem = lw.mems[0];
+        let marker = lw.c(0xBEEF);
+        lw.s.raw_store(mem, offset, &[marker]);
+        lw.br(exit_blk);
+        lw.s.m.set_block(exit_blk);
+        lw.spin_exchange_exit();
+        lw.s.m.ret();
+        lw.s.m.optimize();
+        let dxil_div = lw.s.try_finish(threads, Some(32)).expect("finish divergent spin");
+        validate::validate(&dxil_div).expect("validate divergent spin");
+        let dis_div = validate::disassemble(&dxil_div).unwrap();
+        assert!(dis_div.contains("atomicrmw or i32 addrspace(3)*"), "expected spin_exchange_exit bit 30 or:\n{dis_div}");
+        let div_out = runner::dispatch(&dxil_div, [1, 1, 1], &[0u32; 4], &vec![0u32; 128]).expect("run divergent");
+        for tid in 0..128usize {
+            let want = if (tid % 64) >= 32 { 0xBEEF } else { 0 };
+            assert_eq!(div_out[tid], want, "tid {tid}: upper half must bail out and store marker");
+        }
+        let times = runner::dispatch_timed(&dxil_div, [256, 1, 1], &[0u32; 4], &vec![0u32; 256], 6).expect("timed divergent");
+        let mut s = times[1..].to_vec();
+        s.sort_by(f64::total_cmp);
+        let med_ms = s[s.len() / 2];
+        println!("SPIN_EARLY_EXIT 256 groups median={med_ms:.4} ms (all={times:?})");
+        assert!(med_ms < 2.0, "early-exit spin bailout took too long: {med_ms:.4} ms");
+
+        // Case 2 (convergent exchange + immediate exit via translate_compute): both halves
+        // participate in V_READLANE_B32 from lane 0 and immediately exit; kernel::translate_compute
+        // must wire `spin_exchange_exit` and bit 30 must NOT race and corrupt the exchange.
+        let ins = |n, e, f: &[(&str, u64)], x| encode(n, e, f, x).unwrap();
+        let mut ok_code = Vec::new();
+        ok_code.extend(ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 255), ("VSRC1", 0)], Some(0x1000)));
+        ok_code.extend(ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 6), ("SRC0", V + 3), ("SRC1", 128)], None)); // lane 0 -> 0x1000 / 0x1040
+        ok_code.extend(ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 6)], None));
+        ok_code.extend(ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)], None));
+        ok_code.extend(ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)], None));
+        ok_code.extend(ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 1), ("DATA", 7), ("SADDR", 0x7D)], None));
+        ok_code.extend(ins("S_ENDPGM", "ENC_SOPP", &[], None));
+        let k_ok = kernel::translate_compute(&ok_code, ko, &cs).expect("translate convergent spin");
+        validate::validate(&k_ok.dxil).expect("validate convergent spin");
+        let dis_ok = validate::disassemble(&k_ok.dxil).unwrap();
+        assert!(dis_ok.contains("atomicrmw or i32 addrspace(3)*"), "expected translate_compute spin_exchange_exit bit 30 or:\n{dis_ok}");
+        let out = runner::dispatch(&k_ok.dxil, [1, 1, 1], &[0u32; 4], &vec![0u32; 128]).expect("run convergent");
+        for tid in 0..128usize {
+            let want = if tid < 64 { 0x1000 } else { 0x1040 };
+            assert_eq!(out[tid], want, "tid {tid}: convergent exchange corrupted by exit bit");
         }
     }
 }
