@@ -70,8 +70,24 @@ pub struct ComputeInit {
     pub zero: Value,
 }
 
-/// Mesh (NGG) first pass: where this group's record and this thread's vertex /
-/// primitive slots are in `res` (dwords), and the per-vertex outputs.
+/// Where a mesh (NGG) program stages its counts and exports.
+pub enum MeshTarget {
+    /// Two-pass compute producer: write into `res` UAV.
+    Uav,
+    /// 1-pass native `ms_6_6`: stage lane-owned exports privately and share allocation counts.
+    Native {
+        record: Value,
+        counts: super::ops::GroupShared,
+        /// Current sequential console wave index (`0` or `1`).
+        wave: Value,
+        /// Per ranked output slot `j`, the compacted vertex-local dword offset for each
+        /// component `0..4` (`None` = pruned by PS or absent from the output's component mask).
+        staged_comp: Vec<[Option<u32>; 4]>,
+    },
+}
+
+/// Mesh (NGG) first pass or native `ms_6_6`: where this group's record and this thread's
+/// vertex / primitive slots are (in dwords), and the per-vertex outputs.
 pub struct MeshCtx {
     pub rec: Value,
     pub vtx: Value,
@@ -81,6 +97,7 @@ pub struct MeshCtx {
     pub vok: Value,
     pub pok: Value,
     pub outputs: Vec<crate::gpu::dxbc::SigElement>,
+    pub target: MeshTarget,
 }
 
 /// Initial register values: loaded from `io` in the entry block on first use.
@@ -222,6 +239,10 @@ mod init_tests {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Partner {
     Present,
+    /// Single console wave in two time-sliced hardware wave32 halves (native `ms_6_6`):
+    /// double-buffered groupshared slots with one `GroupMemoryBarrierWithGroupSync()` per
+    /// exchange and zero spin loops.
+    Barrier,
     /// a compute or mesh group (one console wave or several): the halves pair up through
     /// arrival counters
     Spin,

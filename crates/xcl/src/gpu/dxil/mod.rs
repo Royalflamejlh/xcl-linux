@@ -31,6 +31,7 @@ mod lower_valu;
 mod lower_wide;
 mod lower_window;
 pub mod module;
+pub mod native_mesh;
 pub mod ops;
 pub mod ops_core;
 mod prelude;
@@ -56,6 +57,8 @@ mod robustness_tests;
 mod fuzz_tests;
 #[cfg(test)]
 mod msaa_tests;
+#[cfg(test)]
+mod native_mesh_tests;
 #[cfg(test)]
 mod round_tests;
 #[cfg(test)]
