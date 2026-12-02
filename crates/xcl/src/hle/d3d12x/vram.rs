@@ -820,6 +820,11 @@ impl ReservedPool {
         }
     }
 
+    #[cfg(test)]
+    fn count(&self, key: &ReservedKey) -> usize {
+        self.by_key.get(key).map_or(0, Vec::len)
+    }
+
     fn take(&mut self, key: &ReservedKey) -> Option<(usize, u32)> {
         let bucket = self.by_key.get_mut(key)?;
         let (raw, total, _gen) = bucket.pop()?;
@@ -863,6 +868,9 @@ impl ReservedPool {
     }
 }
 
+/// A `PendingRecycle::mark` no Signal reaches yet (`Pages::mark_pending_recycles`).
+const UNMARKED: u64 = u64::MAX;
+
 /// Owns a retired reserved texture until the tile-mapping queue passes its last update mark.
 struct PendingRecycle {
     key: ReservedKey,
@@ -898,6 +906,10 @@ pub(super) struct RecycleInfo {
 static PARKING: Mutex<Option<std::collections::HashMap<usize, RecycleInfo>>> = Mutex::new(None);
 static PENDING_RECYCLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+// Lets the failed-Signal test observe and retry an unmarked recycle before the background drainer.
+#[cfg(test)]
+static RECYCLE_DRAIN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 pub(super) fn pending_recycles() -> bool {
     PENDING_RECYCLES.load(std::sync::atomic::Ordering::Acquire) != 0
 }
@@ -910,8 +922,11 @@ pub(super) unsafe fn drain_recycled() {
     }
     let mut evicted = Vec::new();
     {
+        #[cfg(test)]
+        let _drain_guard = RECYCLE_DRAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = PAGES.lock().unwrap();
         for pages in g.values_mut().flatten() {
+            pages.mark_pending_recycles();
             let before = pages.pending_recycles.len();
             evicted.extend(promote_pending(
                 &mut pages.reserved_pool,
@@ -965,11 +980,13 @@ pub(super) unsafe fn recycle_ready(resource: usize) -> bool {
                 pages.unmap(res, info.total);
             }
         }
+        // (its unmap's Signal failed and so did one now: kept out of the pool until one is queued)
+        let mark = pages.mark().unwrap_or(UNMARKED);
         pages.pending_recycles.push_back(PendingRecycle {
             key: info.key,
             raw: resource,
             total: info.total,
-            mark: pages.value,
+            mark,
         });
         PENDING_RECYCLES.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -1868,6 +1885,8 @@ struct Pages {
     held_unmaps: Vec<HeldUnmap>,
     /// cached `reservable()` answers for `(DXGI_FORMAT, SampleCount)` on this device
     reservable_cache: std::collections::HashMap<(i32, u32), bool>,
+    /// a mapping was queued whose Signal failed: `value` does not cover it (`mark`)
+    unmarked: bool,
     /// idle reserved sampled textures kept for reuse by `(desc, state)` (#1268)
     reserved_pool: ReservedPool,
     /// retired reserved textures held until the tile-mapping queue passes their unmap fence mark
@@ -1984,12 +2003,8 @@ fn record_before_execute_timing(measured: BeforeExecuteTiming) {
     });
 }
 
-fn reserve_page_wait(waited: &mut HashMap<usize, u64>, queue: usize, value: u64) -> bool {
-    if value == 0 || waited.get(&queue).copied().unwrap_or(0) >= value {
-        return false;
-    }
-    waited.insert(queue, value);
-    true
+fn needs_page_wait(waited: &HashMap<usize, u64>, queue: usize, value: u64) -> bool {
+    value > waited.get(&queue).copied().unwrap_or(0)
 }
 
 impl Pages {
@@ -2022,6 +2037,7 @@ impl Pages {
             unmap_fences: std::collections::HashMap::new(),
             held_unmaps: Vec::new(),
             reservable_cache: std::collections::HashMap::new(),
+            unmarked: false,
             reserved_pool: ReservedPool::new(RESERVED_POOL_MAX),
             pending_recycles: std::collections::VecDeque::new(),
             scratch_heaps: Vec::new(),
@@ -2110,8 +2126,49 @@ impl Pages {
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
-        self.value += 1;
-        let _ = super::real::native_queue_signal(&self.queue, &self.fence, self.value);
+        // (a failed Signal leaves the mapping `unmarked`: `mark` gets it a later one)
+        self.unmarked = true;
+        let _ = self.signal_now();
+    }
+
+    /// A Signal of `fence` with the next value now. `value` moves only when the Signal was
+    /// queued: queues wait for `value` (`before_execute`), and a value no Signal reaches would
+    /// hold them forever. A mapping whose Signal failed is covered by the next one that succeeds
+    /// (the queue runs in order).
+    unsafe fn signal_now(&mut self) -> Option<u64> {
+        let next = self.value + 1;
+        #[cfg(test)]
+        if FAIL_SIGNALS.with(|f| f.get() > 0 && { f.set(f.get() - 1); true }) {
+            return None;
+        }
+        super::real::native_queue_signal(&self.queue, &self.fence, next).ok()?;
+        self.value = next;
+        self.unmarked = false;
+        Some(next)
+    }
+
+    /// The value that covers every mapping queued so far: `value`, or a new Signal if a mapping's
+    /// own Signal failed (`unmarked`). None: no Signal could be queued for it - nothing may count
+    /// on that mapping yet (a queue's work, a texture back to the pool).
+    unsafe fn mark(&mut self) -> Option<u64> {
+        if self.unmarked {
+            self.signal_now()
+        } else {
+            Some(self.value)
+        }
+    }
+
+    /// Retired textures queued with `UNMARKED` (their unmap had no Signal) get the mark of one now,
+    /// if one can be queued; till then they stay out of the pool.
+    unsafe fn mark_pending_recycles(&mut self) {
+        if !self.pending_recycles.iter().any(|p| p.mark == UNMARKED) {
+            return;
+        }
+        if let Some(mark) = self.mark() {
+            for p in self.pending_recycles.iter_mut().filter(|p| p.mark == UNMARKED) {
+                p.mark = mark;
+            }
+        }
     }
 
     /// Move the cast-list writer `res`, made in COMMON (`cast_list`), to the title's initial state
@@ -2170,8 +2227,9 @@ impl Pages {
             Some(&total),
             D3D12_TILE_MAPPING_FLAG_NONE,
         );
-        self.value += 1;
-        let _ = super::real::native_queue_signal(&self.queue, &self.fence, self.value);
+        // (a failed Signal leaves the mapping `unmarked`: `mark` gets it a later one)
+        self.unmarked = true;
+        let _ = self.signal_now();
     }
 
     /// Mark work submitted so far on every active queue. Retirement marks cover queues which
@@ -3151,7 +3209,9 @@ unsafe fn retire_heaps_and_sweep(dev: &ID3D12Device, dev_key: usize, newly_recla
 /// release any previously retired heaps whose GPU fences have completed, and periodically (once
 /// per second per device) retire completely empty 64 MiB VRAM pool heaps and idle arenas behind
 /// per-queue GPU fence signals across all live queues on the device.
-pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) {
+///
+/// False if a covering Signal or the consumer queue’s Wait could not be queued.
+pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) -> bool {
     let measure = before_execute_timing_active();
     let mut measured = BeforeExecuteTiming { calls: measure as usize, ..Default::default() };
     let gate_started = measure.then(std::time::Instant::now);
@@ -3179,7 +3239,7 @@ pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) {
         if measure {
             record_before_execute_timing(measured);
         }
-        return;
+        return true;
     };
     if let Some(started) = device_started {
         measured.device = started.elapsed();
@@ -3196,6 +3256,7 @@ pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) {
     let mut unmap_mark: Option<(ID3D12Fence, u64)> = None;
     let mut completed_unmaps = Vec::new();
     let mut wait = None;
+    let mut unmarked = false;
     let state_started = measure.then(std::time::Instant::now);
     {
         let mut g = PAGES.lock().unwrap();
@@ -3203,11 +3264,15 @@ pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) {
             completed_unmaps = pages.release_held_unmaps(now, |fence| {
                 observed_completion(&unmap_completions, fence, |known, current| known.as_raw() == current.as_raw())
             });
-            let value = pages.value;
-            if reserve_page_wait(&mut pages.waited, queue_key, value) {
-                wait = Some((pages.fence.clone(), value));
+            match pages.mark() {
+                Some(value) => {
+                    if needs_page_wait(&pages.waited, queue_key, value) {
+                        wait = Some((pages.fence.clone(), value));
+                    }
+                }
+                None => unmarked = true,
             }
-            if now.duration_since(pages.last_reclaim) >= std::time::Duration::from_secs(1) {
+            if !unmarked && now.duration_since(pages.last_reclaim) >= std::time::Duration::from_secs(1) {
                 pages.last_reclaim = now;
                 do_reclaim = true;
                 newly_reclaimed = pages.sweep_and_reclaim(now);
@@ -3223,10 +3288,32 @@ pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) {
         measured.reclaim_passes = do_reclaim as usize;
     }
     let queue_wait_started = measure.then(std::time::Instant::now);
-    if let Some((fence, value)) = wait {
-        let _ = super::real::native_queue_wait(queue, &fence, value);
-        super::list_x::note_internal_wait(queue_key, "texture page mappings", &fence, value);
-    }
+    let wait_failed = wait.is_some_and(|(fence, value)| {
+        super::queue_submit::with(queue_key, || {
+            // Serialize publication with the native Wait. A racing submit may have waited
+            // while this one was acquiring the queue lease.
+            let already_waited = PAGES.lock().unwrap().get(&dev_key).and_then(Option::as_ref)
+                .is_some_and(|pages| pages.fence.as_raw() == fence.as_raw()
+                    && !needs_page_wait(&pages.waited, queue_key, value));
+            if already_waited {
+                return false;
+            }
+            #[cfg(test)]
+            if FAIL_MAPPING_WAIT.with(|fail| fail.replace(false)) {
+                return true;
+            }
+            if super::real::native_queue_wait(queue, &fence, value).is_err() {
+                return true;
+            }
+            if let Some(Some(pages)) = PAGES.lock().unwrap().get_mut(&dev_key) {
+                if pages.fence.as_raw() == fence.as_raw() {
+                    pages.waited.insert(queue_key, value);
+                }
+            }
+            super::list_x::note_internal_wait(queue_key, "texture page mappings", &fence, value);
+            false
+        })
+    });
     if let Some(started) = queue_wait_started {
         measured.queue_wait = started.elapsed();
     }
@@ -3246,6 +3333,7 @@ pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) {
     if measure {
         record_before_execute_timing(measured);
     }
+    !unmarked && !wait_failed
 }
 
 #[cfg(test)]
@@ -3258,9 +3346,14 @@ pub(super) static VRAM_TEST_LOCK: Mutex<()> = Mutex::new(());
 pub(super) unsafe fn note_mapping_for_test(dev: &ID3D12Device) -> Option<u64> {
     let mut g = PAGES.lock().unwrap();
     let pages = g.entry(dev.as_raw() as usize).or_insert_with(|| Pages::new(dev)).as_mut()?;
-    pages.value += 1;
-    super::real::native_queue_signal(&pages.queue, &pages.fence, pages.value).ok()?;
-    Some(pages.value)
+    pages.signal_now()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `signal_now` fails this many times on this thread (tests of a failed Signal)
+    static FAIL_MAPPING_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_SIGNALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The page mapping value of `dev` now: every mapping and unmapping on the device raises it.
@@ -3763,6 +3856,8 @@ unsafe fn place_with(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError};
 
     #[test]
     fn before_execute_queue_caches_only_a_successful_device_lookup() {
@@ -4615,15 +4710,15 @@ mod tests {
 
     #[test]
     fn title_queue_mapping_wait_reservation_is_monotonic_and_per_queue() {
-        let mut waited = HashMap::new();
-        assert!(!reserve_page_wait(&mut waited, 1, 0));
-        assert!(reserve_page_wait(&mut waited, 1, 4));
-        assert!(!reserve_page_wait(&mut waited, 1, 4));
-        assert!(!reserve_page_wait(&mut waited, 1, 3));
-        assert!(reserve_page_wait(&mut waited, 2, 3));
-        assert!(reserve_page_wait(&mut waited, 1, 5));
-        assert_eq!(waited, HashMap::from([(1, 5), (2, 3)]));
+        let waited = HashMap::from([(1, 4), (2, 3)]);
+        assert!(!needs_page_wait(&waited, 3, 0));
+        assert!(needs_page_wait(&waited, 3, 4));
+        assert!(!needs_page_wait(&waited, 1, 4));
+        assert!(!needs_page_wait(&waited, 1, 3));
+        assert!(needs_page_wait(&waited, 2, 4));
+        assert!(needs_page_wait(&waited, 1, 5));
     }
+
     use std::time::{Duration, Instant};
 
     const MIB: usize = 1 << 20;
@@ -6607,6 +6702,7 @@ mod tests {
     fn reserved_resource_with_private_data_is_excluded_from_recycle() {
         use crate::hle::d3d12x::{late_release, real, title_textures};
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM, DXGI_SAMPLE_DESC};
+        let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0) else {
                 return crate::gpu::recomp::runner::skip_test("no GPU");
@@ -6872,6 +6968,273 @@ mod tests {
             forget(rt.as_raw() as usize);
             drop(srv);
             drop(rt);
+        }
+    }
+
+    /// A Signal that fails leaves `value` where a Signal reached it, so queues waiting for it
+    /// (`before_execute`) are not held forever.
+    #[test]
+    fn a_failed_signal_leaves_the_value_a_signal_reached() {
+        let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            super::super::real::adopt(dev.as_raw(), super::super::real::Kind::Device);
+            let dev_key = dev.as_raw() as usize;
+            let Some(pages) = Pages::new(&dev) else {
+                return crate::gpu::recomp::runner::skip_test("tiled tier < 2");
+            };
+            PAGES.lock().unwrap().insert(dev_key, Some(pages));
+            if let Some(Some(p)) = PAGES.lock().unwrap().get_mut(&dev_key) {
+                let reached_value = p.signal_now().expect("a Signal");
+                FAIL_SIGNALS.with(|f| f.set(1));
+                assert_eq!(p.signal_now(), None);
+                assert_eq!(p.value, reached_value, "a failed Signal does not move the value queues wait for");
+                assert!(reached(&p.fence, p.value, 5000), "the value is reached");
+                FAIL_SIGNALS.with(|f| f.set(0));
+            }
+            PAGES.lock().unwrap().remove(&dev_key);
+        }
+    }
+
+    /// A one-shot mapping queue gate with an unwind release and a watchdog.
+    struct Gate {
+        fence: ID3D12Fence,
+        section: &'static str,
+        state: Arc<AtomicU8>,
+        cancel: Option<mpsc::Sender<()>>,
+    }
+
+    impl Gate {
+        const ARMED: u8 = 0;
+        const OPENED: u8 = 1;
+        const RESCUED: u8 = 2;
+
+        unsafe fn new(dev: &ID3D12Device, queue: &ID3D12CommandQueue, section: &'static str) -> Self {
+            // Use the PC slot on the adopted device to keep this fence outside the title hooks.
+            type CreateFence = unsafe extern "system" fn(
+                *mut c_void, u64, D3D12_FENCE_FLAGS, *const windows::core::GUID, *mut *mut c_void,
+            ) -> windows::core::HRESULT;
+            let slot = std::mem::offset_of!(ID3D12Device_Vtbl, CreateFence) / std::mem::size_of::<usize>();
+            let create: CreateFence = std::mem::transmute(super::super::real::orig_fn(dev.as_raw(), slot));
+            let mut raw = std::ptr::null_mut();
+            create(dev.as_raw(), 0, D3D12_FENCE_FLAG_NONE, &ID3D12Fence::IID, &mut raw)
+                .ok().expect("create the mapping queue gate");
+            assert!(!raw.is_null(), "CreateFence returned no mapping queue gate");
+            let fence = ID3D12Fence::from_raw(raw);
+            let state = Arc::new(AtomicU8::new(Self::ARMED));
+            let (cancel, stop) = mpsc::channel();
+            let (worker_fence, worker_state) = (fence.clone(), state.clone());
+            // Detach so teardown cannot join a worker stuck in the native Signal call.
+            drop(std::thread::spawn(move || {
+                if stop.recv_timeout(std::time::Duration::from_secs(10)) == Err(RecvTimeoutError::Timeout)
+                    && worker_state.compare_exchange(Self::ARMED, Self::RESCUED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
+                    if let Err(err) = worker_fence.Signal(1) {
+                        eprintln!("{section}: mapping queue gate watchdog Signal failed: {err}");
+                    }
+                }
+            }));
+            let gate = Self { fence, section, state, cancel: Some(cancel) };
+            gate.checked(super::super::real::native_queue_wait(queue, &gate.fence, 1))
+                .expect("queue the mapping gate wait");
+            gate
+        }
+
+        fn open(&mut self) {
+            self.checked(unsafe { self.fence.Signal(1) }).expect("open the mapping queue gate");
+            // Commit the open before cancelling the worker, even if its timer has expired.
+            let _ = self.state.compare_exchange(Self::ARMED, Self::OPENED, Ordering::AcqRel, Ordering::Acquire);
+            drop(self.cancel.take());
+            self.checked(());
+        }
+
+        fn checked<T>(&self, result: T) -> T {
+            assert_ne!(self.state.load(Ordering::Acquire), Self::RESCUED, "{}: the mapping queue gate watchdog fired", self.section);
+            result
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            if self.cancel.is_some() && unsafe { self.fence.GetCompletedValue() } == 0 {
+                let _ = unsafe { self.fence.Signal(1) };
+            }
+        }
+    }
+
+    /// `fence` reaches `value` within `ms` (polled).
+    fn reached(fence: &ID3D12Fence, value: u64, ms: u64) -> bool {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        loop {
+            if unsafe { fence.GetCompletedValue() } >= value {
+                return true;
+            }
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
+    /// A bind and a NULL unmap whose Signals fail are covered by a later Signal before anything
+    /// counts on them: `before_execute` queues one and has the title's queue wait for it (or says
+    /// the work must not go when it cannot), and a retired texture stays out of the pool until one
+    /// completes. The mapping queue is held behind a test fence meanwhile.
+    #[test]
+    fn mappings_whose_signal_failed_get_a_later_mark_before_use() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            super::super::real::adopt(dev.as_raw(), super::super::real::Kind::Device);
+            let dev_key = dev.as_raw() as usize;
+            let Some(pages) = Pages::new(&dev) else {
+                return crate::gpu::recomp::runner::skip_test("tiled tier < 2");
+            };
+            let (mq, mfence) = (pages.queue.clone(), pages.fence.clone());
+            PAGES.lock().unwrap().insert(dev_key, Some(pages));
+            let with = |f: &mut dyn FnMut(&mut Pages)| {
+                if let Some(Some(p)) = PAGES.lock().unwrap().get_mut(&dev_key) {
+                    f(p)
+                }
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 256,
+                Height: 256,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+            let res = r.unwrap();
+            let mut total = 0u32;
+            dev.GetResourceTiling(&res, Some(&mut total), None, None, None, 0, std::ptr::null_mut());
+            let title: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let title_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let done = |f: &ID3D12Fence, v: u64| reached(f, v, 5000);
+
+            // mark N, completed
+            let mut n = 0;
+            with(&mut |p| n = p.signal_now().unwrap());
+            assert!(done(&mfence, n));
+            assert!(before_execute(&title));
+
+            // a bind whose Signal fails, behind a held mapping queue
+            let mut gate = Gate::new(&dev, &mq, "bind");
+            FAIL_SIGNALS.with(|f| f.set(1));
+            let mut bound = None;
+            with(&mut |p| bound = p.bind(&dev, &res, 0x6000_0000, Some(total as u64 * PAGE as u64), total));
+            let (used, extra) = gate.checked(bound).expect("bound");
+            with(&mut |p| assert!(p.unmarked && p.value == n, "the bind has no mark of its own"));
+
+            // The replacement Signal succeeds, but a failed consumer Wait must not be cached.
+            FAIL_MAPPING_WAIT.with(|fail| fail.set(true));
+            assert!(!gate.checked(before_execute(&title)), "a failed Wait must refuse submission");
+            with(&mut |p| {
+                assert!(!p.unmarked && p.value == n + 1);
+                assert_eq!(p.waited.get(&(title.as_raw() as usize)), Some(&n));
+            });
+
+            // The next submission retries the Wait for N+1.
+            assert!(gate.checked(before_execute(&title)), "the Wait can be queued on retry");
+            gate.checked(super::super::real::native_queue_signal(&title, &title_fence, 1)).unwrap();
+            assert!(!gate.checked(reached(&title_fence, 1, 100)), "the title's work waits for N+1");
+            gate.open();
+            assert!(done(&title_fence, 1), "and goes once N+1 is done");
+
+            // no Signal at all: the work must not go
+            with(&mut |p| p.unmarked = true);
+            FAIL_SIGNALS.with(|f| f.set(1));
+            assert!(!before_execute(&title), "no mark: the submit must wait for one");
+            FAIL_SIGNALS.with(|f| f.set(0));
+
+            // a held unmap that becomes releasable inside before_execute, its NULL mapping's Signal
+            // failing: before_execute queues a later mark after it and the work waits for that
+            let held = |va: usize| -> ID3D12Resource {
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+                let r = r.unwrap();
+                let done_fence: ID3D12Fence = dev.CreateFence(1, D3D12_FENCE_FLAG_NONE).unwrap();
+                with(&mut |p| {
+                    let (used, used_extra) = p.bind(&dev, &r, va, Some(total as u64 * PAGE as u64), total).expect("bound");
+                    let mark = p.signal_now().expect("a Signal");
+                    assert!(reached(&p.fence, mark, 5000));
+                    p.held_unmaps.push(HeldUnmap { res: r.clone(), total, used, used_extra, level_tiles: Vec::new(), marks: vec![(done_fence.clone(), 1)], immediate_cool: false });
+                });
+                r
+            };
+            let held_a = held(0x6100_0000);
+            let mut before = 0;
+            with(&mut |p| before = p.value);
+            let mut gate3 = Gate::new(&dev, &mq, "held unmap");
+            FAIL_SIGNALS.with(|f| f.set(1));
+            let can_execute = before_execute(&title);
+            FAIL_SIGNALS.with(|f| f.set(0));
+            assert!(gate3.checked(can_execute), "a later Signal could be queued");
+            with(&mut |p| {
+                assert!(p.held_unmaps.is_empty(), "the held unmap was released");
+                assert!(!p.unmarked && p.value == before + 1, "and a later Signal covers its NULL mapping");
+            });
+            gate3.checked(super::super::real::native_queue_signal(&title, &title_fence, 2)).unwrap();
+            assert!(!gate3.checked(reached(&title_fence, 2, 100)), "the title's work waits for it");
+            gate3.open();
+            assert!(done(&title_fence, 2));
+            // the same with no Signal at all: the work must not go
+            let held_b = held(0x6200_0000);
+            FAIL_SIGNALS.with(|f| f.set(2));
+            assert!(!before_execute(&title), "no mark for the released unmap: the submit waits for one");
+            FAIL_SIGNALS.with(|f| f.set(0));
+            with(&mut |p| assert!(p.held_unmaps.is_empty() && p.unmarked));
+            assert!(before_execute(&title), "a Signal again: the work goes");
+            drop((held_a, held_b));
+
+            // a retired texture's NULL unmap whose Signal fails, and the retry too
+            let raw = res.clone().into_raw() as usize;
+            with(&mut |p| {
+                p.release_tiles(used.clone(), extra.clone(), std::time::Instant::now(), false);
+            });
+            let mut gate2 = Gate::new(&dev, &mq, "recycle");
+            let key = ReservedKey::from_desc(&desc, 0);
+            {
+                let _drain_guard = RECYCLE_DRAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                park_recyclable(raw, RecycleInfo { dev_key, key, total, was_mapped: true }, 0);
+                FAIL_SIGNALS.with(|f| f.set(2));
+                let queued = recycle_ready(raw);
+                FAIL_SIGNALS.with(|f| f.set(0));
+                assert!(gate2.checked(queued));
+                with(&mut |p| assert!(p.pending_recycles.iter().any(|r| r.raw == raw && r.mark == UNMARKED), "no mark yet"));
+                // Retry on this thread while the background drainer is still excluded.
+                with(&mut |p| p.mark_pending_recycles());
+            }
+            drain_recycled();
+            gate2.checked(());
+            let mut later = 0;
+            with(&mut |p| {
+                assert_eq!(p.reserved_pool.count(&key), 0, "not in the pool before a mark completes");
+                later = p.pending_recycles.iter().find(|r| r.raw == raw).expect("still pending").mark;
+                assert!(later != UNMARKED && later > n + 1, "a later Signal was queued for it");
+            });
+            gate2.open();
+            assert!(done(&mfence, later));
+            drain_recycled();
+            let mut back = None;
+            with(&mut |p| {
+                assert_eq!(p.reserved_pool.count(&key), 1, "in the pool once its mark completed");
+                back = p.reserved_pool.take(&key);
+            });
+            assert_eq!(back.map(|b| b.0), Some(raw));
+            drop(ID3D12Resource::from_raw(raw as *mut c_void));
+            drop(res);
+            PAGES.lock().unwrap().remove(&dev_key);
         }
     }
 }

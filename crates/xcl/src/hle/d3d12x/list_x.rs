@@ -3923,6 +3923,7 @@ unsafe fn mapped_after_wait(queue: *mut c_void) {
             super::sparse::PreparationOutcome::Ready => {}
             super::sparse::PreparationOutcome::RetryRequired => stop_for_unresolved_wait("sparse upload preparation after a wait inside a submit still failed after bounded retries"),
             super::sparse::PreparationOutcome::ExecutedUntracked => stop_for_unresolved_wait("a sparse upload after a wait inside a submit executed without a retirement signal"),
+            super::sparse::PreparationOutcome::MappingUnmarked => stop_for_unresolved_wait("a texture page mapping after a wait inside a submit has no Signal of the mapping queue"),
         }
     }
 }

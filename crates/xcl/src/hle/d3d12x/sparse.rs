@@ -2701,6 +2701,9 @@ pub(super) enum PreparationOutcome {
     Ready,
     RetryRequired,
     ExecutedUntracked,
+    /// a tile mapping is queued that no Signal of the mapping queue covers: its own Signal failed
+    /// and so did a retry (`vram::before_execute`), so nothing may run that reads it
+    MappingUnmarked,
 }
 
 impl From<SubmitResult> for PreparationOutcome {
