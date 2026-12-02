@@ -278,6 +278,11 @@ unsafe fn signature_for(dev: &ID3D12Device, samplers: &[pso::StaticSampler]) -> 
     Some(SIGNATURES.lock().unwrap().entry(key).or_insert(created).clone())
 }
 
+fn replace_entry<K: Eq + std::hash::Hash, V>(map: &Mutex<HashMap<K, V>>, key: K, value: V) {
+    let replaced = map.lock().unwrap().insert(key, value);
+    drop(replaced);
+}
+
 pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
     iid: *const GUID, result: *mut *mut c_void, record: u64, whole: &[u8], samplers: &[pso::StaticSampler],
     plan: Arc<DispatchChain>) -> Option<usize> {
@@ -307,7 +312,8 @@ pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUT
     PROGRAMS.fetch_add(1, Ordering::Relaxed);
     PIECES.fetch_add(plan.pieces.len() as u64, Ordering::Relaxed);
     *result = first.into_raw();
-    CHAINS.lock().unwrap().insert(*result as usize, chain);
+    // Drop any replaced chain outside `CHAINS`: releasing a tail PSO also goes through `forget_pso`.
+    replace_entry(&CHAINS, *result as usize, chain);
     Some(rs)
 }
 
@@ -696,6 +702,24 @@ mod tests {
         assert_eq!(remapped_grid([32_768, 1, 1], Some((2, 0))), None);
         assert_eq!(remapped_grid([u32::MAX, 1, 1], Some((2, 0))), None);
         assert_eq!(remapped_grid([1, 1, 1], Some((2, 3))), None);
+    }
+
+    #[test]
+    fn replacing_chain_entry_drops_previous_value_outside_lock() {
+        struct ReenterOnDrop(Arc<Mutex<HashMap<usize, ReenterOnDrop>>>);
+        impl Drop for ReenterOnDrop {
+            fn drop(&mut self) {
+                assert!(
+                    self.0.try_lock().is_ok(),
+                    "replaced entry was dropped while holding map lock"
+                );
+            }
+        }
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        replace_entry(&map, 1, ReenterOnDrop(map.clone()));
+        replace_entry(&map, 1, ReenterOnDrop(map.clone()));
+        let gone = map.lock().unwrap().remove(&1);
+        drop(gone);
     }
 
     #[test]
