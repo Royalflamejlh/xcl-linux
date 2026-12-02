@@ -11797,6 +11797,9 @@ mod tests {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::*;
 
+        if !wait_timeout_continues() {
+            return crate::gpu::recomp::runner::skip_test("the watchdog stops the process unless XCL_WAIT_TIMEOUT_CONTINUE=1");
+        }
         unsafe {
             let mut dev: Option<ID3D12Device> = None;
             if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
