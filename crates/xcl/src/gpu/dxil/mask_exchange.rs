@@ -113,7 +113,12 @@ impl Uses {
     }
 }
 
+#[cfg(test)]
 pub(super) fn uses(d: &Decoded) -> Uses {
+    uses_with_rfl(d, &BTreeSet::new())
+}
+
+pub(super) fn uses_with_rfl(d: &Decoded, rfl_per_lane: &BTreeSet<u64>) -> Uses {
     let (mut read, regs) = x64_masks::uses(d);
     // A multiword SGPR destination can span NULL (125). write64 skips that
     // dword. Only a real SCC definition may kill demand for SCC here.
@@ -146,7 +151,7 @@ pub(super) fn uses(d: &Decoded) -> Uses {
     }
     // (SDWA and DPP operands are of the lane or of its row: the half's own EXEC word)
     if d.variant != Variant::Plain && d.enc.name == "ENC_VOPC" { read |= SCC | EXEC; }
-    if name == "V_READFIRSTLANE_B32" { read |= EXEC; }
+    if name == "V_READFIRSTLANE_B32" && !rfl_per_lane.contains(&d.pc) { read |= EXEC; }
     if name.starts_with("S_CBRANCH_VCC") { read |= VCC; }
     if name.starts_with("S_CBRANCH_EXEC") { read |= EXEC; }
     if name.starts_with("S_CBRANCH_SCC") || name.starts_with("S_CMOV")
@@ -207,8 +212,14 @@ pub(super) fn cmp_dst(d: &Decoded, u: Uses) -> Option<u128> {
     mask_dst(d, u).filter(|_| !u.uniform)
 }
 
+/// Scalar ops whose `SDST` is read-modify-write (not listed as an input in `rdna2::sgpr_uses`).
+pub(super) fn is_rmw_scalar(name: &str) -> bool {
+    matches!(name, "S_ADDK_I32" | "S_MULK_I32" | "S_CMOVK_I32" | "S_CMOV_B32" | "S_CMOV_B64")
+        || name.starts_with("S_BITSET")
+}
+
 /// Every scalar register `d` may read in any way (whole or lane by lane) and may write.
-fn touches(d: &Decoded, u: Uses) -> (u128, u128) {
+pub(super) fn touches(d: &Decoded, u: Uses) -> (u128, u128) {
     if d.inst.name.contains("MOVREL") { return (!0, !0); }
     let bits = |v: Vec<u64>| v.into_iter().filter(|&r| r < 128 && r != 125).fold(0u128, |m, r| m | 1 << r);
     let (r, w) = rdna2::sgpr_uses(d);
@@ -232,7 +243,7 @@ fn touches(d: &Decoded, u: Uses) -> (u128, u128) {
 /// Whether lowering `d` can make the halves meet (an exchange, a group barrier, an LDS
 /// access kept in order) or reach a lane whatever its EXEC bit. `whole` is the demand
 /// after `d`, for the mask a plain compare writes.
-fn may_meet(d: &Decoded, u: Uses, whole: u128) -> bool {
+fn may_meet(d: &Decoded, u: Uses, whole: u128, rfl_per_lane: &BTreeSet<u64>) -> bool {
     let name = d.inst.name;
     if let Some(mask) = cmp_dst(d, u) { return whole & mask != 0; }
     if u.uniform { return false; }
@@ -242,7 +253,12 @@ fn may_meet(d: &Decoded, u: Uses, whole: u128) -> bool {
         "ENC_SMEM" => ["GLC", "DLC"].iter().any(|f| rdna2::field_value(d.enc, &d.words, f) == Some(1)),
         "ENC_MUBUF" | "ENC_MTBUF" | "ENC_MIMG" | "ENC_FLAT" | "ENC_FLAT_GLBL" | "ENC_FLAT_SCRATCH" => false,
         // lane reads across the wave, and every mask writer but the plain compares above
-        e if e.starts_with("ENC_VOP") || e.starts_with("VOP") => name.contains("LANE") || touches(d, u).1 != 0,
+        e if e.starts_with("ENC_VOP") || e.starts_with("VOP") => {
+            if name == "V_READFIRSTLANE_B32" && rfl_per_lane.contains(&d.pc) {
+                return false;
+            }
+            name.contains("LANE") || touches(d, u).1 != 0
+        }
         _ => true,
     }
 }
@@ -365,7 +381,7 @@ fn loop_end(cfg: &Cfg, b: usize) -> Option<(usize, usize, usize, u64)> {
 /// loop's end again, and no scalar register the loop writes is read after it (EXEC, of
 /// which the half that left has the lanes that left with it, is written first thing after
 /// the loop).
-fn leave_is_local(cfg: &Cfg, b: usize, info: &[Uses], touch: &[(u128, u128)], meets: &[bool], live_in: &[u128]) -> bool {
+fn leave_is_local(cfg: &Cfg, b: usize, info: &[Uses], touch: &[(u128, u128)], meets: &[bool], live_in: &[u128], rfl_per_lane: &BTreeSet<u64>) -> bool {
     let Some((_, on, out, m)) = loop_end(cfg, b) else { return false };
     let scalar = |i: usize| matches!(cfg.insts[i].enc.name, "ENC_SOPP" | "ENC_SOP1" | "ENC_SOP2" | "ENC_SOPC" | "ENC_SOPK" | "ENC_SMEM");
     let n = cfg.blocks.len();
@@ -386,7 +402,7 @@ fn leave_is_local(cfg: &Cfg, b: usize, info: &[Uses], touch: &[(u128, u128)], me
     for &x in &order {
         let term = if let Term::Cond(i, ..) = cfg.blocks[x].term { Some(i) } else { None };
         for &i in cfg.blocks[x].insts.iter().chain(&term) {
-            if meets[i] || lane_read(&cfg.insts[i]).is_some() { return false; }
+            if meets[i] || lane_read(&cfg.insts[i], rfl_per_lane).is_some() { return false; }
             wrote |= touch[i].1;
         }
     }
@@ -459,6 +475,9 @@ struct Known {
     neg: Vregs,
     // the pairs with no lane but that of the group's thread 0 (bit n: s[2n:2n+1], 63: EXEC)
     first: u64,
+    // SGPRs that may hold a different value per lane (from collapsed waterfall `v_readfirstlane`s
+    // and any scalar op/load reading them)
+    non_uniform_sgpr: u128,
 }
 
 impl Known {
@@ -476,6 +495,7 @@ impl Known {
             mid: and(self.mid, o.mid),
             neg: and(self.neg, o.neg),
             first: self.first & o.first,
+            non_uniform_sgpr: self.non_uniform_sgpr | o.non_uniform_sgpr,
         }
     }
 }
@@ -502,19 +522,21 @@ fn valu(d: &Decoded) -> bool {
 }
 
 /// `k` after `d` (`touch`: every scalar register it may read and write).
-fn known_step(d: &Decoded, u: Uses, touch: (u128, u128), tid: Tid, k: &mut Known) {
+fn known_step(d: &Decoded, u: Uses, touch: (u128, u128), tid: Tid, rfl_per_lane: &BTreeSet<u64>, k: &mut Known) {
     let name = d.inst.name;
     let field = |f| rdna2::field_value(d.enc, &d.words, f);
     let pair = |r: u64| (r % 2 == 0 && (r <= 122 || r == 126)).then_some(r / 2);
     let plain = d.variant == Variant::Plain;
     let every = k.launch >> 63 & 1 != 0 || k.ones;
+    let sreads = touch.0 | if is_rmw_scalar(name) { touch.1 } else { 0 };
+    let reads_non_uniform = sreads & k.non_uniform_sgpr != 0;
     let (vr, vw) = rdna2::vgpr_uses(d);
     // one value in, one value out: an operation on a lane's own values with no mask in it,
     // and a load from one address (as a scalar load, which each half makes for itself)
     let value = valu(d) && d.enc.name != "ENC_VOPC" && touch.1 == 0 && touch.0 & (VCC | EXEC) == 0
         && !name.contains("MBCNT") && !name.contains("CNDMASK");
     let load = plain && d.enc.name == "ENC_MUBUF" && name.starts_with("BUFFER_LOAD_DWORD") && field("GLC") != Some(1);
-    let same = (value || load) && vr.iter().all(|&v| has(&k.all, v) || has(&k.cur, v));
+    let same = (value || load) && !reads_non_uniform && vr.iter().all(|&v| has(&k.all, v) || has(&k.cur, v));
     let whole = same && every && vr.iter().all(|&v| has(&k.all, v));
     let m1 = |f| field(f) == Some(193);
     let low = plain && name == "V_MBCNT_LO_U32_B32" && m1("SRC0") && field("SRC1") == Some(128);
@@ -575,10 +597,17 @@ fn known_step(d: &Decoded, u: Uses, touch: (u128, u128), tid: Tid, k: &mut Known
         }
         _ => {}
     }
+    if name.contains("MOVREL") {
+        k.non_uniform_sgpr = !0;
+    } else if (name == "V_READFIRSTLANE_B32" && rfl_per_lane.contains(&d.pc)) || reads_non_uniform {
+        k.non_uniform_sgpr |= touch.1;
+    } else {
+        k.non_uniform_sgpr &= !touch.1;
+    }
 }
 
 /// `Known` before every instruction (none: not reached).
-fn known(cfg: &Cfg, info: &[Uses], touch: &[(u128, u128)], tid: Tid) -> Vec<Option<Known>> {
+fn known(cfg: &Cfg, info: &[Uses], touch: &[(u128, u128)], tid: Tid, rfl_per_lane: &BTreeSet<u64>) -> Vec<Option<Known>> {
     let mut out: Vec<Option<Known>> = vec![None; cfg.blocks.len()];
     let mut before: Vec<Option<Known>> = vec![None; cfg.insts.len()];
     let Some(&entry) = cfg.rpo.first() else { return before };
@@ -602,7 +631,7 @@ fn known(cfg: &Cfg, info: &[Uses], touch: &[(u128, u128)], tid: Tid) -> Vec<Opti
                 for &i in cfg.blocks[b].insts.iter().chain(&term) {
                     // (several copies of one guest block, in an irreducible CFG: what all have)
                     if last { before[i] = Some(before[i].map_or(k, |o: Known| o.both(k))); }
-                    known_step(&cfg.insts[i], info[i], touch[i], tid, &mut k);
+                    known_step(&cfg.insts[i], info[i], touch[i], tid, rfl_per_lane, &mut k);
                 }
                 changed |= out[b] != Some(k);
                 out[b] = Some(k);
@@ -615,10 +644,10 @@ fn known(cfg: &Cfg, info: &[Uses], touch: &[(u128, u128)], tid: Tid) -> Vec<Opti
 
 /// What a half can lower `d` as without the other, with `k` before it; and whether a half
 /// with no lane in EXEC is left without the value (`only_lanes_depend`).
-fn alone(d: &Decoded, u: Uses, k: &Known) -> Option<(How, bool)> {
+fn alone(d: &Decoded, u: Uses, k: &Known, rfl_per_lane: &BTreeSet<u64>) -> Option<(How, bool)> {
     let field = |f| rdna2::field_value(d.enc, &d.words, f);
     let name = d.inst.name;
-    if name == "V_READFIRSTLANE_B32" && lane_read(d).is_some() {
+    if name == "V_READFIRSTLANE_B32" && lane_read(d, rfl_per_lane).is_some() {
         let v = field("SRC0").filter(|&v| v >= 256)? - 256;
         // (an EXEC of one lane at most: every lane of it has the value)
         let one = has(&k.cur, v) || k.first >> 63 & 1 != 0;
@@ -626,7 +655,7 @@ fn alone(d: &Decoded, u: Uses, k: &Known) -> Option<(How, bool)> {
     }
     if matches!(name, "V_CMP_EQ_I32" | "V_CMP_EQ_U32" | "V_CMPX_EQ_I32" | "V_CMPX_EQ_U32") && mask_dst(d, u).is_some() {
         let (a, b) = (field("SRC0")?, field("VSRC1").map(|v| v + 256).or_else(|| field("SRC1"))?);
-        let scalar = |v: u64| v <= 105 || (128..=208).contains(&v) || v == 255;
+        let scalar = |v: u64| (v <= 105 && k.non_uniform_sgpr >> v & 1 == 0) || (128..=208).contains(&v) || v == 255;
         let number = |v: u64| v >= 256 && has(&k.number, v - 256);
         if scalar(a) && number(b) { return Some((How::LaneBit(0), false)); }
         if scalar(b) && number(a) { return Some((How::LaneBit(1), false)); }
@@ -639,7 +668,7 @@ fn alone(d: &Decoded, u: Uses, k: &Known) -> Option<(How, bool)> {
 /// That is as good while only lanes of EXEC come to depend on it: through scalar arithmetic
 /// and operations on lanes, EXEC not growing, until every register made of it is dead
 /// (`alive`: the registers read after an instruction).
-fn only_lanes_depend(cfg: &Cfg, info: &[Uses], touch: &[(u128, u128)], alive: &[u128], i: usize) -> bool {
+fn only_lanes_depend(cfg: &Cfg, info: &[Uses], touch: &[(u128, u128)], alive: &[u128], i: usize, rfl_per_lane: &BTreeSet<u64>) -> bool {
     // the registers without a value in such a half, after instruction `j`
     let step = |j: usize, mut t: u128| -> Option<u128> {
         let d = &cfg.insts[j];
@@ -658,7 +687,7 @@ fn only_lanes_depend(cfg: &Cfg, info: &[Uses], touch: &[(u128, u128)], alive: &[
         for &j in cfg.blocks[b].insts.iter().chain(&term).skip(from) { t = step(j, t)?; }
         Some(t)
     };
-    let Some(dst) = lane_read(&cfg.insts[i]) else { return false };
+    let Some(dst) = lane_read(&cfg.insts[i], rfl_per_lane) else { return false };
     let mut at: Vec<u128> = vec![0; cfg.blocks.len()];
     let mut work = Vec::new();
     let next = |b: usize, t: u128, at: &mut Vec<u128>, work: &mut Vec<usize>| {
@@ -730,11 +759,11 @@ fn vgprs_alive(cfg: &Cfg, known: &[Option<Known>]) -> Vec<Vregs> {
 /// `v_readlane sB, vX, 0` (the instructions `w`), with every lane in EXEC and neither sA nor
 /// vX read after. Each half keeps its own lane 0 of vX at the third, and the two are folded
 /// when the halves next meet (`Item::Reduce`); the first two are not lowered (`How::Folded`).
-fn fold(cfg: &Cfg, w: &[usize], known: &[Option<Known>], alive: &[u128], valive: &[Vregs]) -> Option<Fold> {
+fn fold(cfg: &Cfg, w: &[usize], known: &[Option<Known>], alive: &[u128], valive: &[Vregs], rfl_per_lane: &BTreeSet<u64>) -> Option<Fold> {
     let [d1, d2, d3] = [w[0], w[1], w[2]].map(|i| &cfg.insts[i]);
     let field = |d: &Decoded, f| rdna2::field_value(d.enc, &d.words, f);
     let lane = |d: &Decoded, n: u64| d.inst.name == "V_READLANE_B32" && field(d, "SRC1") == Some(128 + n);
-    let (sa, sb) = (lane_read(d1)? as u64, lane_read(d3)? as u64);
+    let (sa, sb) = (lane_read(d1, rfl_per_lane)? as u64, lane_read(d3, rfl_per_lane)? as u64);
     let x = field(d1, "SRC0").filter(|&v| v >= 256)?;
     if !lane(d1, 32) || !lane(d3, 0) || field(d3, "SRC0") != Some(x) || !known[w[0]]?.ones { return None; }
     let op = match d2.inst.name {
@@ -754,8 +783,13 @@ fn fold(cfg: &Cfg, w: &[usize], known: &[Option<Known>], alive: &[u128], valive:
 }
 
 /// The destination of a lane read whose value can wait for a later meet (lazy form).
-fn lane_read(d: &Decoded) -> Option<u8> {
-    if !matches!(d.inst.name, "V_READLANE_B32" | "V_READFIRSTLANE_B32") || d.variant != Variant::Plain { return None; }
+fn lane_read(d: &Decoded, rfl_per_lane: &BTreeSet<u64>) -> Option<u8> {
+    if !matches!(d.inst.name, "V_READLANE_B32" | "V_READFIRSTLANE_B32")
+        || d.variant != Variant::Plain
+        || rfl_per_lane.contains(&d.pc)
+    {
+        return None;
+    }
     match rdna2::sgpr_uses(d).1[..] {
         [r] if r <= 105 => Some(r as u8),
         _ => None,
@@ -775,7 +809,7 @@ struct Apart {
 /// it, and what they give each other when they do (`meet`). `wait`: `d` is a lane read
 /// that keeps its value.
 #[allow(clippy::too_many_arguments)]
-fn lazy_step(d: &Decoded, i: usize, u: Uses, touch: (u128, u128), after: u128, wait: bool, meet: bool, folds: &BTreeMap<usize, Fold>, h: &mut Apart) -> (bool, Vec<Item>) {
+fn lazy_step(d: &Decoded, i: usize, u: Uses, touch: (u128, u128), after: u128, wait: bool, meet: bool, folds: &BTreeMap<usize, Fold>, rfl_per_lane: &BTreeSet<u64>, h: &mut Apart) -> (bool, Vec<Item>) {
     // right in both halves before `d`: what it reads whole, and what its SCC is made of
     let mut need = u.read & !SCC;
     if after & u.if_live & SCC != 0 { need |= u.inputs; }
@@ -810,7 +844,7 @@ fn lazy_step(d: &Decoded, i: usize, u: Uses, touch: (u128, u128), after: u128, w
         h.stale &= !u.written;
     }
     h.lane.retain(|&r, _| touch.1 >> r & 1 == 0);
-    if let (true, Some(dst)) = (wait, lane_read(d)) {
+    if let (true, Some(dst)) = (wait, lane_read(d, rfl_per_lane)) {
         let slot = (0..).find(|s| h.lane.values().all(|e| e.1 != *s)).unwrap_or(0);
         let exec = d.inst.name == "V_READFIRSTLANE_B32" && h.stale & EXEC != 0;
         h.lane.insert(dst, (i, slot, exec));
@@ -825,12 +859,12 @@ type Meets = (BTreeMap<usize, Vec<Item>>, BTreeMap<usize, (u8, bool)>);
 /// value is still due where on another it is not: `eager` next time), or none when the
 /// program is not for the lazy form. `folds`: the lane reads that keep a reduction's half.
 #[allow(clippy::too_many_arguments)]
-fn lazy_meets(cfg: &Cfg, info: &[Uses], touch: &[(u128, u128)], after: &[u128], live: &[u128], eager: &BTreeSet<usize>, folds: &BTreeMap<usize, Fold>) -> Result<Meets, Vec<usize>> {
-    let waits = |i: usize| lane_read(&cfg.insts[i]).is_some() && !eager.contains(&i);
+fn lazy_meets(cfg: &Cfg, info: &[Uses], touch: &[(u128, u128)], after: &[u128], live: &[u128], eager: &BTreeSet<usize>, folds: &BTreeMap<usize, Fold>, rfl_per_lane: &BTreeSet<u64>) -> Result<Meets, Vec<usize>> {
+    let waits = |i: usize| lane_read(&cfg.insts[i], rfl_per_lane).is_some() && !eager.contains(&i);
     let run = |b: usize, mut h: Apart, sites: &BTreeSet<usize>, see: &mut dyn FnMut(usize, bool, Vec<Item>, &Apart)| -> Apart {
         let term = if let Term::Cond(i, ..) = cfg.blocks[b].term { Some(i) } else { None };
         for &i in cfg.blocks[b].insts.iter().chain(&term) {
-            let (must, items) = lazy_step(&cfg.insts[i], i, info[i], touch[i], after[i], waits(i), sites.contains(&i), folds, &mut h);
+            let (must, items) = lazy_step(&cfg.insts[i], i, info[i], touch[i], after[i], waits(i), sites.contains(&i), folds, rfl_per_lane, &mut h);
             see(i, must, items, &h);
         }
         h
@@ -895,7 +929,7 @@ fn lazy_meets(cfg: &Cfg, info: &[Uses], touch: &[(u128, u128)], after: &[u128], 
             let Some(h) = at[b].clone() else { continue };
             run(b, h, &sites, &mut |i, _, items, h| {
                 if !items.is_empty() { same &= meet.insert(i, items.clone()).map_or(true, |old| old == items); }
-                if let (true, Some(dst)) = (waits(i), lane_read(&cfg.insts[i])) {
+                if let (true, Some(dst)) = (waits(i), lane_read(&cfg.insts[i], rfl_per_lane)) {
                     let e = h.lane.get(&dst).map_or((0, false), |e| (e.1, e.2));
                     same &= lane.insert(i, e).map_or(true, |old| old == e);
                 }
@@ -1019,14 +1053,19 @@ pub(super) fn plan(cfg: &Cfg) -> Plan {
     plan_of(cfg, false, true, false, Tid::default())
 }
 
+#[cfg(test)]
+pub(super) fn plan_of(cfg: &Cfg, skip: bool, batch: bool, lazy: bool, tid: Tid) -> Plan {
+    plan_of_with_rfl(cfg, skip, batch, lazy, tid, &BTreeSet::new())
+}
+
 /// `skip`: also find the EXEC branches the halves take each on their own (compute programs).
 /// `batch`: exchange up to three compare ballots together (larger exchange slots).
 /// `lazy`: the lazy form (compute programs), with neither demands nor batches.
-pub(super) fn plan_of(cfg: &Cfg, skip: bool, batch: bool, lazy: bool, tid: Tid) -> Plan {
+pub(super) fn plan_of_with_rfl(cfg: &Cfg, skip: bool, batch: bool, lazy: bool, tid: Tid, rfl_per_lane: &BTreeSet<u64>) -> Plan {
     let idioms = super::idioms::enabled();
     let (skip, lazy) = (skip && idioms, lazy && idioms);
-    let mut base: Vec<_> = cfg.insts.iter().map(uses).collect();
-    let uniform_reads = super::idioms::uniform_reads(cfg);
+    let mut base: Vec<_> = cfg.insts.iter().map(|d| uses_with_rfl(d, rfl_per_lane)).collect();
+    let uniform_reads = super::idioms::uniform_reads_with_rfl(cfg, rfl_per_lane);
     if !skip && !lazy {
         let after = super::idioms::local_votes(cfg, &mut base);
         let mut p = Plan { uniform_reads, ..Default::default() };
@@ -1094,15 +1133,15 @@ pub(super) fn plan_of(cfg: &Cfg, skip: bool, batch: bool, lazy: bool, tid: Tid) 
     let mut eager = BTreeSet::new();
     let mut folds = BTreeMap::new();
     if lazy {
-        let known = known(cfg, &base, &touch, tid);
-        let alone: Vec<_> = cfg.insts.iter().enumerate().map(|(i, d)| alone(d, base[i], known[i].as_ref()?)).collect();
+        let known = known(cfg, &base, &touch, tid, rfl_per_lane);
+        let alone: Vec<_> = cfg.insts.iter().enumerate().map(|(i, d)| alone(d, base[i], known[i].as_ref()?, rfl_per_lane)).collect();
         for (i, a) in alone.into_iter().enumerate() {
             match a {
                 Some((How::LaneBit(n), _)) => {
                     base[i] = Uses { inputs: EXEC, if_live: base[i].written, uniform: true, ..base[i] };
                     how.insert(i, How::LaneBit(n));
                 }
-                Some((How::OwnFirst, none)) if !none || only_lanes_depend(cfg, &base, &touch, &alive, i) => {
+                Some((How::OwnFirst, none)) if !none || only_lanes_depend(cfg, &base, &touch, &alive, i, rfl_per_lane) => {
                     base[i].read &= !EXEC;
                     eager.insert(i);
                     how.insert(i, How::OwnFirst);
@@ -1113,7 +1152,7 @@ pub(super) fn plan_of(cfg: &Cfg, skip: bool, batch: bool, lazy: bool, tid: Tid) 
         // the reductions whose last step waits for a meet
         let valive = vgprs_alive(cfg, &known);
         for w in cfg.blocks.iter().flat_map(|b| b.insts.windows(3)) {
-            let Some(op) = fold(cfg, w, &known, &alive, &valive) else { continue };
+            let Some(op) = fold(cfg, w, &known, &alive, &valive, rfl_per_lane) else { continue };
             how.extend([(w[0], How::Folded), (w[1], How::Folded)]);
             eager.insert(w[0]);
             folds.insert(w[2], op);
@@ -1138,15 +1177,15 @@ pub(super) fn plan_of(cfg: &Cfg, skip: bool, batch: bool, lazy: bool, tid: Tid) 
         for &i in &left { info[i].read &= !SCC; }
         // (a lane read that waits has its half's EXEC word with it instead)
         for (i, d) in cfg.insts.iter().enumerate() {
-            if lazy && lane_read(d).is_some() && !eager.contains(&i) { info[i].read &= !EXEC; }
+            if lazy && lane_read(d, rfl_per_lane).is_some() && !eager.contains(&i) { info[i].read &= !EXEC; }
         }
         let (entry, a) = demand(cfg, &info);
         after = a;
         if lazy {
-            match lazy_meets(cfg, &info, &touch, &after, &live_in, &eager, &folds) {
+            match lazy_meets(cfg, &info, &touch, &after, &live_in, &eager, &folds, rfl_per_lane) {
                 Ok(m) => held = m,
                 Err(odd) => {
-                    if odd.is_empty() { return plan_of(cfg, skip, batch, false, tid); }
+                    if odd.is_empty() { return plan_of_with_rfl(cfg, skip, batch, false, tid, rfl_per_lane); }
                     eager.extend(odd);
                     continue;
                 }
@@ -1154,14 +1193,14 @@ pub(super) fn plan_of(cfg: &Cfg, skip: bool, batch: bool, lazy: bool, tid: Tid) 
         }
         // a branch that turns out to need the whole EXEC adds exchanges: look again
         meets = cfg.insts.iter().enumerate().map(|(i, d)| {
-            if lazy { held.0.contains_key(&i) || !matches!(how.get(&i), Some(How::OwnFirst | How::Folded)) && may_meet(d, info[i], 0) } else { may_meet(d, info[i], after[i]) }
+            if lazy { held.0.contains_key(&i) || !matches!(how.get(&i), Some(How::OwnFirst | How::Folded)) && may_meet(d, info[i], 0, rfl_per_lane) } else { may_meet(d, info[i], after[i], rfl_per_lane) }
         }).collect();
         let whole: Vec<_> = branches.iter().filter(|&&(b, i)| {
             local.contains(&i) && !skip_is_local(cfg, b, &info, &touch, &meets, &live_in, &entry)
         }).map(|&(_, i)| i).collect();
         // (by address: every copy of a loop's end is lowered the same)
         let stay: BTreeSet<u64> = ends.iter().filter(|&&(b, i, _)| {
-            left.contains(&i) && !leave_is_local(cfg, b, &info, &touch, &meets, &live_in)
+            left.contains(&i) && !leave_is_local(cfg, b, &info, &touch, &meets, &live_in, rfl_per_lane)
         }).map(|&(_, i, _)| cfg.insts[i].pc).collect();
         if whole.is_empty() && stay.is_empty() { break; }
         for i in whole { local.remove(&i); }
@@ -1189,7 +1228,7 @@ pub(super) fn plan_of(cfg: &Cfg, skip: bool, batch: bool, lazy: bool, tid: Tid) 
                 p.how.extend(h.map(|h| (d.pc, h)));
             }
         }
-        if !same { return plan_of(cfg, skip, batch, false, tid); }
+        if !same { return plan_of_with_rfl(cfg, skip, batch, false, tid, rfl_per_lane); }
         p.meet.retain(|_, items| !items.is_empty());
         p.apart = p.meet.is_empty() && apart(cfg, &info, &touch, &how, &meets);
         return p;
