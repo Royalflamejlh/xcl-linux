@@ -34,6 +34,8 @@ enum Dead {
     /// a reference of XCL's own to a superseded target, whose tiles then leave the shared pages
     /// (`hold_unmap`)
     Unmap(usize),
+    /// a reference to a resource XCL owns (`hold_own`)
+    Own(usize),
 }
 
 struct Batch {
@@ -300,6 +302,17 @@ pub fn hold_unmap(res: ID3D12Resource) {
     start_thread();
 }
 
+/// A resource XCL owns that lists in flight may name (the copy buffer of an alias pair whose
+/// textures the title released, `alias_copy`) is let go as the title's own resources are: once
+/// every queue is past a fence value signalled after this. `XCL_LATE_RELEASE=0`: now.
+pub fn hold_own(res: ID3D12Resource) {
+    if !enabled() {
+        return drop(res);
+    }
+    HELD.lock().unwrap().get_or_insert_with(Held::default).open.push(Dead::Own(res.into_raw() as usize));
+    start_thread();
+}
+
 /// Release what every queue XCL knows of is past: the title's, the tile-mapping one, the
 /// upload ones.
 pub unsafe fn drain_known(seal_now: bool) {
@@ -335,6 +348,10 @@ pub unsafe fn drain_known(seal_now: bool) {
             }
             Dead::Heap(h) => {
                 drop(ID3D12Heap::from_raw(h as *mut c_void));
+                continue;
+            }
+            Dead::Own(r) => {
+                drop(ID3D12Resource::from_raw(r as *mut c_void));
                 continue;
             }
             Dead::Unmap(r) => {
