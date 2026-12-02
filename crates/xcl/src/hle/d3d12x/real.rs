@@ -28,6 +28,7 @@ use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::*;
 use windows_sys::core::GUID;
 
@@ -2575,6 +2576,50 @@ fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_
 /// and buffers, XCL's blocks outside its arena pool
 const COHERENT_KEPT: usize = 128 << 20;
 
+static SRGB_TEXTURES: Sharded<u32> = Sharded::new();
+/// Live entries of `SRGB_TEXTURES`: 0 (no such texture, or `XCL_SRGB_TYPELESS=0`) keeps the
+/// table's locks off the hot paths (resource release, view creation).
+static SRGB_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+fn srgb_textures_live() -> bool {
+    SRGB_LIVE.load(Ordering::Relaxed) != 0
+}
+
+fn srgb_texture_forget(res: usize) {
+    if srgb_textures_live() && SRGB_TEXTURES.remove(res).is_some() {
+        SRGB_LIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The title's typed format, for an sRGB texture XCL made typeless for UAVs.
+fn srgb_view_format(res: usize, pc_format: u32) -> Option<u32> {
+    if matches!(pc_format, 27 | 90 | 92) && srgb_textures_live() {
+        return SRGB_TEXTURES.get(res).filter(|&f| super::device_x::srgb_typeless_family(f) == Some(pc_format));
+    }
+    None
+}
+
+pub(super) fn console_format_of(res: usize, pc_format: u32) -> u32 {
+    srgb_view_format(res, pc_format).unwrap_or(pc_format)
+}
+
+pub(super) unsafe fn note_srgb_texture(res: *mut c_void, x: &[u8; 0x38]) {
+    let Some(format) = super::device_x::srgb_uav_format(x) else { return };
+    let Some(rd) = desc_of(res) else { return };
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    static STRIPPED: AtomicU64 = AtomicU64::new(0);
+    if rd.Flags.0 & 4 != 0 && super::device_x::srgb_typeless_family(format) == Some(rd.Format.0 as u32) {
+        if SRGB_TEXTURES.insert(res as usize, format).is_none() {
+            SRGB_LIVE.fetch_add(1, Ordering::Relaxed);
+        }
+        let n = KEPT.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::xlog_info!("D3D12.X: sRGB texture {}x{} fmt {format} kept with unordered access as TYPELESS ({n} kept)", rd.Width, rd.Height);
+    } else if rd.Flags.0 & 4 == 0 {
+        let n = STRIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::xlog_info!("D3D12.X: sRGB texture {}x{} fmt {format} stripped of unordered access ({n} stripped)", rd.Width, rd.Height);
+    }
+}
+
 unsafe fn place_console_texture(this: *mut c_void, desc: usize, state: usize, clear: usize, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
     let u = crate::gpu::uma::get()?;
     if ppv.is_null() || !crate::gpu::shader::readable(desc, 0x38) {
@@ -3126,6 +3171,7 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         }
         super::depth_uav::forget(this as usize);
         super::alias_copy::forget(this as usize);
+        srgb_texture_forget(this as usize);
         super::barrier_groups::forget(this as usize);
         super::cast_list::forget(this as usize);
         let final_state = super::title_textures::forget(this as usize);
@@ -3773,6 +3819,23 @@ fn default_uav_desc(rd: &D3D12_RESOURCE_DESC, fmt: u32) -> D3D12_UNORDERED_ACCES
     d
 }
 
+/// The format of an SRV / RTV of a texture XCL made typeless for UAVs (`srgb` = the title's
+/// sRGB format): with no format or the typeless family the title's sRGB one; an explicit typed
+/// format of the family (e.g. UNORM to read the bytes raw) is the title's own and stays.
+fn srgb_or_explicit(srgb: Option<u32>, resource: u32, view: u32) -> Option<u32> {
+    srgb.map(|s| if view == 0 || view == resource { s } else { view })
+}
+
+fn pc_uav_format(resource: u32, srgb: Option<u32>, view: u32) -> u32 {
+    if let Some(format) = srgb {
+        // no format, the typeless family or the sRGB one: the linear sibling; an explicit typed
+        // format of the family (UNORM, UINT, SNORM, SINT) is the title's own and stays
+        return if view == 0 || view == resource || view == format { super::device_x::srgb_uav_linear_format(format) } else { view };
+    }
+    let mapped = super::device_x::pc_uav_linear_format(if view == 0 { resource } else { view });
+    super::device_x::pc_shader_view_format(resource, mapped)
+}
+
 /// Device #19 wrapper: guards non-depth texture UAVs against sRGB or host-unsupported
 /// `D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW` formats (preventing `0x887A0001`)
 /// before delegating to `dev_create_uav_x`.
@@ -3803,8 +3866,7 @@ unsafe fn dev_create_uav_checked_inner(
             let mut patched = desc.as_ref().copied();
             let raw_fmt = patched.as_ref().map_or(0, |d| d.Format.0 as u32);
             let res_fmt = rd.Format.0 as u32;
-            let mapped_fmt = super::device_x::pc_uav_linear_format(if raw_fmt == 0 { res_fmt } else { raw_fmt });
-            let eff_fmt = super::device_x::pc_shader_view_format(res_fmt, mapped_fmt);
+            let eff_fmt = pc_uav_format(res_fmt, srgb_view_format(res as usize, res_fmt), raw_fmt);
             if let Some(c) = patched.as_mut() {
                 if eff_fmt != 0 && (eff_fmt != raw_fmt && (raw_fmt != 0 || eff_fmt != res_fmt)) {
                     c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(eff_fmt as i32);
@@ -3896,8 +3958,7 @@ fn default_dsv(d: &D3D12_RESOURCE_DESC) -> Option<D3D12_DEPTH_STENCIL_VIEW_DESC>
 
 /// A shader view `v` (None: the resource's default one) of `rd` with the PC's format names
 /// (`device_x::pc_shader_view_format`) – None: as it is.
-fn pc_srv(rd: &D3D12_RESOURCE_DESC, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+fn pc_srv(rd: &D3D12_RESOURCE_DESC, srgb: Option<u32>, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
     if rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         return None;
     }
@@ -3905,24 +3966,34 @@ fn pc_srv(rd: &D3D12_RESOURCE_DESC, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>)
     let mut out = match v {
         Some(v) => *v,
         None => {
-            // only a typeless depth buffer needs a description of its own
-            if !matches!(rf, 19 | 39 | 44 | 53) {
+            if srgb.is_none() && !matches!(rf, 19 | 39 | 44 | 53) {
                 return None;
             }
             let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC { Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
             let slices = u32::from(rd.DepthOrArraySize);
-            // a multisampled depth buffer has only the MS view dimensions
-            match (rd.SampleDesc.Count > 1, slices > 1) {
-                (true, true) => {
+            match (rd.Dimension, rd.SampleDesc.Count > 1, slices > 1) {
+                (D3D12_RESOURCE_DIMENSION_TEXTURE1D, _, true) if srgb.is_some() => {
+                    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+                    v.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV { MipLevels: u32::MAX, ArraySize: slices, ..Default::default() };
+                }
+                (D3D12_RESOURCE_DIMENSION_TEXTURE1D, _, false) if srgb.is_some() => {
+                    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+                    v.Anonymous.Texture1D = D3D12_TEX1D_SRV { MipLevels: u32::MAX, ..Default::default() };
+                }
+                (D3D12_RESOURCE_DIMENSION_TEXTURE3D, _, _) if srgb.is_some() => {
+                    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                    v.Anonymous.Texture3D = D3D12_TEX3D_SRV { MipLevels: u32::MAX, ..Default::default() };
+                }
+                (_, true, true) => {
                     v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
                     v.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_SRV { FirstArraySlice: 0, ArraySize: slices };
                 }
-                (true, false) => v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS,
-                (false, true) => {
+                (_, true, false) => v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS,
+                (_, false, true) => {
                     v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
                     v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MipLevels: u32::MAX, ArraySize: slices, ..Default::default() };
                 }
-                (false, false) => {
+                (_, false, false) => {
                     v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                     v.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: u32::MAX, ..Default::default() };
                 }
@@ -3933,7 +4004,7 @@ fn pc_srv(rd: &D3D12_RESOURCE_DESC, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>)
     if out.ViewDimension == D3D12_SRV_DIMENSION_BUFFER || out.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
         return None;
     }
-    let f = super::device_x::pc_shader_view_format(rf, out.Format.0 as u32);
+    let f = srgb_or_explicit(srgb, rf, out.Format.0 as u32).unwrap_or_else(|| super::device_x::pc_shader_view_format(rf, out.Format.0 as u32));
     let stencil = super::device_x::stencil_view(rf, f);
     if v.is_some() && f == out.Format.0 as u32 && !stencil {
         return None;
@@ -3992,7 +4063,7 @@ unsafe fn dev_create_srv_inner(this: *mut c_void, res: *mut c_void, desc: *const
     };
     // a depth buffer's view in the formats the PC has for it (a D24S8 format itself, R16_UNORM of
     // a D16S8 buffer …: an invalid call, the device removed)
-    if let Some(v) = ID3D12Resource::from_raw_borrowed(&res).and_then(|r| pc_srv(&r.GetDesc(), copy.as_ref())) {
+    if let Some(v) = desc_of(res).and_then(|rd| pc_srv(&rd, srgb_view_format(res as usize, rd.Format.0 as u32), copy.as_ref())) {
         copy = Some(v);
     }
     let desc = copy.as_ref().map_or(desc, |c| c as *const _);
@@ -4502,7 +4573,7 @@ fn uav_companion_srv(
     };
 
     if let Some(r) = rd.filter(|_| !null_resource) {
-        if let Some(v) = pc_srv(r, Some(&srv)) {
+        if let Some(v) = pc_srv(r, None, Some(&srv)) {
             srv = v;
         }
     }
@@ -4625,7 +4696,9 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
     };
     // RDNA images have no SRV / UAV distinction: console shaders may read any image UAV slot
     // (`image_load`, `image_sample_*`, `image_get_resinfo` all index `ResourceDescriptorHeap[slot.index]`).
-    let deny_srv = rd.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0;
+    // A stripped sRGB UAV's linear format may also be invalid as a view of the typed resource.
+    let deny_srv = rd.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0
+        || (no_uav && super::device_x::srgb_typeless_family(rd.Format.0 as u32).is_some() && super::device_x::srgb_typeless_enabled());
     if let Some(srv) = uav_companion_srv(Some(&rd), desc.as_ref(), deny_srv) {
         let srv_res = if deny_srv { std::ptr::null_mut() } else { res };
         let g: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 18));
@@ -4720,12 +4793,23 @@ unsafe extern "system" fn dev_create_placed_resource2_x(this: *mut c_void, heap:
 /// PC it is a resource of its own.
 unsafe fn create_display_target(this: *mut c_void, props: usize, desc: usize, state: usize, clear: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
-    let d = super::device_x::pc_resource_desc(&x);
+    let mut clear_buf = [0u8; 24];
+    let mut clear = clear;
+    let mut state = state;
+    let d = if super::device_x::srgb_typeless_enabled() && super::device_x::srgb_uav_format(&x).is_some() {
+        let d = super::device_x::pc_resource_desc_for_device(this, &x);
+        state = super::device_x::pc_initial_state_for_desc(x[0x30] as u32, d[0x30] as u32, state as u32) as usize;
+        clear = super::device_x::pc_clear_for_desc(clear as *const c_void, &x, &d, &mut clear_buf) as usize;
+        d
+    } else {
+        super::device_x::pc_resource_desc(&x)
+    };
     let hr = dev_create_committed_resource(this, props, 0, d.as_ptr() as usize, state, clear, riid, ppv);
     if hr < 0 || ppv.is_null() || (*ppv).is_null() {
         crate::xlog_warn!("D3D12.X: display target: {hr:#x}; desc {x:02x?}");
         return hr;
     }
+    note_srgb_texture(*ppv, &x);
     let size = crate::hle::xg::Texture::new(&x).map_or(0, |t| t.size()) as usize;
     let at = if size > 0 { crate::hle::kernelx::runtime_alloc(size, crate::hle::kernelx::D3D_DISPLAY_TARGET) } else { None };
     if let Some(p) = at {
@@ -4782,27 +4866,28 @@ unsafe extern "system" fn dev_create_committed_resource_x(this: *mut c_void, pro
     // not placed in unified memory (e.g. its coherent window kept for readback heaps): a PC
     // resource of the PC's description – the console's flag bits (0x1000000, 0x300000 …) and
     // alignments made the PC refuse Fortnite's 3264x1836 scene targets (E_INVALIDARG, a crash)
-    let original = (console_desc != 0 && crate::gpu::shader::readable(console_desc, 0x38))
+    let x = (console_desc != 0 && crate::gpu::shader::readable(console_desc, 0x38))
         .then(|| (console_desc as *const [u8; 0x38]).read_unaligned());
-    let pc_full = original.as_ref().map(|d| super::device_x::pc_resource_desc_for_device(this, d));
+    let pc_full = x.as_ref().map(|x| super::device_x::pc_resource_desc_for_device(this, x));
     let desc = pc_full.as_ref().map_or(desc, |d| d.as_ptr() as usize);
     let mut clear_buf = [0u8; 24];
-    let clear = match pc_full.as_ref() {
-        Some(d) => super::device_x::pc_clear_for_desc(clear as *const c_void, u32::from_le_bytes(d[0x20..0x24].try_into().unwrap()), &mut clear_buf),
+    let clear = match x.as_ref().zip(pc_full.as_ref()) {
+        Some((x, d)) => super::device_x::pc_clear_for_desc(clear as *const c_void, x, d, &mut clear_buf),
         None => super::device_x::pc_clear(clear as *const c_void, &mut clear_buf),
     } as usize;
     // console-only state bits (e.g. 0x100000 on a display target) are not the PC's; a resource
     // the PC description took ALLOW_UNORDERED_ACCESS from does not start as a UAV
-    let st = pc_full.as_ref().map_or(state as u32 & PC_RESOURCE_STATES, |d| {
-        let orig_flags = u32::from_le_bytes((console_desc as *const [u8; 0x38]).read_unaligned()[0x30..0x34].try_into().unwrap());
+    let st = x.as_ref().zip(pc_full.as_ref()).map_or(state as u32 & PC_RESOURCE_STATES, |(x, d)| {
+        let orig_flags = u32::from_le_bytes(x[0x30..0x34].try_into().unwrap());
         let pc_flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
         super::device_x::pc_initial_state_for_desc(orig_flags, pc_flags, state as u32)
     });
     let hr = dev_create_committed_resource(this, props, flags, desc, st as usize, clear, riid, ppv);
-    if hr >= 0 && pc_full.is_some() && !ppv.is_null() && !(*ppv).is_null() {
-        super::depth_uav::note_created(*ppv, &(console_desc as *const [u8; 0x38]).read_unaligned(), None, st);
+    if let Some(x) = x.as_ref().filter(|_| hr >= 0 && !ppv.is_null() && !(*ppv).is_null()) {
+        note_srgb_texture(*ppv, x);
+        super::depth_uav::note_created(*ppv, x, None, st);
         super::barrier_groups::note_created(*ppv as usize, st);
-        super::lut3d::created("CreateCommittedResource (a PC resource: not in the title's memory)", *ppv, Some(&(console_desc as *const [u8; 0x38]).read_unaligned()), None, false, st);
+        super::lut3d::created("CreateCommittedResource (a PC resource: not in the title's memory)", *ppv, Some(x), None, false, st);
     }
     if hr < 0 {
         let pw = |o: usize| if props == 0 { 0 } else { *((props + o) as *const u32) };
@@ -4813,8 +4898,8 @@ unsafe extern "system" fn dev_create_committed_resource_x(this: *mut c_void, pro
             pw(8)
         );
     } else if !ppv.is_null() && !(*ppv).is_null() {
-        if let Some(original) = original.as_ref() {
-            remember_committed_bc_layout_size(*ppv, original);
+        if let Some(x) = x.as_ref() {
+            remember_committed_bc_layout_size(*ppv, x);
         }
     }
     hr
@@ -5408,9 +5493,12 @@ pub(super) const PC_RESOURCE_STATES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 |
 /// bits dropped). Logged with the console's values.
 pub(super) unsafe extern "system" fn dev_create_placed_resource_x(this: *mut c_void, heap: usize, offset: usize, desc: usize, state: usize, clear: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     let hr = placed_in_heap_x(this, heap, offset, desc, state, clear, riid, ppv);
-    if hr >= 0 && super::lut3d::created_on() && !ppv.is_null() && desc != 0 && crate::gpu::shader::readable(desc, 0x38) {
+    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() && desc != 0 && crate::gpu::shader::readable(desc, 0x38) {
         let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
-        super::lut3d::created(&format!("CreatePlacedResource (heap {heap:#x} at {offset:#x}: the PC's memory, not kept in step)"), *ppv, Some(&x), None, false, state as u32 & PC_RESOURCE_STATES);
+        note_srgb_texture(*ppv, &x);
+        if super::lut3d::created_on() {
+            super::lut3d::created(&format!("CreatePlacedResource (heap {heap:#x} at {offset:#x}: the PC's memory, not kept in step)"), *ppv, Some(&x), None, false, state as u32 & PC_RESOURCE_STATES);
+        }
     }
     hr
 }
@@ -5441,15 +5529,18 @@ unsafe fn placed_in_heap_x(this: *mut c_void, heap: usize, offset: usize, desc: 
     if let Some(hr) = own_memory_if_larger_on_the_pc(this, heap, offset, desc, state, clear, riid, ppv) {
         return hr;
     }
-    let hr = dev_create_placed_resource(this, heap, offset, desc, state, clear, riid, ppv);
-    if hr >= 0 || desc == 0 || !crate::gpu::shader::readable(desc, 0x38) {
-        return hr;
+    if desc == 0 || !crate::gpu::shader::readable(desc, 0x38) {
+        return dev_create_placed_resource(this, heap, offset, desc, state, clear, riid, ppv);
     }
     let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
-    let d = super::device_x::pc_resource_desc(&x);
-    let st = super::device_x::pc_initial_state(u32::from_le_bytes(x[0x30..0x34].try_into().unwrap()), state as u32);
+    let srgb = super::device_x::srgb_typeless_enabled() && super::device_x::srgb_uav_format(&x).is_some();
+    let original_hr = (!srgb).then(|| dev_create_placed_resource(this, heap, offset, desc, state, clear, riid, ppv));
+    if let Some(hr) = original_hr.filter(|&hr| hr >= 0) {
+        return hr;
+    }
+    let (d, st) = pc_heap_placement_desc(this, &x, state as u32, srgb);
     let mut clear_buf2 = [0u8; 24];
-    let clear_d = super::device_x::pc_clear_for_desc(clear as *const c_void, u32::from_le_bytes(d[0x20..0x24].try_into().unwrap()), &mut clear_buf2) as usize;
+    let clear_d = super::device_x::pc_clear_for_desc(clear as *const c_void, &x, &d, &mut clear_buf2) as usize;
     let hr2 = dev_create_placed_resource(this, heap, offset, d.as_ptr() as usize, st as usize, clear_d, riid, ppv);
     let heap_desc = pc_heap_desc(heap);
     let pc_size = pc_allocation_size(this, &d);
@@ -5463,7 +5554,7 @@ unsafe fn placed_in_heap_x(this: *mut c_void, heap: usize, offset: usize, desc: 
         _ => None,
     };
     static N: AtomicU64 = AtomicU64::new(0);
-    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+    if let Some(hr) = original_hr.filter(|_| N.fetch_add(1, Ordering::Relaxed) < 8) {
         let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
         let sizes = format!(
             "heap {:#x} bytes, PC size {:#x}{}",
@@ -5485,6 +5576,17 @@ unsafe fn placed_in_heap_x(this: *mut c_void, heap: usize, offset: usize, desc: 
     hr
 }
 
+unsafe fn pc_heap_placement_desc(this: *mut c_void, x: &[u8; 0x38], state: u32, srgb: bool) -> ([u8; 0x38], u32) {
+    let flags = u32::from_le_bytes(x[0x30..0x34].try_into().unwrap());
+    if srgb {
+        let d = super::device_x::pc_resource_desc_for_device(this, x);
+        let st = super::device_x::pc_initial_state_for_desc(flags, d[0x30] as u32, state);
+        (d, st)
+    } else {
+        (super::device_x::pc_resource_desc(x), super::device_x::pc_initial_state(flags, state))
+    }
+}
+
 /// A texture the title placed in a heap by the console's size (`get_resource_allocation_info_x`
 /// answers with XG's), when the PC's is larger: placed at the console's offset it would cover
 /// the start of whatever the title placed after it, and each would write over the other.
@@ -5502,15 +5604,15 @@ unsafe fn own_memory_if_larger_on_the_pc(this: *mut c_void, heap: usize, offset:
         return None;
     }
     let console = crate::hle::xg::Texture::new(&x).ok()?.size();
-    let d = super::device_x::pc_resource_desc(&x);
+    let srgb = super::device_x::srgb_typeless_enabled() && super::device_x::srgb_uav_format(&x).is_some();
+    let (d, st) = pc_heap_placement_desc(this, &x, state as u32, srgb);
     let pc = pc_allocation_size(this, &d);
     if console == u64::MAX || pc == u64::MAX || pc <= console {
         return None;
     }
     let h = pc_heap_desc(heap)?;
-    let st = super::device_x::pc_initial_state(u32::from_le_bytes(x[0x30..0x34].try_into().unwrap()), state as u32);
     let mut clear_buf = [0u8; 24];
-    let clear = super::device_x::pc_clear_for_desc(clear as *const c_void, u32::from_le_bytes(d[0x20..0x24].try_into().unwrap()), &mut clear_buf) as usize;
+    let clear = super::device_x::pc_clear_for_desc(clear as *const c_void, &x, &d, &mut clear_buf) as usize;
     let mut hr = dev_create_committed_resource(this, &h.Properties as *const _ as usize, 0, d.as_ptr() as usize, st as usize, clear, riid, ppv);
     let mut made_in = st;
     if hr < 0 && st != 0 {
@@ -13865,6 +13967,38 @@ mod root_signature_tests {
 // presentation tracking
 // ---------------------------------------------------------------------------------------
 
+fn default_srgb_rtv(rd: &D3D12_RESOURCE_DESC, format: u32) -> D3D12_RENDER_TARGET_VIEW_DESC {
+    let slices = u32::from(rd.DepthOrArraySize);
+    let mut v = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT(format as i32), ..Default::default() };
+    match (rd.Dimension, slices > 1) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, false) => v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D,
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, true) => {
+            v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
+            v.Anonymous.Texture1DArray.ArraySize = slices;
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, _) => {
+            v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+            v.Anonymous.Texture3D.WSize = slices;
+        }
+        (_, false) => v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D,
+        (_, true) => {
+            v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+            v.Anonymous.Texture2DArray.ArraySize = slices;
+        }
+    }
+    v
+}
+
+fn pc_rtv(rd: Option<&D3D12_RESOURCE_DESC>, srgb: Option<u32>, v: Option<D3D12_RENDER_TARGET_VIEW_DESC>) -> Option<D3D12_RENDER_TARGET_VIEW_DESC> {
+    if let Some(mut v) = v {
+        let rf = rd.map_or(0, |d| d.Format.0 as u32);
+        v.Format = DXGI_FORMAT(srgb_or_explicit(srgb, rf, v.Format.0 as u32).unwrap_or_else(|| super::device_x::pc_shader_view_format(rf, v.Format.0 as u32)) as i32);
+        Some(v)
+    } else {
+        rd.zip(srgb).map(|(d, f)| default_srgb_rtv(d, f))
+    }
+}
+
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const c_void, handle: usize) {
     let _detail = crate::stall::detail_span_if(!super::title_textures::is_own_work(), crate::stall::StallKind::DetailViewDescriptor);
     let _t = crate::hle::api_cost::time_if(
@@ -13874,11 +14008,10 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, usize);
     let f: F = std::mem::transmute(orig_fn(this, slot_of(this, "CreateRenderTargetView")));
     // a view in a console-only format, or of a target made R8G8B8A8 (`device_x::pc_resource_desc`)
-    let mut copy = (!desc.is_null()).then(|| (desc as *const D3D12_RENDER_TARGET_VIEW_DESC).read_unaligned());
-    if let Some(c) = copy.as_mut() {
-        let rf = ID3D12Resource::from_raw_borrowed(&res).map_or(0, |r| r.GetDesc().Format.0 as u32);
-        c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::device_x::pc_shader_view_format(rf, c.Format.0 as u32) as i32);
-    }
+    let rd = if !desc.is_null() || (srgb_textures_live() && SRGB_TEXTURES.contains(res as usize)) { desc_of(res) } else { None };
+    let srgb = rd.as_ref().and_then(|d| srgb_view_format(res as usize, d.Format.0 as u32));
+    let v = (!desc.is_null()).then(|| (desc as *const D3D12_RENDER_TARGET_VIEW_DESC).read_unaligned());
+    let copy = pc_rtv(rd.as_ref(), srgb, v);
     let desc = copy.as_ref().map_or(desc, |c| c as *const _ as *const c_void);
     {
         let _res_guard = UnadoptGuard::new(res);
@@ -16611,6 +16744,68 @@ mod srv_tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC1_UNORM_SRGB;
 
     #[test]
+    fn srgb_typeless_views_keep_the_titles_explicit_formats() {
+        // R8G8B8A8_UNORM_SRGB (29) made R8G8B8A8_TYPELESS (27); B8G8R8A8_UNORM_SRGB (91) -> 90
+        for (srgb, family, linear) in [(29u32, 27u32, 28u32), (91, 90, 87)] {
+            // SRV / RTV: no format or the typeless family -> the sRGB one; explicit stays
+            assert_eq!(srgb_or_explicit(Some(srgb), family, 0), Some(srgb));
+            assert_eq!(srgb_or_explicit(Some(srgb), family, family), Some(srgb));
+            assert_eq!(srgb_or_explicit(Some(srgb), family, srgb), Some(srgb));
+            assert_eq!(srgb_or_explicit(Some(srgb), family, linear), Some(linear), "UNORM read of the raw bytes");
+            // UAV: no format, the family or the sRGB one -> the linear sibling; explicit stays
+            assert_eq!(pc_uav_format(family, Some(srgb), 0), linear);
+            assert_eq!(pc_uav_format(family, Some(srgb), family), linear);
+            assert_eq!(pc_uav_format(family, Some(srgb), srgb), linear);
+            assert_eq!(pc_uav_format(family, Some(srgb), linear), linear);
+        }
+        assert_eq!(pc_uav_format(27, Some(29), 30), 30, "R8G8B8A8_UINT UAV");
+        assert_eq!(pc_uav_format(27, Some(29), 32), 32, "R8G8B8A8_SINT UAV");
+        assert_eq!(srgb_or_explicit(Some(29), 27, 30), Some(30), "R8G8B8A8_UINT SRV");
+        assert_eq!(srgb_or_explicit(None, 28, 0), None, "not a typeless sRGB texture");
+    }
+
+    #[test]
+    fn srgb_typeless_views_use_typed_defaults_and_keep_explicit_ranges() {
+        for (srgb, family, linear) in [(29, 27, 28), (91, 90, 87), (93, 92, 88)] {
+            let rd = D3D12_RESOURCE_DESC {
+                Format: DXGI_FORMAT(family),
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                DepthOrArraySize: 4,
+                MipLevels: 3,
+                ..Default::default()
+            };
+            let title = Some(srgb as u32);
+            let mut srv = pc_srv(&rd, title, None).unwrap();
+            let mut rtv = pc_rtv(Some(&rd), title, None).unwrap();
+            let fmt = pc_uav_format(family as u32, title, 0);
+            let uav = default_uav_desc(&rd, fmt);
+            assert_eq!((srv.Format.0, rtv.Format.0, uav.Format.0), (srgb, srgb, linear));
+            assert_eq!(pc_uav_format(family as u32, title, srgb as u32), fmt);
+            assert_eq!(pc_uav_format(family as u32, title, linear as u32), fmt);
+            assert_eq!(srv.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
+            assert_eq!(rtv.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2DARRAY);
+            assert_eq!(uav.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+            unsafe {
+                assert_eq!(srv.Anonymous.Texture2DArray.MipLevels, u32::MAX);
+                assert_eq!(srv.Anonymous.Texture2DArray.ArraySize, 4);
+                assert_eq!(rtv.Anonymous.Texture2DArray.ArraySize, 4);
+                assert_eq!(uav.Anonymous.Texture2DArray.ArraySize, 4);
+            }
+            srv.Format = DXGI_FORMAT(0);
+            rtv.Format = DXGI_FORMAT(0);
+            srv.Anonymous.Texture2DArray.MostDetailedMip = 1;
+            rtv.Anonymous.Texture2DArray.FirstArraySlice = 2;
+            let srv = pc_srv(&rd, title, Some(&srv)).unwrap();
+            let rtv = pc_rtv(Some(&rd), title, Some(rtv)).unwrap();
+            assert_eq!((srv.Format.0, rtv.Format.0), (srgb, srgb));
+            assert_eq!(unsafe { (srv.Anonymous.Texture2DArray.MostDetailedMip, rtv.Anonymous.Texture2DArray.FirstArraySlice) }, (1, 2));
+            assert!(pc_srv(&rd, None, None).is_none());
+            assert!(pc_rtv(Some(&rd), None, None).is_none());
+        }
+    }
+
+    #[test]
     fn a_cube_view_becomes_the_cube_array_of_one_cube() {
         let cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_BC1_UNORM_SRGB,
@@ -16654,7 +16849,7 @@ mod srv_tests {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
                 ..Default::default()
             };
-            let v = pc_srv(&desc, None).expect("a typeless depth buffer gets a view of its own");
+            let v = pc_srv(&desc, None, None).expect("a typeless depth buffer gets a view of its own");
             assert_eq!(v.Format, DXGI_FORMAT_R24_UNORM_X8_TYPELESS);
             assert_eq!(v.ViewDimension, dimension, "{samples} samples, {slices} slices");
             let a = &v.Anonymous;
@@ -16757,6 +16952,81 @@ mod console_format_query_tests {
             }
             println!("{adapter_name}: created 16384x16384x4 BC1, XG {console_bytes:#x}, D3D12 {pc_bytes:#x}, CPU reserve {bytes:#x}");
             assert_eq!(bytes, 0x2001_0000, "the fallback must cover the XG layout and padding");
+        }
+    }
+
+    #[test]
+    fn gpu_srgb_typeless_uav_clear_and_copy_to_srgb() {
+        use super::super::device_x as x;
+        if !x::srgb_typeless_enabled() {
+            return crate::gpu::recomp::runner::skip_test("XCL_SRGB_TYPELESS=0");
+        }
+        let Some(dev) = device().or_else(|| unsafe {
+            let warp = CreateDXGIFactory1::<IDXGIFactory4>().ok()?.EnumWarpAdapter::<IDXGIAdapter>().ok()?;
+            let mut dev: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).ok()?;
+            dev
+        }) else { return crate::gpu::recomp::runner::skip_test("no GPU or WARP") };
+
+        unsafe {
+            if !x::pc_typed_uav_supported(dev.as_raw(), 28) {
+                return crate::gpu::recomp::runner::skip_test("no R8G8B8A8_UNORM typed UAVs");
+            }
+            let mut src_desc = super::super::title_textures::tests::console_desc(3, 32, 32, 1, 1, 29, 0x105);
+            src_desc[0x30] = 5;
+            let d = x::pc_resource_desc_for_device(dev.as_raw(), &src_desc);
+            let rd: D3D12_RESOURCE_DESC = std::ptr::read_unaligned(d.as_ptr().cast());
+            assert_eq!((rd.Format.0, rd.Flags.0 & 4), (27, 4));
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let clear = D3D12_CLEAR_VALUE { Format: DXGI_FORMAT(29), Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0; 4] } };
+            let mut src: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Some(&clear), &mut src).unwrap();
+            let src = src.unwrap();
+            adopt(dev.as_raw(), Kind::Device);
+            adopt(src.as_raw(), Kind::Resource);
+            note_srgb_texture(src.as_raw(), &src_desc);
+            assert_eq!(console_format_of(src.as_raw() as usize, 27), 29);
+            let make_heap = |Type, Flags| -> ID3D12DescriptorHeap {
+                dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type, Flags, NumDescriptors: 1, NodeMask: 0 }).unwrap()
+            };
+            let visible = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+            let cpu = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+            let rtv = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+            let handle = cpu.GetCPUDescriptorHandleForHeapStart();
+            dev_create_srv_inner(dev.as_raw(), src.as_raw(), std::ptr::null(), handle.ptr as u64);
+            dev_create_rtv(dev.as_raw(), src.as_raw(), std::ptr::null(), rtv.GetCPUDescriptorHandleForHeapStart().ptr);
+            for h in [handle, visible.GetCPUDescriptorHandleForHeapStart()] {
+                dev_create_uav_checked_inner(dev.as_raw(), src.as_raw(), std::ptr::null_mut(), std::ptr::null(), h.ptr as u64);
+            }
+
+            let dst_desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT(29), Flags: D3D12_RESOURCE_FLAG_NONE, ..rd };
+            let mut dst: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &dst_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut dst).unwrap();
+            let dst = dst.unwrap();
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            list.SetDescriptorHeaps(&[Some(visible.clone())]);
+            let values = [128.0 / 255.0, 64.0 / 255.0, 0.0, 1.0];
+            list.ClearUnorderedAccessViewFloat(visible.GetGPUDescriptorHandleForHeapStart(), handle, &src, &values, &[]);
+            let transition = |r: &ID3D12Resource, state| {
+                super::super::list_x::transition(list.as_raw(), r.as_raw() as usize, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            };
+            transition(&src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list.CopyResource(&dst, &src);
+            transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST);
+            let (readback, footprint) = super::super::present::readback_copy(&list, &dst, &dst_desc).unwrap();
+            list.Close().unwrap();
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            crate::gpu::fence::wait(&fence, 1, &dev, None, 10_000).unwrap();
+            dev.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut mapped)).unwrap();
+            let texel = (mapped as *const u8).add(footprint.Offset as usize).cast::<[u8; 4]>().read_unaligned();
+            readback.Unmap(0, None);
+            assert_eq!(texel, [128, 64, 0, 255]);
         }
     }
 

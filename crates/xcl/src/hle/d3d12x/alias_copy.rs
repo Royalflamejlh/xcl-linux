@@ -168,7 +168,7 @@ fn keep(dev: usize, res: usize, va: usize, desc: &D3D12_RESOURCE_DESC, state: u3
     if res == 0 || va == 0 || desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || desc.SampleDesc.Count > 1 || flags & 2 != 0 {
         return;
     }
-    let format = desc.Format.0 as u32;
+    let format = super::real::console_format_of(res, desc.Format.0 as u32);
     let Some(texel) = texel_bytes(format) else { return };
     let shape = Shape { dimension: desc.Dimension.0, width: desc.Width, height: desc.Height, depth: desc.DepthOrArraySize.max(1), mips: desc.MipLevels.max(1), texel };
     let written = flags & 5 != 0;

@@ -1522,7 +1522,8 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     let mut dumps = Vec::new();
     for (tag, res, d) in targets.map_or(Vec::new(), |f| super::targets::to_dump(PRESENTS.load(Ordering::Relaxed), &f)) {
         if let Some((buffer, footprint)) = readback_copy(&p.list, &res, &d) {
-            dumps.push(FrameDump { _source: res, buffer, footprint, format: d.Format, tag });
+            let format = DXGI_FORMAT(super::real::console_format_of(res.as_raw() as usize, d.Format.0 as u32) as i32);
+            dumps.push(FrameDump { _source: res, buffer, footprint, format, tag });
         }
     }
     // and what each depth UAV twin holds (`depth_uav`; it rests in UNORDERED_ACCESS)
@@ -1615,7 +1616,8 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
         }
         if due {
             if let Some((buffer, footprint)) = readback_copy(&p.list, src, desc) {
-                dumps.push(FrameDump { _source: src.clone(), buffer, footprint, format: desc.Format, tag: "frame".into() });
+                let format = DXGI_FORMAT(super::real::console_format_of(src.as_raw() as usize, desc.Format.0 as u32) as i32);
+                dumps.push(FrameDump { _source: src.clone(), buffer, footprint, format, tag: "frame".into() });
             }
         }
         let b2 = [transition(&bb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)];
@@ -1636,7 +1638,8 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
                     return None;
                 }
                 let (buffer, footprint) = readback_copy(&p.list, &res, &d)?;
-                Some((res, buffer, footprint, d.Format))
+                let format = DXGI_FORMAT(super::real::console_format_of(res.as_raw() as usize, d.Format.0 as u32) as i32);
+                Some((res, buffer, footprint, format))
             });
         for (k, (res, buffer, footprint, format)) in targets.enumerate() {
             let tag = if k == 0 { "rt".into() } else { format!("rt{k}") };
@@ -1768,7 +1771,7 @@ pub fn last_frame_dump() -> Option<FrameDumpSample> {
 }
 
 /// a copy of subresource 0 of `src` into a new readback buffer, recorded on `list`
-unsafe fn readback_copy(list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+pub(super) unsafe fn readback_copy(list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     let dev: ID3D12Device = {
         let mut d: Option<ID3D12Device> = None;
         src.GetDevice(&mut d).ok()?;

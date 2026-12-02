@@ -619,6 +619,11 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   writes its memory, or there is room again. Textures a view heap names stay while shaders index
   that heap themselves, unless `XCL_TEXTURE_RELEASE_BY_INDEX=1` (a guess: one that is sampled
   reads zeros until there is room).
+- Single-sampled sRGB textures with unordered access use typeless storage where the adapter
+  supports the matching UNORM UAV. SRVs and RTVs retain sRGB conversion. `XCL_SRGB_TYPELESS=0`
+  restores the previous behavior of dropping unordered access. The log counts the textures
+  that keep or lose unordered access. PC D3D12 has no BGRX typed UAV, so BGRX retains sRGB
+  sampling and rendering with unordered access stripped.
 - `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` enables parallel CPU decompression for file-backed zlib
   requests with virtual destinations. Defaults: four workers and a shared 32 MiB staging budget
   (`XCL_DSTORAGE_WORKERS`, `XCL_DSTORAGE_MEMORY_BUDGET_MIB`). Requests retire in queue order.
