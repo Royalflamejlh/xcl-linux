@@ -2030,3 +2030,6 @@ mod skip_tests {
         assert!(!skip_fails("other", "no GPU"));
     }
 }
+
+#[cfg(test)]
+mod cast_tests;

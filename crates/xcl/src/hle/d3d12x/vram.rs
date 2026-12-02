@@ -2891,6 +2891,8 @@ pub(super) unsafe fn place_on_pages(
     let mut pooled = None;
     let mut spares = 0usize;
     let mut evicted = Vec::new();
+    // (GPU-owned only: sampled ones are pooled by description and state, `recycle_key`)
+    let mut cast = if require_aligned { super::cast_list::for_writer(dev, desc, state) } else { None };
     let is_reservable = {
         let mut g = PAGES.lock().unwrap();
         let pages = g.entry(dev_key).or_insert_with(|| Pages::new(dev)).as_mut()?;
@@ -2949,6 +2951,25 @@ pub(super) unsafe fn place_on_pages(
             (hr, None)
         }
     } else {
+        // a written texture read in another format at its address: one texture, by its cast list
+        if let Some((layout, casts)) = cast.as_ref() {
+            let hr = super::real::dev_create_reserved_resource2(this, &tiled as *const _ as usize, layout.0 as u32, clear as usize, casts, riid, ppv);
+            if hr >= 0 && !(*ppv).is_null() {
+                (hr, None)
+            } else {
+                static REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    crate::xlog_warn!("D3D12.X: cast lists: CreateReservedResource2 of a {}x{} format {} texture with formats {casts:?}: {hr:#x}; made without", desc.Width, desc.Height, desc.Format.0);
+                }
+                cast = None;
+                let hr = super::real::dev_create_reserved_resource(this, &tiled as *const _ as usize, state as usize, clear as usize, riid, ppv);
+                if hr < 0 || (*ppv).is_null() {
+                    log(&format!("{hr:#x}"));
+                    return None;
+                }
+                (hr, None)
+            }
+        } else {
         // CreateReservedResource and GetResourceTiling do not touch `PAGES`; keep them outside the
         // lock so concurrent streaming threads, `before_execute`, and `page_bytes` do not serialize.
         let hr = super::real::dev_create_reserved_resource(this, &tiled as *const _ as usize, state as usize, clear as usize, riid, ppv);
@@ -2957,6 +2978,7 @@ pub(super) unsafe fn place_on_pages(
             return None;
         }
         (hr, None)
+        }
     };
     let raw = *ppv;
     let res = ID3D12Resource::from_raw_borrowed(&raw)?;
@@ -3036,6 +3058,9 @@ pub(super) unsafe fn place_on_pages(
         return None;
     }
     PLACED_TEXTURES.lock().unwrap().get_or_insert_with(HashSet::new).insert(raw as usize);
+    if let Some((_, casts)) = cast {
+        super::cast_list::made(dev_key, raw as usize, va, desc, casts);
+    }
     let (first, own) = owned_pages(va, console_bytes, total as usize).unwrap_or((va, 0));
     let kind = if gpu_owned(desc.Flags.0 as u32) { super::placements::Kind::Target } else { super::placements::Kind::Sampled };
     // (the older targets it supersedes leave the shared pages once the work before is done)

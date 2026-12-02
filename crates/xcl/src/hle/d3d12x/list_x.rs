@@ -6709,6 +6709,18 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
                 b[5] &= !BUFFER_ONLY_STATES;
                 b[6] &= !BUFFER_ONLY_STATES;
             }
+            // (a texture made with a cast list: its read-only states can be read through the views
+            // made on it, `cast_list`; both sides, so every list agrees on its state)
+            if super::cast_list::is_writer((b[2] as u64 | (b[3] as u64) << 32) as usize) {
+                // (the states this list's type has: a COMPUTE list no PIXEL_SHADER_RESOURCE, a
+                // COPY list no shader-resource state)
+                let ty = list_type(this);
+                if ty != D3D12_COMMAND_LIST_TYPE_DIRECT {
+                    super::cast_list::note_other_list(ty);
+                }
+                b[5] = super::cast_list::widen_state(b[5], ty);
+                b[6] = super::cast_list::widen_state(b[6], ty);
+            }
             if b[5] == b[6] {
                 continue;
             }
