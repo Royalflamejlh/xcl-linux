@@ -558,7 +558,7 @@ fn console_heap_cbv_srv_uav_and_sampler_write_expected_abi_descriptors() {
             ..bvh_in
         };
         title_create_srv(hook_srv, raw_dev, null_mut(), &bvh_in, vslot(5));
-        let want_bvh = desc::bvh_words(uma_va, true);
+        let want_bvh = desc::as_srv_words(uma_va);
         assert_eq!(
             console_heap::words_at(rel32(uma, vslot(5))).unwrap(),
             [want_bvh[0], want_bvh[1], want_bvh[2], want_bvh[3], 0, 0, 0, 0]
