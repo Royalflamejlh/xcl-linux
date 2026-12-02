@@ -57,6 +57,12 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   uneven: one took 2.5 s of wall time for 406 ms of GPU work, while the title's physical-page calls took 1.5 s of a
   2 s window. The black or stale 128x128 squares are the title's screen-probe light where its rays miss (more of
   them with `XCL_BVH_EMPTY=1`), not textures.
+- **The split program's cost is its meetings, not its form (2026-12-01).** Folded (one 32-lane wave per console
+  wave) it ran slower, 27.4 against 25.0 ms a frame; translated with no meetings at all (wrong results) one dispatch
+  took 0.4 ms against 10.2. #3625's group barrier (`XCL_WAVE64_SPIN=0`) in place of the counters changed it by
+  nothing (25.9 against 26.4 ms), made a 4x4x4 program 4.7x slower and the frame 1.5-2x slower here (1 run each):
+  not taken. The squares may be counters the title's CPU resets every frame that never reach the card again (the
+  bytes match what was last sent while the GPU's counts are not in XCL's copy); a fix for that is being tried.
 - **The same run reached frame 2,390 and ended at 802 s on the title writing to its own memory** (an access
   violation in the range whose GPU view the view windows serve; upstream #2140 reports a failfast a few bytes away,
   on Linux). Being looked into.
