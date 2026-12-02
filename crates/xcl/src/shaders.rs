@@ -2591,9 +2591,10 @@ mod pipeline_cap_tests {
                         recomp::dxc::compile(&hlsl, "main", "cs_6_6", &[]).expect("piece DXC compile")
                     })
                     .collect();
+                let whole = format!("RWByteAddressBuffer mem : register(u2); [numthreads(1,1,1)] void main() {{ mem.Store(0, {p}); }}");
                 recomp::pso::Compiled {
                     dispatch_chain: Some(Arc::new(crate::gpu::dxil::kernel::DispatchChain { pieces, dwords_per_group: 4 })),
-                    dxil: Vec::new(),
+                    dxil: recomp::dxc::compile(&whole, "main", "cs_6_6", &[]).expect("whole DXC compile"),
                     samplers: vec![],
                     dispatch_remap: None,
                 }
@@ -2625,7 +2626,8 @@ mod pipeline_cap_tests {
         });
         assert_eq!(p.split_programs.load(Ordering::Relaxed), 4);
         assert_eq!(p.split_pieces.load(Ordering::Relaxed), 12);
-        assert_eq!(p.made.load(Ordering::Relaxed), 12);
+        // the pieces and, under the chain root, each program's whole
+        assert_eq!(p.made.load(Ordering::Relaxed), 16);
         assert_eq!(p.refused.load(Ordering::Relaxed), 0);
         assert_eq!(*p.running.0.lock().unwrap(), 0);
     }
@@ -2650,9 +2652,13 @@ mod pipeline_cap_tests {
         p.open_pieces(p.most);
         let builders: Vec<_> = (0..p.most).map(|_| std::thread::spawn(|| p.build_pieces())).collect();
         // three pieces for two builders: one is still queued when both have panicked
+        let Ok(cs) = recomp::dxc::compile("[numthreads(1, 1, 1)] void main() {}", "main", "cs_6_0", &[]) else {
+            recomp::runner::skip_test("no DXC");
+            return;
+        };
         let program = recomp::pso::Compiled {
-            dispatch_chain: Some(Arc::new(crate::gpu::dxil::kernel::DispatchChain { pieces: vec![vec![0u8; 4]; 3], dwords_per_group: 4 })),
-            dxil: Vec::new(),
+            dispatch_chain: Some(Arc::new(crate::gpu::dxil::kernel::DispatchChain { pieces: vec![cs.clone(); 3], dwords_per_group: 4 })),
+            dxil: cs,
             samplers: vec![],
             dispatch_remap: None,
         };
@@ -2695,13 +2701,18 @@ mod pipeline_cap_tests {
         // only a piece builder panics: helpers of a program's own build its pieces without
         pipelines.panic_pieces = true;
         let p: &'static Pipelines = Box::leak(Box::new(pipelines));
-        let jobs: Vec<_> = (0..3u8)
+        // shaders the driver can read: it is handed the whole and the pieces the program builds itself
+        let Ok(piece) = (0..3u8).map(|i| recomp::dxc::compile(&format!("[numthreads({}, 1, 1)] void main() {{}}", i + 1), "main", "cs_6_0", &[])).collect::<Result<Vec<_>, _>>() else {
+            recomp::runner::skip_test("no DXC");
+            return;
+        };
+        let jobs: Vec<_> = (0..3usize)
             .map(|i| PipelineJob {
                 used: false,
                 prewarm_indirect: false,
                 compiled: recomp::pso::Compiled {
-                    dispatch_chain: Some(Arc::new(crate::gpu::dxil::kernel::DispatchChain { pieces: vec![vec![i; 4]; 3], dwords_per_group: 4 })),
-                    dxil: Vec::new(),
+                    dispatch_chain: Some(Arc::new(crate::gpu::dxil::kernel::DispatchChain { pieces: vec![piece[i].clone(); 3], dwords_per_group: 4 })),
+                    dxil: piece[i].clone(),
                     samplers: vec![],
                     dispatch_remap: None,
                 },
