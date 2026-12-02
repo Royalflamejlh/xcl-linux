@@ -12,12 +12,13 @@ use crate::gpu::rdna2::Decoded;
 /// that take the 64 KiB page number (+ 1) of an access outside every window, by a hash of the
 /// page; then a (reads, writes) pair for each 64 KiB page of the windows, and a last pair for
 /// the accesses outside them; then the same pages' last `STAT_SLOTS` writers (`program_id`),
-/// newest first.
+/// newest first; last, per fault slot, the program that filled it.
 pub const STAT_FAULTS: u32 = 4096;
 pub const STAT_PAGES: u32 = (crate::gpu::uma::MAX_HEAP_WINDOWS as u32) << 16;
 pub const STAT_SLOTS: u32 = 4;
 pub const STAT_WRITERS: u32 = STAT_FAULTS + 2 * (STAT_PAGES + 1);
-pub const STAT_DWORDS: u32 = STAT_WRITERS + STAT_SLOTS * (STAT_PAGES + 1);
+pub const STAT_FAULT_PROGRAMS: u32 = STAT_WRITERS + STAT_SLOTS * (STAT_PAGES + 1);
+pub const STAT_DWORDS: u32 = STAT_FAULT_PROGRAMS + STAT_FAULTS;
 
 /// The number a program counting its accesses (`recomp::MEM_STATS`) writes in a page's writers:
 /// of its console code; never 0, an empty slot.
@@ -155,7 +156,15 @@ impl Lw {
         self.window_hi(hi, write);
         if self.mem_stats {
             let w = self.rd(VAR_WIN);
-            self.stat_at = Some((self.pc, w, hi, lo, write));
+            self.stat_at = Some((self.pc, w, hi, lo, write, None));
+        }
+    }
+
+    /// The access `window_at` set up reaches memory only where `ok` holds (a buffer's range
+    /// check, applied to the loaded values): `count_access` counts it there only.
+    pub(crate) fn count_in_range(&mut self, ok: Value) {
+        if let Some(s) = self.stat_at.as_mut() {
+            s.5 = Some(ok);
         }
     }
 
@@ -183,17 +192,18 @@ impl Lw {
 
     /// `recomp::MEM_STATS`: counts the access `window_at` set up, which runs where `guard` holds
     /// (None: everywhere). Outside every window (and not the code's constant data) its 64 KiB
-    /// page goes in its fault slot; in console lane 0 the reads or writes of its page, or of
-    /// those outside the windows, go up by one.
+    /// page goes in its fault slot and the program in the slot's twin; in console lane 0 the
+    /// reads or writes of its page, or of those outside the windows, go up by one.
     pub(crate) fn count_access(&mut self, guard: Option<Value>) {
-        let Some((pc, w, hi, lo, write)) = self.stat_at.take() else { return };
+        let Some((pc, w, hi, lo, write, in_range)) = self.stat_at.take() else { return };
         if pc != self.pc {
             return;
         }
         let stats = self.stats_uav();
-        let on = match guard {
-            Some(g) => g,
-            None => self.b(true),
+        let on = match (guard, in_range) {
+            (Some(g), Some(r)) => self.land(g, r),
+            (Some(g), None) | (None, Some(g)) => g,
+            (None, None) => self.b(true),
         };
         let outside = self.cmpc(Pred::UGe, w, self.mems.len() as u32);
         let data = self.cmpc(Pred::Ne, hi, crate::gpu::recomp::CODE_ADDRESS_HI);
@@ -209,6 +219,9 @@ impl Lw {
             let at = lw.shlc(slot, 2);
             let v = lw.addc(page, 1);
             lw.s.raw_store(stats, at, &[v]);
+            let at = lw.addc(at, 4 * STAT_FAULT_PROGRAMS);
+            let id = lw.c(lw.program);
+            lw.s.raw_store(stats, at, &[id]);
             Ok(())
         });
         let lane = self.lane;

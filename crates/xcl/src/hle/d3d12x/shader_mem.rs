@@ -2,11 +2,12 @@
 //! through the memory windows (`recomp::MEM_STATS`, `dxil::Lw::count_access`) into a buffer in
 //! system memory that the `XCL_WINDOW_STATS` lines read: each window's reads and writes in console
 //! lane 0 (one access of each wave's memory instruction), and the 64 KiB pages accessed outside
-//! every window, the first `FIRST` logged where they lie. With each line, and at exit,
-//! `placement_<n>.tsv` in the logs folder: per allocation of the title's (`XCL_TRACE_MEM`'s
-//! routes), and per window for the pages none holds, the GPU accesses counted, the pages the CPU
-//! wrote, the bytes uploaded and a suggestion (`suggest`). Nothing is moved. Each page also keeps
-//! its last `STAT_SLOTS` writing programs, for `writers`.
+//! every window, the first `FIRST` logged with where they lie and a program that reached them.
+//! With each line, and at exit, `placement_<n>.tsv` in the logs folder: per allocation of the
+//! title's (`XCL_TRACE_MEM`'s routes), and per window for the pages none holds, the GPU accesses
+//! counted, the pages the CPU wrote, the bytes uploaded and, for an allocation, a suggestion
+//! (`suggest`). Nothing is moved. Each page also keeps its last `STAT_SLOTS` writing programs,
+//! for `writers`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,11 +17,11 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-use crate::gpu::dxil::lower_window::{STAT_DWORDS, STAT_FAULTS, STAT_PAGES, STAT_SLOTS, STAT_WRITERS};
+use crate::gpu::dxil::lower_window::{STAT_DWORDS, STAT_FAULTS, STAT_FAULT_PROGRAMS, STAT_PAGES, STAT_SLOTS, STAT_WRITERS};
 use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS, WINDOW};
 
 /// pages outside every window logged in a run
-const FIRST: usize = 32;
+const FIRST: usize = 128;
 /// the bytes a counted access stands for: one wave's (`suggest`)
 const WAVE_BYTES: u64 = 256;
 
@@ -176,9 +177,10 @@ pub(super) fn take(u: &Uma) -> Option<Taken> {
         // the GPU writes these meanwhile: a page missed now comes again
         let v = unsafe { at.add(i).read_volatile() };
         if v != 0 {
+            let id = unsafe { at.add(STAT_FAULT_PROGRAMS as usize + i).read_volatile() };
             unsafe { at.add(i).write_volatile(0) };
             if s.pages.insert(v - 1) {
-                fresh.push(v - 1);
+                fresh.push((v - 1, id));
             }
         }
     }
@@ -199,10 +201,13 @@ pub(super) fn take(u: &Uma) -> Option<Taken> {
         }
     }
     let logged = s.pages.len() - fresh.len();
-    for &p in fresh.iter().take(FIRST.saturating_sub(logged)) {
+    let frame = super::present::presents();
+    let names = NAMES.lock().unwrap();
+    for &(p, id) in fresh.iter().take(FIRST.saturating_sub(logged)) {
         let va = (p as usize) << 16;
-        crate::xlog_info!("{}", fault_line(va, super::window_stats::region(va)));
+        crate::xlog_info!("{}", fault_line(va, super::window_stats::region(va), id, names.get(&id).copied(), frame));
     }
+    drop(names);
     s.lines += 1;
     write_table(u, &s.total, s.lines);
     Some(t)
@@ -237,8 +242,9 @@ fn writer_line(page: usize, k: usize, id: u32, shader: Option<u64>, frame: Optio
     format!("GPU program {id:08x} ({shader}) stored in the 64 KiB page at {page:#x} (writer {} of {STAT_SLOTS}, newest first), {when}", k + 1)
 }
 
-fn fault_line(va: usize, region: &str) -> String {
-    format!("D3D12.X: XCL_SHADER_MEM_STATS: a shader reached the 64 KiB page at {va:#x}, in no memory window: {region}")
+fn fault_line(va: usize, region: &str, id: u32, shader: Option<u64>, frame: u64) -> String {
+    let shader = shader.map_or_else(|| "shader not named".into(), |h| format!("shader {h:016x}"));
+    format!("D3D12.X: XCL_SHADER_MEM_STATS: a shader reached the 64 KiB page at {va:#x}, in no memory window: {region}; by GPU program {id:08x} ({shader}) by frame {frame}")
 }
 
 /// The ` GPU …` part of a window's line.
@@ -286,7 +292,16 @@ fn sums(total: &[u64], pages: std::ops::Range<usize>) -> [u64; 4] {
 }
 
 pub(super) fn row(base: usize, bytes: usize, route: &str, window: &str, kind: &str, s: [u64; 4]) -> String {
-    format!("{base:#x}\t{bytes}\t{route}\t{window}\t{kind}\t{}\t{}\t{}\t{}\t{}\n", s[0], s[1], s[2], s[3] >> 10, suggest(kind, s[0] + s[1], s[2], s[3]))
+    plain_row(base, bytes, route, window, kind, s, suggest(kind, s[0] + s[1], s[2], s[3]))
+}
+
+/// The row of window `k`'s pages no allocation holds: many owners, so no suggestion.
+fn unheld_row(base: usize, k: usize, kind: &str, s: [u64; 4]) -> String {
+    plain_row(base, WINDOW, "(no allocation recorded)", &k.to_string(), kind, s, "")
+}
+
+fn plain_row(base: usize, bytes: usize, route: &str, window: &str, kind: &str, s: [u64; 4], suggestion: &str) -> String {
+    format!("{base:#x}\t{bytes}\t{route}\t{window}\t{kind}\t{}\t{}\t{}\t{}\t{suggestion}\n", s[0], s[1], s[2], s[3] >> 10)
 }
 
 fn write_table(u: &Uma, total: &[u64], n: u32) {
@@ -313,7 +328,7 @@ fn write_table(u: &Uma, total: &[u64], n: u32) {
         }
         if s.iter().any(|&x| x != 0) {
             let kind = super::window_stats::kind(u, k).unwrap_or("none");
-            rows.push((s[0] + s[1], row(u.window(k).0, WINDOW, "(no allocation recorded)", &k.to_string(), kind, s)));
+            rows.push((s[0] + s[1], unheld_row(u.window(k).0, k, kind, s)));
         }
     }
     let p = STAT_PAGES as usize;
@@ -375,6 +390,11 @@ mod tests {
     }
 
     #[test]
+    fn the_pages_no_allocation_holds_get_no_suggestion() {
+        assert_eq!(unheld_row(0x14_0000_0000, 4, "coherent", [900, 100, 2, 8192]), "0x1400000000\t4294967296\t(no allocation recorded)\t4\tcoherent\t900\t100\t2\t8\t\n");
+    }
+
+    #[test]
     fn the_suggestion_weighs_what_would_cross_pcie() {
         assert_eq!(suggest("coherent", 10_000, 10, 0), "video memory");
         assert_eq!(suggest("coherent", 10_000, 1_000, 0), "");
@@ -386,6 +406,9 @@ mod tests {
             row(0x50_0000_0000, 0x10_0000, "VirtualAlloc (graphics, coherent window)", "4", "coherent", [900, 100, 2, 8192]),
             "0x5000000000\t1048576\tVirtualAlloc (graphics, coherent window)\t4\tcoherent\t900\t100\t2\t8\tvideo memory\n"
         );
-        assert_eq!(fault_line(0x1_0000, "no memory committed"), "D3D12.X: XCL_SHADER_MEM_STATS: a shader reached the 64 KiB page at 0x10000, in no memory window: no memory committed");
+        assert_eq!(
+            fault_line(0x1_0000, "no memory committed", 0x1a2b_3c4d, Some(0x0123_4567_89ab_cdef), 40),
+            "D3D12.X: XCL_SHADER_MEM_STATS: a shader reached the 64 KiB page at 0x10000, in no memory window: no memory committed; by GPU program 1a2b3c4d (shader 0123456789abcdef) by frame 40"
+        );
     }
 }
