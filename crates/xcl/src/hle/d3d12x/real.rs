@@ -12666,6 +12666,7 @@ pub(super) unsafe fn prepare_title_submission(queue: *mut c_void, lists: &[*mut 
     let reason = match outcome {
         PreparationOutcome::RetryRequired => "sparse upload preparation still failed after bounded retries",
         PreparationOutcome::ExecutedUntracked => "a sparse upload executed without a retirement signal",
+        PreparationOutcome::MappingUnmarked => "could not queue a Signal or Wait for texture page mappings",
         PreparationOutcome::Ready => unreachable!(),
     };
     let message = format!("{reason} – the title is stopped before its GPU submission");

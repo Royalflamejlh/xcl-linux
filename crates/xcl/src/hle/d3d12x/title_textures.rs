@@ -2063,7 +2063,9 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
         if outcome != super::sparse::PreparationOutcome::Ready {
             return outcome;
         }
-        super::vram::before_execute(q);
+        if !super::vram::before_execute(q) {
+            return super::sparse::PreparationOutcome::MappingUnmarked;
+        }
     }
     // a write where a page the queue's page mappings show is kept is a write to the GPU-view pages
     // that show it: the textures read through their pages find it by their own range (sparse had
@@ -2181,9 +2183,9 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
     }
     seed_stream_recheck(&todo, &ranges, recheck_frame);
     let t_tex = std::time::Instant::now();
-    DIRTY_BUF.with(|dcell| upload_all(todo, &dcell.borrow(), page as usize, ID3D12CommandQueue::from_raw_borrowed(&queue)));
+    let outcome = DIRTY_BUF.with(|dcell| upload_all(todo, &dcell.borrow(), page as usize, ID3D12CommandQueue::from_raw_borrowed(&queue)));
     super::submit_cost::textures(t_tex.elapsed());
-    super::sparse::PreparationOutcome::Ready
+    outcome
 }
 
 #[cfg(feature = "texture-selection-bench")]
@@ -2653,14 +2655,28 @@ unsafe fn upload_target(title: Option<&ID3D12CommandQueue>) -> Target {
 /// textures with something to send again (`texture_upload::sent`)
 static AGAIN: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
 
+#[derive(Debug)]
+enum UploadError {
+    MappingUnmarked,
+    Other(String),
+}
+
+impl From<String> for UploadError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
 /// Upload `items` on `queue`, a DIRECT one: the ones that could not be, the bytes of the others and
 /// where they went (None: there were none).
-unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[texture_upload::Item]) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
+unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[texture_upload::Item]) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), UploadError> {
     // The textures' tile mappings made since the queue last waited for them (a texture made on
     // another thread after `refresh_once`'s wait, or its levels mapped just now by
     // `map_levels_with_texels`): a copy into a tile still unmapped is a copy-engine page fault
     // on NVIDIA (`DmaPageFaultWrite`).
-    super::vram::before_execute(queue);
+    if !super::vram::before_execute(queue) {
+        return Err(UploadError::MappingUnmarked);
+    }
     let key = queue.as_raw() as usize;
     let state = queue_upload_state(key);
     let mut slot = state.lock().unwrap();
@@ -2669,7 +2685,7 @@ unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[tex
         let fence = super::real::create_raw_fence(dev).map_err(|e| e.to_string())?;
         *slot = Some(QueueUploads { fence, value: 0, in_flight: std::collections::VecDeque::new(), bytes: 0 });
     }
-    let Some(q) = slot.as_mut() else { return Err("no fence for the queue".into()) };
+    let Some(q) = slot.as_mut() else { return Err("no fence for the queue".to_string().into()) };
     // (a piece that panicked on the way into the upload buffer: the batch fails before anything
     // is executed and is tried again, `RETRY`, rather than going up with what the buffer held)
     let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::submit(dev, queue, items)));
@@ -2683,7 +2699,7 @@ unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[tex
             Ok(()) => drop(f),
             Err(_) => std::mem::forget(f),
         }
-        return Err(e.to_string());
+        return Err(e.to_string().into());
     }
     q.value += 1;
     q.bytes += f.bytes;
@@ -2771,7 +2787,10 @@ fn requeue_generations(table: &mut Table, keys: &[(usize, u64)]) -> Vec<usize> {
 
 /// What changed of the textures `todo` (written pages: `dirty`, sorted) goes up, in batches of up to
 /// `BATCH_BYTES` and `BATCH_ITEMS` (one list each).
-unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option<&ID3D12CommandQueue>) {
+unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option<&ID3D12CommandQueue>) -> super::sparse::PreparationOutcome {
+    use super::sparse::PreparationOutcome;
+    let mut outcome = PreparationOutcome::Ready;
+    let mut prepared_lazy_levels = false;
     static N: AtomicU64 = AtomicU64::new(0);
     let warn = |e: &str| {
         if N.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -2845,6 +2864,7 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
             if super::vram::level_pages() && super::vram::has_lazy_levels(d.res.as_raw() as usize) {
                 // (the queue waits for these mappings before the copies: `vram::before_execute`
                 // below; what a level's fresh pages held is another texture's, so all of it goes up)
+                prepared_lazy_levels = true;
                 if !map_levels_with_texels_in(&d.res, d.src, &d.tex, d.pages.as_deref()).is_empty() {
                     changed = None;
                 }
@@ -2908,7 +2928,10 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
                 super::submit_cost::textures_uploaded(items.len() - failed.len(), bytes as usize, t_submit.elapsed());
             }
             Err(e) => {
-                warn(&e);
+                match e {
+                    UploadError::MappingUnmarked => outcome = PreparationOutcome::MappingUnmarked,
+                    UploadError::Other(e) => warn(&e),
+                }
                 known.iter().for_each(texture_upload::forget);
                 // (no memory for a buffer, most likely: again in a moment)
                 let at = std::time::Instant::now() + RETRY_AFTER;
@@ -2916,6 +2939,11 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
             }
         }
     }
+    // Preparing lazy levels can map or unmap tiles after the title queue's first Wait.
+    if prepared_lazy_levels && outcome == PreparationOutcome::Ready && title.is_some_and(|q| !super::vram::before_execute(q)) {
+        return PreparationOutcome::MappingUnmarked;
+    }
+    outcome
 }
 
 /// textures of batches that could not be uploaded, with their registration generation, and when
@@ -3065,7 +3093,9 @@ pub unsafe fn probe_gpu_content(res: usize) {
     dev.GetCopyableFootprints(&rd, 0, levels as u32, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row_bytes.as_mut_ptr()), Some(&mut total));
     let result = own_work(|| -> Result<Vec<Vec<u8>>, String> {
         let queue = upload_queue(dev, device)?;
-        super::vram::before_execute(&queue);
+        if !super::vram::before_execute(&queue) {
+            return Err("could not queue a Signal or Wait for texture page mappings".into());
+        }
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
         let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
         let mut rb: Option<ID3D12Resource> = None;
