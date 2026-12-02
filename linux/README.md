@@ -119,6 +119,130 @@ completed once, 1 run each:
 With the launch pass on (no `XCL_PREPARE=0`) a first run on a new kit spent all its time in that pass: 23,992 of 26,503
 records after 499 s, no frame.
 
+### Where the memory is
+
+Two switches and a report say, per object, what is on the card and what is in system memory:
+
+- `VKD3D_MEMORY_LOG=<file>` (patch `0006`): own vkd3d-proton writes `<file>.<process id>`: `mem+`/`mem-` for each
+  `vkAllocateMemory`/`vkFreeMemory` (memory type and heap index: on NVIDIA heap 0 is the card, heap 1 system memory),
+  `heap+`/`res+` for each D3D12 heap and resource with its pointer, description, heap properties and the memory it
+  got (`chunk=1`: a piece of vkd3d-proton's allocator), `bind`/`unbind` for each sparse range, `name` for each
+  `SetName`, `own` for vkd3d-proton's own allocations, and `budget` once a second (`VK_EXT_memory_budget`: usage,
+  budget and size of each heap). `VK_EXT_device_memory_report` is not used: Wine 11.21 does not support it.
+- `XCL_MEM_MAP=<seconds>`: XCL writes `logs/mem_map_<n>.tsv` every that many seconds, when its report is written at
+  the start and when the run ends: a row per resource it knows (`crates/xcl/src/hle/d3d12x/mem_map.rs`) with the same
+  D3D12 pointer, what it is to the title, the bytes XCL counts for it and how it was used since the table before.
+- The two are joined by that pointer: a resource's placement (card or system RAM) comes from the log, what it is from
+  the table. Set both in the environment XCL starts in, e.g. `XCL_MEM_MAP=10` and
+  `VKD3D_MEMORY_LOG=Z:\<a folder>\vkd3d-memory.log`; vkd3d-proton writes one `<file>.<process id>` per process.
+
+### The profiler page
+
+`linux/prof` puts what a run can say about itself on one page for the browser: one local HTML file, nothing loaded
+from anywhere, light and dark, sortable tables. Python 3.12 or newer, standard library only (run here with 3.12 and 3.14).
+Each part is optional, and a tab without its data says which switch gives it:
+
+| Tab | From | Switch on |
+|---|---|---|
+| Overview: frames a second over the run | `logs/xcl.log` | `XCL_ACTIVITY=1` |
+| Overview: cores, memory, GPU use, video memory over the run | `/proc`, `nvidia-smi` | `linux/prof --watch` |
+| CPU: flame graph, top functions | `perf` | `--cpu <s>` or `--watch` |
+| Off-CPU: where threads sleep | `bpftrace` through `sudo -n` | `--off <s>` |
+| Memory: each process by kind; XCL's memory by owner | smaps, the log | `--watch` |
+| Video memory: per object, on the card or in system memory | `logs/mem_map_*.tsv`, the allocation log | `XCL_MEM_MAP=10`; `VKD3D_MEMORY_LOG=Z:\<a folder>\vkd3d-memory.log` on the kit `linux/build-vkd3d.sh` builds |
+| Shaders: GPU time by form, the split wave64 programs ranked | the log | `XCL_GPU_TIMES=3,120`; `XCL_EXCHANGE_COUNTS=1` adds exchanges and spins |
+| Shader pass: progress, the line on its driver compiles | the log | nothing |
+| Log: warnings and errors counted, the last 200 lines | the log | nothing |
+
+```
+linux/prof --logs-dir <XCL's logs folder>              # the page once, after or during a run: xcl-prof.html
+linux/prof --logs-dir <XCL's logs folder> --watch      # while XCL runs: sampled and rebuilt every few seconds
+x86_64-w64-mingw32-nm -C --defined-only target/x86_64-pc-windows-gnu/release/xcl.exe > xcl.syms
+linux/prof --logs-dir <logs folder> --syms xcl.syms --cpu 20      # 20 s of CPU samples with XCL's frames named
+```
+
+`--watch` takes every process named `xcl.exe` (the title and the launch pass's workers; `--pid` picks), and its page
+reloads itself and keeps its tab and place; when the processes are gone the last build stays. `--log <file>` reads
+one log without a logs folder, `--memory-log <file>` an allocation log kept elsewhere, `--out` names the page;
+`linux/prof --help` has the rest. Without `perf`, `bpftrace`, `sudo` or `nvidia-smi` that tab says so and the others
+work. Frames in Windows modules other than `xcl.exe` stay addresses: Wine maps them without a file name.
+The page holds the names and paths in your logs: it is for your own machine.
+
+### Finding a GPU hang
+
+vkd3d-proton can say which commands the GPU had begun and not finished when the device was lost (breadcrumbs, on
+NVIDIA through `VK_NV_device_diagnostic_checkpoints`). It needs a trace build and patch `0007`, because XCL stops the
+title as soon as the device reads as removed:
+
+```
+VKD3D_MESON_ARGS=-Denable_trace=true linux/build-vkd3d.sh <kit dir>
+# run with VKD3D_CONFIG=...,breadcrumbs (or breadcrumbs_sync) and VKD3D_LOG_FILE=<file>, then
+linux/crumbs.py <vkd3d-proton log> <xcl.log>
+```
+
+With `breadcrumbs` in `VKD3D_CONFIG` XCL logs each compute record's hash as vkd3d-proton prints it (FNV-1 of the DXIL),
+and `crumbs.py` puts the record beside each hash in the report's crash region. Graphics and mesh pipelines are not
+covered. Three things the runs of 2026-11-30 showed (RTX 4060 Ti, driver 615.71.09):
+
+- With breadcrumbs on, vkd3d-proton itself calls the device lost when a fence wait takes 5 s (`VK_TIMEOUT`,
+  `vkd3d_wait_for_gpu_timeline_semaphore`). A world frame takes seconds with a checkpoint after every command, so a
+  run can end this way with no Xid. That report is usable: one run named an `ExecuteIndirect` of one compute record.
+- After a real Xid 109 the driver returned two checkpoints for each of the five queues, both the end marker of one
+  list (2 runs with `0008`; without it the report was empty, 1 run). No command of a command list was pending, so
+  breadcrumbs did not name the hanging work.
+- `XCL_GPU_PROFILE=1` did: it runs a queue's operations one after the other and logs `RUNNING for N ms and not
+  finished` with the record and the size. In one run that ended in Xid 109 it named a draw of 36 vertices x 2
+  instances that had run for 3 s.
+
+### Following a shader through the log
+
+`XCL_PSO_TRACE=1` (off by default; off, it costs one cached flag check) logs each program and pipeline from the
+cache lookup to the driver's answer, in the title's process and in the launch pass's worker processes. A line a worker
+writes reaches `xcl.log` as `Shader preparation: worker N: <its line>` (its own `Shader preparation: ` dropped). Every
+line is with the system when its write returns (the log file has no buffer, and the parent writes a worker's line
+when it reads it), so a process that is killed leaves every line it wrote: a start with no finish is what the driver
+or DXC was on.
+
+`RECORD` is the console program's hash (fnv64 of its shader container: what `xcl shaders --measure-pso` and
+`--export-hlsl --record-hash` take, and what the title's `[SHADER]` and `record` fields give). `NAME` is the
+pipeline's driver-blob file: `<fnv64 of its DXIL>-<DXIL bytes, hex>-<flags>[-<samplers' hash>-<count>].pso`
+(`.chain.pso`, `.indirect-chain.pso` for the pieces of a split program). `STAGE` is `compute`, `vertex`, `pixel` or
+`mesh`.
+
+| Line | Written when | Fields |
+|---|---|---|
+| `[SHADER] STAGE RECORD from the translated cache: N B DXIL` | its DXIL is read from the translated cache (once a process) | DXIL bytes |
+| `[SHADER] STAGE RECORD not in the translated cache: WHY` | before it is translated | `absent`; `absent: nothing is cached under this build's identity ID` (the translator or its switches changed, or a first run); `its entry does not match (another build's, or damaged)` |
+| `[SHADER] STAGE RECORD: its translation failed before (a cached error)` | an earlier translation's error is on disk | |
+| `[SHADER] STAGE RECORD translated: wave64, FORM, N B console code, [x, y, z] threads a group, M B DXIL, a chain of K pieces: [..] B, the halves meet at H places` | the direct translator made it | wave size; `FORM`: `whole waves`, `split`, `lone halves`, `folded`, `lane loop`, `per lane`; threads (compute) and chain (a split program) only when they apply |
+| `[SHADER] direct DXIL fallback stage=PS reason="..." ...` | the direct translator refused it (logged without the trace too; no record) | |
+| `[SHADER] STAGE RECORD to DXC: N B HLSL, the direct translator refused it: REASON` | its HLSL goes to DXC | HLSL bytes; the reason when the direct translator refused it first |
+| `[SHADER] STAGE RECORD translated: HLSL, N B HLSL, M B DXIL, DXC K ms, from its cache` | DXC is back | `from its cache` when DXC's cache had it; `RECORD: DXC failed after K ms` when it failed |
+| `D3D12.X: driver compile start #S: KIND PSO, N B DXIL, record RECORD, driver blob supplied` | the title (or a graphics worker) hands a pipeline to the driver | `#S` counts the process's compiles; `KIND`: `compute`, `compute retry` (the blob handed over was refused), `graphics`, `MS`, ...; `supplied` or `absent`; a graphics one adds the VS, PS and gate milliseconds before it |
+| `D3D12.X: driver compile finish #S: KIND PSO, N B DXIL, M ms` | the driver is back | milliseconds in the driver; the gate it waited at, for a huge one |
+| `D3D12.X: driver blob written: N B, NAME` | the title keeps a pipeline's driver blob on disk | the line follows that pipeline's finish on the same thread |
+| `Shader preparation: driver compile start: compute PSO NAME, N B DXIL, record RECORD, driver blob absent` | the launch pass hands a compute pipeline to the driver | `absent` or `N B supplied` |
+| `Shader preparation: driver compile finish: compute PSO NAME, N B DXIL, record RECORD, M ms, made` | the driver is back | `made` or `refused: ERROR` |
+| `Shader preparation: driver gave back for compute PSO NAME: ...` | after the finish | `the blob handed over was used`, `a new blob of N B`, `no blob`, `nothing: refused` |
+| `Shader preparation: driver blob of compute PSO NAME: written` | after that | or `not written: WHY` |
+| `Shader preparation: driver blob of compute PSO NAME, record RECORD verified by an earlier pass: not built` | the blob on disk was checked with this driver before: no compile | |
+| `pipeline library had KIND PSO NAME` | a pipeline is taken from a pipeline library: no compile | `compute` or `graphics` |
+
+The pipeline the driver is stuck on, and what it is:
+
+```
+grep -E "driver compile (start|finish)" xcl.log | tail -20   # the last compiles: a start with no finish after it
+linux/psotrace xcl.log                                        # "unfinished": every start without its finish, with its record
+grep <record> xcl.log                                         # that program: its translation (form, sizes), caches, compiles
+```
+
+`linux/psotrace <log>` (Python 3.12 or newer) reads `xcl.log` or the console output and prints the records translated
+by form with their DXIL sizes, the pipelines handed to the driver with their milliseconds and the slowest ten, the
+starts without a finish (driver and DXC), the refused pipelines, and the driver blobs handed over, written and taken
+from a library. A program translated by an earlier run has only its cache line here: `XCL_TRANSLATED_CACHE=0`
+translates every program again, with its line. Not covered: the HLSL-path compiles of a geometry shader's compute
+pass, and `MS PSO` compiles carry no record.
+
 ### What a direct SPIR-V path could save
 
 Measured with `0005` on `kits/next`, RTX 4070, 2026-11-30: XCL's offline pass (`xcl shaders <package> --precompile

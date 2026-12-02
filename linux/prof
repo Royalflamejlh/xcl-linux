@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""One browser page on a run of XCL under Wine: where its time and memory go.
+
+  linux/prof --logs-dir <XCL's logs folder>                 the page, once, from what the run left
+  linux/prof --logs-dir <logs folder> --watch               while XCL runs: sampled and rebuilt each round
+  linux/prof --log <xcl.log> --cpu 20                       20 s of CPU samples first, then the page
+
+The page (--out, xcl-prof.html by default) is one local file with nothing to load. Its tabs:
+
+  Overview      the log's first line, the card, XCL_ and VKD3D_ switches of a running XCL, the phase;
+                frames a second over the run (XCL_ACTIVITY=1), and with --watch the cores, memory,
+                GPU use and video memory, stretches of low use shaded
+  CPU, Off-CPU  a flame graph and the top functions (--cpu, --off, --watch)
+  Memory        each process's memory by kind (smaps), XCL's "memory by owner" line
+  Video memory  per object, what is on the card and what is in system memory: XCL_MEM_MAP=<seconds>
+                tables in the logs folder, joined with the allocation log of the vkd3d-proton that
+                linux/build-vkd3d.sh builds (VKD3D_MEMORY_LOG=<file>)
+  Shaders       GPU time by shader form and the split wave64 programs ranked: XCL_GPU_TIMES=<frames>,<s>,
+                with XCL_EXCHANGE_COUNTS=1 the exchanges and spins each ran
+  Shader pass   the launch pass's progress and the line on its driver compiles
+  Log           warnings and errors counted, the last 200 lines
+
+Every source is optional: a tab without its data says which switch or option gives it.
+
+  --log FILE         XCL's log (logs/xcl.log, which has times and levels; its console output works with less)
+  --logs-dir DIR     XCL's logs folder: xcl.log, report.json, mem_map_*.tsv; --log defaults to its xcl.log
+  --memory-log FILE  the allocation log; by default the largest vkd3d-memory.log* in the logs folder
+  --pid N            the process to sample (repeatable); by default every process named --exe-name
+  --exe-name NAME    xcl.exe
+  --syms FILE        names for xcl.exe's own frames: x86_64-w64-mingw32-nm -C --defined-only xcl.exe > xcl.syms
+  --exe FILE         or the xcl.exe that runs: the same command is run for you
+  --cpu S, --off S   sample for S seconds before the page is built: on-CPU with perf, off-CPU (where
+                     threads sleep) with bpftrace through sudo -n
+  --watch            until the processes are gone: usage, a 5 s CPU profile and smaps each round; the
+                     page reloads itself and keeps its tab and place; the last build does not reload
+  --gpu N            the card nvidia-smi reads for --watch (0)
+  --cold N           seconds without a bind that make a texture cold in the video memory tables (30)
+
+Samples and readings are kept beside the page (<out>.cpu.folded, .off.folded, .mem.json, .usage.tsv), so
+a later run without --watch shows the last ones. Frames of other Windows modules stay addresses: Wine
+maps them without a file name. Without perf, bpftrace, sudo or nvidia-smi the tab says so and the rest works.
+Python 3.12 or newer (run with 3.12 and 3.14; older ones not tried), standard library only.
+"""
+import argparse
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import profpage as P  # noqa: E402
+
+
+def load(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def switches(pids):
+    for pid in pids:
+        try:
+            env = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0")
+        except OSError:
+            continue
+        return " ".join(sorted(e for e in env if e.startswith(("XCL_", "VKD3D_"))))
+    return None
+
+
+def sample(a, side, pids, seconds, asleep, top):
+    """A profile into its file beside the page; why not, when the tool or the permission is missing."""
+    try:
+        P.profile(side("off.folded" if asleep else "cpu.folded"), pids, seconds, asleep, P.namer(a.syms), f"{seconds} s", top)
+    except FileNotFoundError as e:
+        return f"{e.filename} is not installed."
+    except subprocess.CalledProcessError as e:
+        return f"<code>{P.esc(' '.join(e.cmd[:2]))}</code> failed ({P.esc((e.stderr or '').strip()[-200:] or f'status {e.returncode}')}): no permission, or the process ended."
+    return None
+
+
+def build(a, side, live, pids, why):
+    lines = P.read_lines(a.log)
+    log = P.log_facts(lines)
+    report = load(a.logs_dir / "report.json") if a.logs_dir else {}
+    stages = list(log["stages"].items())
+    if log["frames"]:
+        phase = f"in the title: {log['frames']:,} frames presented"
+    elif stages:
+        name, st = stages[-1]
+        phase = f"shader pass: {st['points'][-1][1]:,} of {st['of']:,} {name} after {st['points'][-1][0]} s"
+    else:
+        phase = "nothing in the log yet"
+    tables, failed = None, None
+    if a.logs_dir and next(a.logs_dir.glob("mem_map_*.tsv"), None):
+        memory_log = a.memory_log or max(a.logs_dir.glob("vkd3d-memory.log*"), key=lambda p: p.stat().st_size, default=None)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                tables = P.vram(a.out.name, P.tables(a.logs_dir), memory_log, a.cold, None, 500)
+        except (OSError, ValueError, KeyError, IndexError) as e:
+            failed = f"The memory tables could not be read: {P.esc(repr(e))}."
+    r = P.ranking(lines)
+    folded = lambda name, unit: {"folded": P.read_folded(side(name)), "unit": unit, "said": f"{side(name).name}, written {time.strftime('%H:%M:%S', time.localtime(side(name).stat().st_mtime))}"} if side(name).exists() else None
+    kept = load(side("mem.json"))
+    elapsed = f"{log['end']:,.0f} s on the log's clock" if log["end"] is not None else None
+    me = "linux/prof " + " ".join(sys.argv[1:])
+    P.write_page(a.out, {
+        "name": a.out.stem, "live": live, "every": 6, "state": ("running: " if live else "") + phase, "log": log, "tail": lines[-200:],
+        "facts": [("log", a.log), ("its first line", log["first"][:300]), ("card", next((e["what"][5:] for e in report.get("environment", []) if e.get("what", "").startswith("GPU: ")), None)),
+                  ("switches", switches(pids)), ("processes", " ".join(map(str, pids))), ("elapsed", elapsed), ("phase", phase), ("crash", report.get("crash") if not live else None)],
+        "usage": P.usage_rows(side("usage.tsv")),
+        "cpu": folded("cpu.folded", "samples"), "off": folded("off.folded", "ms asleep"),
+        "mem": {"said": f"Read at {kept['at']}.", "rows": kept["rows"]} if kept else None,
+        "vram": tables, "shaders": P.shader_tables(r) if r else None,
+        "how": {
+            "cpu": why.get("cpu") or "No CPU profile yet: while XCL runs, <code>--cpu 20</code> takes 20 s of samples (perf) and <code>--watch</code> 5 s each round.",
+            "off": why.get("off") or "No off-CPU profile yet: while XCL runs, <code>--off 20</code> records where its threads sleep (bpftrace through <code>sudo -n</code>).",
+            "mem": "No smaps reading yet: <code>--watch</code> takes one each round while XCL runs.",
+            "vram": failed or "No memory tables: start XCL with <code>XCL_MEM_MAP=10</code> and pass its logs folder as <code>--logs-dir</code>; for the driver's side run on the vkd3d-proton that "
+                              "<code>linux/build-vkd3d.sh</code> builds, with <code>VKD3D_MEMORY_LOG=Z:\\&lt;a folder&gt;\\vkd3d-memory.log</code> (<code>--memory-log</code>, or in the logs folder).",
+            "shaders": "No complete GPU times ranking in the log: start XCL with <code>XCL_GPU_TIMES=3,120</code> (3 frames, not before 120 s after the first present), and <code>XCL_EXCHANGE_COUNTS=1</code> for the exchange columns.",
+            "usage": f"No usage over time: <code>{P.esc(me)} --watch</code> samples it while XCL runs.",
+        },
+    })
+
+
+def watch(a, side, find):
+    print(f"the page: file://{a.out}")
+    why, before, seen = {}, None, False
+    start = time.time()
+    if not side("usage.tsv").exists() or not find():
+        side("usage.tsv").write_text("t\tcores\tbusy_threads\trss_gb\tgpu_util\tgpu_mem_mb\n")
+    while True:
+        pids = find()
+        if not pids:
+            if seen:
+                break
+            build(a, side, True, pids, why)
+            time.sleep(3)
+            continue
+        seen = True
+        row, before = P.usage_sample(pids, before, a.gpu)
+        if row:
+            with open(side("usage.tsv"), "a") as f:
+                f.write("\t".join(map(str, [round(time.time() - start)] + row)) + "\n")
+        print("\033[2J\033[H", end="")
+        why["cpu"] = sample(a, side, pids, 5, False, 12)
+        if why["cpu"]:
+            print(f"no CPU profile: {why['cpu']}")
+            time.sleep(5)
+        rows = P.smaps(find())
+        print()
+        P.mem(rows[-4:])
+        side("mem.json").write_text(json.dumps({"at": time.strftime("%H:%M:%S"), "rows": rows}))
+        build(a, side, True, pids, why)
+    build(a, side, False, [], why)
+    print("XCL's processes are gone; the page is final")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--log", type=Path)
+    ap.add_argument("--logs-dir", type=Path)
+    ap.add_argument("--memory-log", type=Path)
+    ap.add_argument("--pid", type=int, action="append")
+    ap.add_argument("--exe-name", default="xcl.exe")
+    ap.add_argument("--syms", type=Path)
+    ap.add_argument("--exe", type=Path)
+    ap.add_argument("--out", type=Path, default=Path("xcl-prof.html"))
+    ap.add_argument("--cpu", type=int, metavar="S")
+    ap.add_argument("--off", type=int, metavar="S")
+    ap.add_argument("--watch", action="store_true")
+    ap.add_argument("--gpu", default="0")
+    ap.add_argument("--cold", type=int, default=30)
+    a = ap.parse_args()
+    if not a.log and not a.logs_dir:
+        ap.error("give --log or --logs-dir")
+    a.log = a.log or a.logs_dir / "xcl.log"
+    a.out = a.out.resolve()
+    side = lambda kind: a.out.with_suffix("." + kind)
+    if a.exe:
+        a.syms = side("syms")
+        with open(a.syms, "w") as f:
+            subprocess.run(["x86_64-w64-mingw32-nm", "-C", "--defined-only", str(a.exe)], stdout=f, check=True)
+    find = lambda: [p for p in a.pid if Path(f"/proc/{p}").exists()] if a.pid else P.pids_named(a.exe_name)
+    if a.watch:
+        try:
+            return watch(a, side, find)
+        except KeyboardInterrupt:
+            sys.exit(130)
+    pids, why = find(), {}
+    for kind, seconds in (("cpu", a.cpu), ("off", a.off)):
+        if seconds and not pids:
+            why[kind] = f"No process named {P.esc(a.exe_name)} is running."
+        elif seconds:
+            why[kind] = sample(a, side, pids, seconds, kind == "off", 25)
+        if why.get(kind):
+            print(f"prof: no {kind} profile: {why[kind]}", file=sys.stderr)
+    build(a, side, False, pids, why)
+    print(f"file://{a.out}")
+
+
+main()

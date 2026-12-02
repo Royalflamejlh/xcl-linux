@@ -1,4 +1,4 @@
-What: VKD3D_MEMORY_LOG=<file> writes one line per device memory allocation and free, per heap and resource with the memory it got (dedicated or a chunk), per sparse bind range, per SetName, and VK_EXT_memory_budget's usage per heap once a second. Unset, nothing is written.
+What: VKD3D_MEMORY_LOG=<file> writes, to <file>.<process id>, one line per device memory allocation and free, per heap and resource with the memory it got (dedicated or a chunk), per sparse bind range, per SetName, and VK_EXT_memory_budget's usage per heap once a second. Unset, nothing is written.
 Why: to join XCL's table of its resources (XCL_MEM_MAP) with where vkd3d-proton and the driver put each one: the card or system memory.
 Verified: see linux/README.md, "Where the memory is"; VK_EXT_device_memory_report is not used: Wine 11.21 does not support it (dlls/winevulkan/make_vulkan, UNSUPPORTED_EXTENSIONS, "require callback handling").
 ---
@@ -79,10 +79,10 @@ index 0e5e056..df82de6 100644
      return S_OK;
  }
 diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
-index e303c3c..25c484d 100644
+index e303c3c..23ed8fa 100644
 --- a/libs/vkd3d/memory.c
 +++ b/libs/vkd3d/memory.c
-@@ -881,6 +881,94 @@ static HRESULT vkd3d_create_global_buffer(struct d3d12_device *device, VkDeviceS
+@@ -881,6 +881,98 @@ static HRESULT vkd3d_create_global_buffer(struct d3d12_device *device, VkDeviceS
      return vkd3d_create_buffer(device, heap_properties, heap_flags, &resource_desc, "global-buffer", vk_buffer);
  }
  
@@ -93,10 +93,14 @@ index e303c3c..25c484d 100644
 +
 +static void vkd3d_memory_log_open(void)
 +{
-+    char path[VKD3D_PATH_MAX];
++    char path[VKD3D_PATH_MAX], name[VKD3D_PATH_MAX + 16];
 +    FILE *file;
 +
-+    if (!vkd3d_get_env_var("VKD3D_MEMORY_LOG", path, sizeof(path)) || !(file = fopen(path, "w")))
++    /* a file for each process: a launcher and its title both make a device */
++    if (!vkd3d_get_env_var("VKD3D_MEMORY_LOG", path, sizeof(path)))
++        return;
++    snprintf(name, sizeof(name), "%s.%u", path, (unsigned int)GetCurrentProcessId());
++    if (!(file = fopen(name, "wb")))
 +        return;
 +    setvbuf(file, NULL, _IOFBF, 1 << 20);
 +    fprintf(file, "%"PRIu64" start unix=%"PRId64"\n", vkd3d_get_current_time_ns(), (int64_t)time(NULL));
@@ -177,7 +181,7 @@ index e303c3c..25c484d 100644
  static void vkd3d_report_memory_budget(struct d3d12_device *device)
  {
      const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-@@ -923,6 +1011,9 @@ void vkd3d_free_device_memory(struct d3d12_device *device, const struct vkd3d_de
+@@ -923,6 +1015,9 @@ void vkd3d_free_device_memory(struct d3d12_device *device, const struct vkd3d_de
      }
  
      VK_CALL(vkFreeMemory(device->vk_device, allocation->vk_memory, NULL));
@@ -187,7 +191,7 @@ index e303c3c..25c484d 100644
      rebar_budget = !!(device->memory_info.rebar_budget_mask & (1u << allocation->vk_memory_type));
  
      if (rebar_budget || VKD3D_CONFIG_FLAG_IS_SET(LOG_MEMORY_BUDGET))
-@@ -1120,6 +1211,15 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
+@@ -1120,6 +1215,15 @@ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
                  VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_VK_ALLOCATE_MEMORY, allocate_info.allocationSize);
      }
  
@@ -203,7 +207,7 @@ index e303c3c..25c484d 100644
      if (vr == VK_SUCCESS && vkd3d_address_binding_tracker_active(&device->address_binding_tracker))
      {
          union vkd3d_address_binding_report_resource_info info;
-@@ -1975,6 +2075,8 @@ static HRESULT vkd3d_memory_chunk_create(struct d3d12_device *device, struct vkd
+@@ -1975,6 +2079,8 @@ static HRESULT vkd3d_memory_chunk_create(struct d3d12_device *device, struct vkd
                  VK_OBJECT_TYPE_DEVICE_MEMORY, name_buffer);
      }
  
@@ -212,7 +216,7 @@ index e303c3c..25c484d 100644
      vkd3d_memory_chunk_insert_range(object, 0, 0, object->allocation.resource.size);
      *chunk = object;
  
-@@ -2478,5 +2580,7 @@ HRESULT vkd3d_allocate_internal_buffer_memory(struct d3d12_device *device, VkBuf
+@@ -2478,5 +2584,7 @@ HRESULT vkd3d_allocate_internal_buffer_memory(struct d3d12_device *device, VkBuf
      if (FAILED(vr = VK_CALL(vkBindBufferMemory2(device->vk_device, 1, &bind_info))))
          return hresult_from_vk_result(vr);
  
