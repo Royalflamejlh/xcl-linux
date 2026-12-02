@@ -7313,22 +7313,42 @@ pub(crate) mod driver_cache {
         set(FileDispositionInfo, (&basic as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of_val(&basic) as u32)
     }
 
-    /// The file names of the folders `load` was asked about, each from one listing, with what
-    /// `write` added since. A name missing from a listing older than `NAMES_AGE` has it made anew:
-    /// another process (a preparation worker) may have written the file.
+    /// The file names of the folders `load` was asked about, from a first listing, with what
+    /// `write` added since. A name missing from a listing older than `NAMES_AGE` has the folder
+    /// listed again and its names added: another process (a preparation worker) may have written the file.
     #[derive(Default)]
     struct Names(std::collections::HashMap<PathBuf, (std::collections::HashSet<std::ffi::OsString>, std::time::Instant)>);
     const NAMES_AGE: std::time::Duration = std::time::Duration::from_secs(10);
     static NAMES: Mutex<Option<Names>> = Mutex::new(None);
+    /// files this process has written, for `not_found`
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+
+    /// None when the listing fails: then the file is opened.
+    fn names_in(dir: &Path) -> Option<std::collections::HashSet<std::ffi::OsString>> {
+        let entries = std::fs::read_dir(dir).ok()?.collect::<std::io::Result<Vec<_>>>().ok()?;
+        Some(entries.iter().map(|entry| entry.file_name()).collect())
+    }
 
     impl Names {
-        fn missing(&mut self, p: &Path, now: std::time::Instant) -> bool {
-            let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return false };
-            let list = || std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.file_name()).collect();
-            let (names, listed) = self.0.entry(dir.to_path_buf()).or_insert_with(|| (list(), now));
-            if !names.contains(name) && now.duration_since(*listed) >= NAMES_AGE {
-                (*names, *listed) = (list(), now);
+        /// Whether `p` is missing; `None` when its folder is due another listing, for `relisted`.
+        fn missing(&mut self, p: &Path, now: std::time::Instant) -> Option<bool> {
+            let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return Some(false) };
+            if !self.0.contains_key(dir) {
+                let Some(names) = names_in(dir) else { return Some(false) };
+                self.0.insert(dir.to_path_buf(), (names, now));
             }
+            let (names, listed) = self.0.get_mut(dir).unwrap();
+            if names.contains(name) || now.duration_since(*listed) < NAMES_AGE {
+                return Some(!names.contains(name));
+            }
+            *listed = now;
+            None
+        }
+
+        fn relisted(&mut self, p: &Path, found: Option<std::collections::HashSet<std::ffi::OsString>>) -> bool {
+            let (Some(dir), Some(name), Some(found)) = (p.parent(), p.file_name(), found) else { return false };
+            let names = &mut self.0.get_mut(dir).unwrap().0;
+            names.extend(found);
             !names.contains(name)
         }
 
@@ -7338,9 +7358,42 @@ pub(crate) mod driver_cache {
                 names.insert(name.to_os_string());
             }
         }
+
+        fn gone(&mut self, p: &Path) {
+            let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return };
+            if let Some((names, _)) = self.0.get_mut(dir) {
+                names.remove(name);
+            }
+        }
     }
 
     pub fn load(p: &Path) -> Option<LoadedBlob> {
+        // (Wine lists the whole folder for an open of a name that is not there)
+        if crate::util::under_wine() {
+            let missing = NAMES.lock().unwrap().get_or_insert_default().missing(p, std::time::Instant::now());
+            let missing = missing.unwrap_or_else(|| {
+                let found = names_in(p.parent().unwrap());
+                NAMES.lock().unwrap().get_or_insert_default().relisted(p, found)
+            });
+            if missing {
+                return None;
+            }
+        }
+        reload(p)
+    }
+
+    /// `p` was not there when opened: out of the listing, unless this process has written a file
+    /// since `writes` (it may be `p`).
+    fn not_found(p: &Path, writes: u64) {
+        if let Some(names) = NAMES.lock().unwrap().as_mut() {
+            if WRITES.load(Ordering::SeqCst) == writes {
+                names.gone(p);
+            }
+        }
+    }
+
+    /// `load` from the file whatever the listing says: for a blob another process may have just written.
+    pub fn reload(p: &Path) -> Option<LoadedBlob> {
         use windows_sys::Win32::Foundation::GENERIC_READ;
         use windows_sys::Win32::Storage::FileSystem::{
             DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -7358,8 +7411,17 @@ pub(crate) mod driver_cache {
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(p)
         };
-        let (mut file, invalidatable) = open(GENERIC_READ | DELETE).map(|f| (f, true))
-            .or_else(|_| open(GENERIC_READ).map(|f| (f, false))).ok()?;
+        let writes = WRITES.load(Ordering::SeqCst);
+        let opened = open(GENERIC_READ | DELETE).map(|f| (f, true)).or_else(|_| open(GENERIC_READ).map(|f| (f, false)));
+        let (mut file, invalidatable) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    not_found(p, writes);
+                }
+                return None;
+            }
+        };
         let mut bytes = Vec::new();
         {
             let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
@@ -7428,8 +7490,11 @@ pub(crate) mod driver_cache {
         if !ok {
             let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
             let _ = std::fs::remove_file(&tmp);
-        } else if let Some(names) = NAMES.lock().unwrap().as_mut() {
-            names.wrote(p);
+        } else {
+            WRITES.fetch_add(1, Ordering::SeqCst);
+            if let Some(names) = NAMES.lock().unwrap().as_mut() {
+                names.wrote(p);
+            }
         }
         ok
     }
@@ -7499,16 +7564,67 @@ pub(crate) mod driver_cache {
             std::fs::write(&kept, [1]).unwrap();
             let mut names = Names::default();
             let t0 = std::time::Instant::now();
-            assert!(!names.missing(&kept, t0) && names.missing(&later, t0));
+            assert_eq!((names.missing(&kept, t0), names.missing(&later, t0)), (Some(false), Some(true)));
             // another process writes one: found once the listing is old, not before
             std::fs::write(&later, [1]).unwrap();
-            assert!(names.missing(&later, t0 + NAMES_AGE / 2));
-            assert!(!names.missing(&later, t0 + NAMES_AGE));
-            // this process's own: known at once
-            assert!(names.missing(&own, t0 + NAMES_AGE));
+            assert_eq!(names.missing(&later, t0 + NAMES_AGE / 2), Some(true));
+            assert_eq!(names.missing(&later, t0 + NAMES_AGE), None);
+            // while that listing is made the old one answers, and this process's own write outlives it
+            assert_eq!(names.missing(&own, t0 + NAMES_AGE), Some(true));
             names.wrote(&own);
-            assert!(!names.missing(&own, t0 + NAMES_AGE));
+            assert!(!names.relisted(&later, names_in(&dir)));
+            assert_eq!(names.missing(&own, t0 + NAMES_AGE), Some(false));
             std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn a_folder_that_cannot_be_listed_has_its_files_opened() {
+            let dir = std::env::temp_dir().join(format!("xcl-driver-unlisted-{}", std::process::id()));
+            let mut names = Names::default();
+            assert_eq!(names.missing(&dir.join("a.pso"), std::time::Instant::now()), Some(false));
+            assert!(!names.relisted(&dir.join("a.pso"), None));
+        }
+
+        #[test]
+        fn a_blob_deleted_since_the_listing_is_missing_after_one_open() {
+            let dir = std::env::temp_dir().join(format!("xcl-driver-deleted-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let _directory = Directory(dir.clone());
+            let path = dir.join("refused.pso");
+            std::fs::write(&path, b"old").unwrap();
+            let missing = || NAMES.lock().unwrap().get_or_insert_default().missing(&path, std::time::Instant::now());
+            assert_eq!(missing(), Some(false));
+            std::fs::remove_file(&path).unwrap();
+            assert!(reload(&path).is_none());
+            assert_eq!(missing(), Some(true));
+        }
+
+        #[test]
+        fn a_blob_written_while_another_thread_opened_it_stays_listed() {
+            let dir = std::env::temp_dir().join(format!("xcl-driver-raced-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let _directory = Directory(dir.clone());
+            let path = dir.join("raced.pso");
+            let missing = || NAMES.lock().unwrap().get_or_insert_default().missing(&path, std::time::Instant::now());
+            assert_eq!(missing(), Some(true));
+            let writes = WRITES.load(Ordering::SeqCst);
+            assert!(write(&path, b"new"));
+            not_found(&path, writes);
+            assert_eq!(missing(), Some(false));
+        }
+
+        #[test]
+        fn a_reload_finds_a_blob_written_since_the_listing() {
+            let dir = std::env::temp_dir().join(format!("xcl-driver-reload-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let _directory = Directory(dir.clone());
+            let path = dir.join("late.pso");
+            assert!(load(&path).is_none());
+            std::fs::write(&path, b"late").unwrap();
+            assert_eq!(reload(&path).map(|b| b.bytes().to_vec()).as_deref(), Some(b"late".as_slice()));
         }
 
         fn load_bytes(p: &Path) -> Option<Vec<u8>> {
