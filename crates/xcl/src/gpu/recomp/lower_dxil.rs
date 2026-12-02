@@ -478,13 +478,18 @@ pub fn compute_with(code: &[u8], cs: &super::CsInterface, o: KernelOptions) -> R
     if o.wave64 && o.split {
         refuse_split_real_lds(&insts)?;
     }
+    let program = crate::gpu::dxil::lower_window::program_id(code);
     // as `kernel::translate_entry`: a thread with a large stack, a panic is a refusal
     let cs = cs.clone();
     let k = std::thread::Builder::new()
         .name("xcl-per-lane".into())
         .stack_size(256 << 20)
         .spawn(move || {
-            let ir = lower::lower_compute(&insts, &cs, o.wave64, DxilIr::with(&insts, o, &Entry::Compute(cs.clone())))?;
+            let mut ir = DxilIr::with(&insts, o, &Entry::Compute(cs.clone()));
+            if ir.lw.mem_stats {
+                ir.lw.program = program;
+            }
+            let ir = lower::lower_compute(&insts, &cs, o.wave64, ir)?;
             ir.finish(cs.threads, if o.wave64 && !o.split { 64 } else { 32 })
         })
         .map_err(|e| format!("per-lane thread: {e}"))?
