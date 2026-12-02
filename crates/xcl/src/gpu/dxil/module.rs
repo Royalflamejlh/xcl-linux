@@ -1064,7 +1064,7 @@ impl Module {
     /// Runs on the finished module, after optimisation and dispatch-chain planning, which count
     /// on a rendezvous being one indivisible call.
     pub(super) fn inline_helpers(&mut self) {
-        let inline: Vec<bool> = self.funcs.iter().map(|f| f.helper_body.is_some() && self.takes_pointer(f.ty)).collect();
+        let inline: Vec<bool> = self.funcs.iter().map(|f| f.helper_body.is_some()).collect();
         loop {
             let site = self.blocks.iter().enumerate().find_map(|(b, list)| {
                 list.iter().position(|&i| matches!(&self.insts[i as usize].op, Op::Call(f, _) if inline[*f as usize])).map(|k| (b, k))
@@ -1077,11 +1077,6 @@ impl Module {
                 f.helper_body = None;
             }
         }
-    }
-
-    /// dxil-spirv cannot type a pointer parameter: only such helpers are written into their callers.
-    fn takes_pointer(&self, ty: Ty) -> bool {
-        matches!(&self.types[ty.0 as usize], TypeDef::Func(_, params) if params.iter().any(|p| matches!(self.types[p.0 as usize], TypeDef::Ptr(..))))
     }
 
     /// Inlines the helper call at `self.blocks[b][k]`: the block is cut there, the helper's
