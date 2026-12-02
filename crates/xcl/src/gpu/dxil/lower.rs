@@ -1876,22 +1876,18 @@ impl Lw {
 
     fn salu64(&mut self, d: &Decoded, name: &str, dst: &Dst, ins: &[&Operand]) -> LResult<()> {
         let e = || format!("{}: op", rdna2::format(d));
-        let a = match ins.first() {
-            Some(o) => Some(self.read64(d, o, false).ok_or_else(e)?),
-            None => None,
-        };
-        let b = match ins.get(1) {
-            Some(o) => {
-                if o.size == 32 {
-                    let v = self.read(d, o, false).ok_or_else(e)?;
-                    let z = self.c(0);
-                    Some((v, z))
-                } else {
-                    Some(self.read64(d, o, false).ok_or_else(e)?)
-                }
+        // 32-bit controls / shift amounts / s_bfm_b64 width and offset
+        let read_op = |lw: &mut Self, o: &Operand| -> LResult<(Value, Value)> {
+            if o.size == 32 {
+                let v = lw.read(d, o, false).ok_or_else(e)?;
+                let z = lw.c(0);
+                Ok((v, z))
+            } else {
+                lw.read64(d, o, false).ok_or_else(e)
             }
-            None => None,
         };
+        let a = ins.first().map(|o| read_op(self, o)).transpose()?;
+        let b = ins.get(1).map(|o| read_op(self, o)).transpose()?;
         let z = self.c(0);
         let (al, ah) = a.unwrap_or((z, z));
         let (bl, bh) = b.unwrap_or((z, z));
