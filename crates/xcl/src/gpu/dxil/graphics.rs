@@ -331,6 +331,10 @@ impl GraphicsIo {
         self.outputs.push(e);
         Sig { dir: Dir::Out, id: self.outputs.len() as u32 - 1 }
     }
+    /// Packed vertex and primitive signature rows for mesh output storage accounting.
+    pub(super) fn mesh_output_rows(&self) -> (u32, u32) {
+        (vectors(&self.place(Dir::Out)), vectors(&self.place(Dir::Prim)))
+    }
     /// Declares a mesh primitive output element.
     pub fn primitive(&mut self, e: SigElement) -> Sig {
         assert_eq!(self.stage, Stage::Mesh);
@@ -607,8 +611,10 @@ fn sig_part(p: &[Placed], output: bool, native16: bool) -> Vec<u8> {
             });
         }
     }
-    rows.sort_by_key(|r| (r.register, r.mask.trailing_zeros()));
     let names: Vec<&str> = p.iter().map(|e| e.e.name.as_str()).collect();
+    // The serialized signature orders elements sharing a register by their
+    // semantic name offset. The string table assigns offsets in first-use order.
+    rows.sort_by_key(|r| (r.stream, r.register, names.iter().position(|&n| n == r.name)));
     container::signature_part(&rows, &names)
 }
 

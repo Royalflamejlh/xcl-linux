@@ -659,7 +659,17 @@ impl Lw {
         Self::new_with_slot(insts, leaders, o, entry, 1)
     }
 
+    /// Creates a `Lw` configured for 1-pass native `ms_6_6` (`Stage::Mesh`, MS IO at `u1`,
+    /// no `res` UAV, `Partner::Barrier` double-buffered exchanges, zero spin barriers).
+    pub(super) fn new_native_mesh(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, ms: &MsInterface, batch_words: u32) -> Lw {
+        Self::new_with_slot_mode(insts, leaders, o, &Entry::Mesh(ms.clone()), batch_words, true)
+    }
+
     fn new_with_slot(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry, batch_words: u32) -> Lw {
+        Self::new_with_slot_mode(insts, leaders, o, entry, batch_words, false)
+    }
+
+    fn new_with_slot_mode(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry, batch_words: u32, native_mesh: bool) -> Lw {
         let split = o.wave64 && o.split;
         let kernel = matches!(entry, Entry::Kernel);
         let cs = match entry {
@@ -672,14 +682,18 @@ impl Lw {
         };
         let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
         let split = split && !gfx;
-        let stage = match entry {
-            Entry::Vertex(_) => Stage::Vertex,
-            Entry::Pixel(_) => Stage::Pixel,
-            _ => Stage::Compute,
+        let stage = if native_mesh {
+            Stage::Mesh
+        } else {
+            match entry {
+                Entry::Vertex(_) => Stage::Vertex,
+                Entry::Pixel(_) => Stage::Pixel,
+                _ => Stage::Compute,
+            }
         };
         let mut s = Shader::new(stage, (6, 6));
-        let io = s.raw_uav(0, 0);
-        let res = if kernel || ms.is_some() || matches!(entry, Entry::Geometry(_)) { Some(s.raw_uav(1, 0)) } else { None };
+        let io = s.raw_uav(if native_mesh { 1 } else { 0 }, 0);
+        let res = if !native_mesh && (kernel || ms.is_some() || matches!(entry, Entry::Geometry(_))) { Some(s.raw_uav(1, 0)) } else { None };
         if stage == Stage::Pixel && uses_pops(insts) {
             s.enable_rov();
         }
@@ -813,6 +827,18 @@ impl Lw {
             lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts, o.wave64);
         }
         // (before the storage: the spin exchange has its own slots and counters)
+        if native_mesh {
+            lw.waves = 1;
+            lw.barrier_waves = Some(if split { 2 } else { 1 });
+            // `native_mesh.rs` promotes `lw.partner` to `Partner::Barrier` (and allocates
+            // `xcl_xs`) only when the shader actually has cross-half exchanges.
+            // `Partner::Spin` starves on Blackwell ms_6_6; conservative `agree_cond` on all
+            // barrier-reaching branches keeps `Partner::Barrier` deadlock-free.
+            lw.partner = Partner::Missing;
+            lw.writes_lds = false;
+            lw.setup_storage(false, if split { slot } else { 1 }, false);
+            return lw;
+        }
         if let (Some(t), true) = (group_threads, split) {
             lw.partner = match t {
                 0..=32 => Partner::Missing,
@@ -1322,7 +1348,7 @@ pub fn mesh_init(lw: &mut Lw, ms: &MsInterface, tid: Value, io: super::shader::R
     let mut vgpr = HashMap::new();
     vgpr.insert(5, v5);
     lw.init.compute = Some(ComputeInit { sgpr, vgpr, zero });
-    lw.mesh = Some(super::lower::MeshCtx { rec, vtx, prm, vok, pok, outputs: ms.outputs.clone() });
+    lw.mesh = Some(super::lower::MeshCtx { rec, vtx, prm, vok, pok, outputs: ms.outputs.clone(), target: super::lower::MeshTarget::Uav });
 }
 
 /// EXEC at entry: the console wave's threads (static per wave in the split form: no
