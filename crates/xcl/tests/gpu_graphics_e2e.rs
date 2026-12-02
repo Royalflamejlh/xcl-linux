@@ -21,7 +21,6 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 const V: u64 = 256;
 const CLEAR: [f32; 4] = [0.1, 0.2, 0.3, 0.4];
-const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const LAYOUT: [(&CStr, DXGI_FORMAT, u32); 2] = [
     (c"POSITION", DXGI_FORMAT_R32G32_FLOAT, 0),
     (c"COLOR", DXGI_FORMAT_R32G32B32A32_FLOAT, 8),
@@ -420,9 +419,9 @@ struct AsSlotStream {
 }
 
 /// `ID3D12Device2::CreatePipelineState` stream hook: a console VS+PS graphics stream translates
-/// and renders, while a console MS container placed in the AS slot is refused (`E_INVALIDARG`).
+/// and renders, and a console MS container placed in the AS slot is taken as the mesh shader it is.
 #[test]
-fn console_pipeline_stream_routes_graphics_and_refuses_ms_in_as_slot() {
+fn console_pipeline_stream_routes_graphics_and_takes_ms_in_as_slot() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dev) = require_gpu() else { return };
     let (vs_in, shared, ps_out) = vs_ps_sigs();
@@ -436,13 +435,13 @@ fn console_pipeline_stream_routes_graphics_and_refuses_ms_in_as_slot() {
     let mut rt = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
     rt.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
 
-    let bad = AsSlotStream {
+    let as_slot = AsSlotStream {
         rs: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, v: game_rs.as_raw() },
         as_shader: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, v: bc(&ms) },
         rt: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, v: rt },
     };
-    let bad_desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: std::mem::size_of::<AsSlotStream>(), pPipelineStateSubobjectStream: &bad as *const _ as *mut _ };
-    assert_eq!(unsafe { d2.CreatePipelineState::<ID3D12PipelineState>(&bad_desc) }.unwrap_err().code().0, E_INVALIDARG);
+    let as_slot_desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: std::mem::size_of::<AsSlotStream>(), pPipelineStateSubobjectStream: &as_slot as *const _ as *mut _ };
+    unsafe { d2.CreatePipelineState::<ID3D12PipelineState>(&as_slot_desc) }.expect("an MS in the AS slot is a mesh pipeline");
 
     let elems = input_elements();
     let mut blend = D3D12_BLEND_DESC::default();
