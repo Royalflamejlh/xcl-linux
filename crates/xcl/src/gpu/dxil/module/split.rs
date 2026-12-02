@@ -128,8 +128,9 @@ impl Scratch {
 impl Shader {
     /// Partition a full-wave compute entry into a dispatch chain. Single-wave
     /// native wave32 groups identify continuations by `WaveGetLaneIndex()`,
-    /// 1-D multi-wave native wave32 groups by `FlattenedThreadIdInGroup()`, and
-    /// 2-D/3-D multi-wave or split-wave64 groups by replaying their `tid` prefix.
+    /// wave-independent 1-D multi-wave native wave32 groups by
+    /// `FlattenedThreadIdInGroup()`, and 2-D/3-D multi-wave or split-wave64
+    /// groups by replaying their `tid` prefix.
     pub(crate) fn split_compute(&self, threads: [u32; 3], split_tid: Option<Value>, limit: usize) -> Option<DispatchChain> {
         let total = threads[0].checked_mul(threads[1])?.checked_mul(threads[2])?;
         if total == 0 {
@@ -161,6 +162,7 @@ impl Shader {
             let end = self.m.blocks[0].iter().position(|&i| Value::Inst(i) == tid)?;
             prefix.extend_from_slice(&self.m.blocks[0][..=end]);
         }
+        let multi_wave_1d = prefix.is_empty() && total > 32;
         let mut consumed = HashSet::new();
         for &i in self.m.blocks.iter().flatten() {
             self.m.insts[i as usize].op.for_each_operand(|v| { consumed.insert(v); });
@@ -212,6 +214,13 @@ impl Shader {
                         && matches!(self.m.const_u64(args[2]), Some(1 | 2))
                         && !consumed.contains(&Value::Inst(i)) => {}
                     Op::Call(f, _) if ["dx.op.barrier", "dx.op.atomic"].iter().any(|p| self.m.funcs[*f as usize].name.starts_with(p)) => return None,
+                    // SM 6.6 only specifies thread order within 1-D quads, not
+                    // quad-to-wave assignment across dispatches. Keep multi-wave
+                    // 1-D shaders with live wave/quad ops whole unless a prefix
+                    // preserves guest wave membership.
+                    Op::Call(f, _) if multi_wave_1d
+                        && ["dx.op.wave", "dx.op.quad"].iter().any(|p| self.m.funcs[*f as usize].name.starts_with(p))
+                        && !(self.m.funcs[*f as usize].name == "dx.op.waveGetLaneIndex" && !consumed.contains(&Value::Inst(i))) => return None,
                     _ => {}
                 }
             }
@@ -1677,8 +1686,74 @@ mod tests {
         assert!(lw.s.split_compute(geometry, Some(tid), 16).is_none());
     }
 
+    /// Multi-wave 1-D native wave32 shaders (`[128, 1, 1]`, no `xcl_wt` prefix) must stay whole
+    /// when they contain live wave/quad ops, because SM 6.6 does not guarantee identical
+    /// quad-to-wave assignment across dispatches. Wave-free multi-wave 1-D shaders (where only
+    /// `setup_lanes_compute`'s unused `waveGetLaneIndex` remains) still split cleanly.
+    #[test]
+    fn multi_wave_1d_wave_ops_decline_split() {
+        let geometry = [128, 1, 1];
+        let build = |mode: u32| {
+            let cs = CsInterface { threads: geometry, ..Default::default() };
+            let options = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+            let mut lw = Lw::new(&[], &Default::default(), options, &Entry::Compute(cs));
+            let (tid, _) = lw.setup_lanes_compute(geometry, false);
+            let mem = lw.mems[0];
+            let offset = lw.shlc(tid, 2);
+            let orig = lw.s.raw_load(mem, offset, 1)[0];
+            let mut v = orig;
+            let zero = lw.c(0);
+            let i32 = lw.s.m.i32();
+            let mask = lw.andc(tid, 3);
+            let trips = lw.addc(mask, 1);
+            for round in 1..=8u32 {
+                let pred = lw.cur();
+                let body = lw.s.m.new_block();
+                let exit = lw.s.m.new_block();
+                lw.s.m.br(body);
+                lw.s.m.set_block(body);
+                let counter = lw.s.m.phi(i32);
+                let acc = lw.s.m.phi(i32);
+                lw.s.m.add_incoming(counter, zero, pred);
+                lw.s.m.add_incoming(acc, v, pred);
+                let next = lw.addc(counter, 1);
+                v = lw.add(acc, orig);
+                v = lw.addc(v, round);
+                lw.s.m.add_incoming(counter, next, body);
+                lw.s.m.add_incoming(acc, v, body);
+                let again = lw.cmp(Pred::ULt, next, trips);
+                lw.s.m.cond_br(again, body, exit);
+                lw.s.m.set_block(exit);
+                if round == 4 {
+                    match mode {
+                        1 => {
+                            let w0 = lw.s.wave_read_lane_first(tid);
+                            v = lw.add(v, w0);
+                        }
+                        2 => {
+                            let lane = lw.lane;
+                            v = lw.add(v, lane);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            lw.s.raw_store(mem, offset, &[v]);
+            lw.s.m.ret();
+            lw.s.m.optimize();
+            lw.s.split_compute(geometry, None, 32)
+        };
+        let wave_free = build(0).expect("wave-free multi-wave 1D should split");
+        assert!(wave_free.pieces.len() >= 2);
+        for (i, piece) in wave_free.pieces.iter().enumerate() {
+            crate::gpu::dxil::validate::validate(piece).unwrap_or_else(|e| panic!("piece {i}: {e}"));
+        }
+        assert!(build(1).is_none(), "multi-wave 1D with WaveReadLaneFirst must stay whole");
+        assert!(build(2).is_none(), "multi-wave 1D with live WaveGetLaneIndex must stay whole");
+    }
+
     /// Native wave32 dispatch splitting across single-wave 2D/3D (`[8, 4, 1]`, `[4, 4, 2]`),
-    /// multi-wave 2D (`[8, 8, 1]` with `xcl_wt` prefix), and multi-wave 1D (`[128, 1, 1]`):
+    /// multi-wave 2D (`[8, 8, 1]` with `xcl_wt` prefix), and wave-free multi-wave 1D (`[128, 1, 1]`):
     /// every piece validates and GPU readback matches the whole shader and CPU reference
     /// across a 3D dispatch grid with loops, divergent branches, `(gx, gy, gz)`, and wave ops.
     #[test]
@@ -1700,6 +1775,7 @@ mod tests {
             let mut lw = Lw::new(&[], &Default::default(), options, &Entry::Compute(cs));
             let (tid, [gx, gy, gz]) = lw.setup_lanes_compute(geometry, false);
             let split_tid = (geometry[1] * geometry[2] > 1 && total > 32).then_some(tid);
+            let include_wave_op = split_tid.is_some() || total == 32;
             let mem = lw.mems[0];
             let [wx, wy, wz] = [0, 1, 2].map(|axis| lw.s.group_id(axis));
             let gy_dim = lw.c(grid[1]);
@@ -1741,7 +1817,7 @@ mod tests {
                 let again = lw.cmp(Pred::ULt, next, trips);
                 lw.s.m.cond_br(again, body, exit);
                 lw.s.m.set_block(exit);
-                if round == 6 {
+                if round == 6 && include_wave_op {
                     // Wave-local op in a middle piece: verifies wave membership survives the cut.
                     let w0 = lw.s.wave_read_lane_first(tid);
                     let wave_base = lw.andc(w0, !31);
@@ -1772,7 +1848,7 @@ mod tests {
                     let mut v = orig ^ tag;
                     for round in 1..=12u32 {
                         v = v.wrapping_add(n.wrapping_mul(orig.wrapping_add(round)));
-                        if round == 6 {
+                        if round == 6 && include_wave_op {
                             v = v.wrapping_add(t & !31);
                         }
                     }
