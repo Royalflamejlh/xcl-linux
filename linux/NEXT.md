@@ -1,10 +1,14 @@
-# `next`: a wide test branch for Linux
+# `next`: a test branch for Linux
 
 This branch is for trying things, not for merging. It is `linux/stack` (see `README.md` beside this file) plus:
 
-- **528 open upstream pull requests merged at once** (every one that still merged and compiled on 2026-11-30:
-  the ready and queued ones of the merge queue, then the rest, smallest first). They are not individually
-  tested here. A regression may come from any of them.
+- **144 open upstream pull requests merged** (139 merges; #3642 brings #3627-#3631 with it), each
+  at its head of 2026-12-02. A pull request is in when a merge-check on its current head (or on one that is the
+  same change rebased) says `verdict: safe to merge`, or a review approves it, and nothing later on that head says
+  `not yet` or asks for changes. Also in: our own pull requests, and the ones the user chose for this branch
+  (#3094, #3281, #3282, #3089, #3209, #3188, #3491, #3626, #3633, #3643, #3645, #3646, #3648, #3651, #3653,
+  #3575). On 2026-11-30 this branch merged 528 at once; the 2026-12-02 sweep took out the rest (the list, with
+  the evidence for each one kept, is kept beside the branch, not in it). Not each of them is tested here.
 - **Ports from other projects** (provenance in each file and in `THIRD_PARTY.md`), each behind a switch unless noted:
   - driver compiles admitted by expected memory, shared across the launch pass's workers (on by default;
     `XCL_COMPILE_BUDGET_MB=0` turns it off);
@@ -29,6 +33,9 @@ The submodules are needed: vkd3d-proton has submodules of its own (the Vulkan he
 without `--recurse-submodules`, or after a pull that moves the submodule, run `git submodule update --init --recursive`.
 
 ## Where it stands (RTX 4060 Ti 16 GB and RTX 4070 12 GB, Wine 11.21, NVIDIA 615.71, 2026-11-30)
+
+The runs below were made on the wider branch of 2026-11-30 to 2026-12-02, before the sweep; the branch as it is now
+has not been run. Of what they name, #3625, #3340, #3652 and #3654 are no longer in.
 
 - **The world is lit with `XCL_ALIAS_COPY=1 XCL_PAIR_PAGES=1` (2026-12-01, 1 run each, RTX 4060 Ti).** Without them
   everything past the intro was black but for lit windows: the title packs light as R9G9B9E5 into R32_UINT textures
