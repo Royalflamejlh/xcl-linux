@@ -62,13 +62,14 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   took 0.4 ms against 10.2. #3625's group barrier (`XCL_WAVE64_SPIN=0`) in place of the counters changed it by
   nothing (25.9 against 26.4 ms), made a 4x4x4 program 4.7x slower and the frame 1.5-2x slower here (1 run each):
   not taken.
-- **The squares come from the title's ray-traced screen-probe light (2026-12-02, one run each).** With every ray
-  missing (`XCL_BVH_EMPTY=1`) the same 128x128 cells turn flat orange or green and there are twice as many (7.19
-  against 3.61 square edges a frame); they sit on the same cells of the same scene in every run, so they are
-  deterministic. Twelve other causes were tried and left them: lost counter resets (also with another tester's own
-  list), superseded placements, the spin limit, `sparse-wc`, `single_queue`, #3313, remapped targets, the lone and
-  folded forms, page-mapping waits. What is left is finishing ray tracing here: one top level reads all zeros,
-  about 95 of 256 rays hit, some bounds are garbage. Whether native Windows shows them too is not yet tested.
+- **The squares are stale 64 KiB tiles of the R32_UINT light target (2026-12-02, one run each).** Every block edge
+  lies on the 128-pixel grid (one 64 KiB tile of a full-resolution 4-byte target; the larger blocks are groups of
+  them), and an earlier target dump shows the block already in that target. They stay on the same cells whether every
+  ray misses (`XCL_BVH_EMPTY=1`) or every ray hits (`XCL_BVH_FULL=1`): the rays change what is inside a square, not
+  which tiles go wrong, so the ray-tracing data is not the cause. The title writes that target as R32_UINT and reads
+  the same memory as R9G9B9E5, which next serves with #3094's copy over #3282's paired pages; tiles that copy misses
+  would look like this, and the temporal passes then fade them in and out. Twelve other causes were ruled out
+  before (counter resets, placements, spin limit, `sparse-wc`, `single_queue`, #3313, the wave64 forms, mapping waits).
 - **The same run reached frame 2,390 and ended at 802 s on the title writing to its own memory** (an access
   violation in the range whose GPU view the view windows serve; upstream #2140 reports a failfast a few bytes away,
   on Linux). Being looked into.
