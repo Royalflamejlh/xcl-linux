@@ -1579,6 +1579,14 @@ impl Lw {
             self.write64(&dst, nl, nh);
             return Ok(());
         }
+        if name == "s_bitreplicate_b64_b32" {
+            let a = self.read(d, ins[0], false).ok_or_else(|| format!("{}: op", rdna2::format(d)))?;
+            let l = self.andc(a, 0xFFFF);
+            let h = self.lshrc(a, 16);
+            let (l, h) = (self.bitrep16(l), self.bitrep16(h));
+            self.write64(&dst, l, h);
+            return Ok(());
+        }
         if wide {
             return self.salu64(d, name, &dst, &ins);
         }
@@ -1744,6 +1752,7 @@ impl Lw {
                 (self.sel(c, a, b), Scc::No)
             }
             "s_wqm_b32" => (self.wqm(a), Scc::Nz),
+            "s_quadmask_b32" => (self.quadmask(a), Scc::Nz),
             "s_bitset0_b32" | "s_bitset1_b32" => {
                 let cur = match &dst {
                     Dst::S(n) => self.sreg(*n),
@@ -1959,6 +1968,12 @@ impl Lw {
                 (self.sel(c, al, bl), self.sel(c, ah, bh))
             }
             "s_wqm_b64" => (self.wqm(al), self.wqm(ah)),
+            "s_quadmask_b64" => {
+                let l = self.quadmask(al);
+                let h = self.quadmask(ah);
+                let h = self.shlc(h, 8);
+                (self.or(l, h), z)
+            }
             "s_brev_b64" => {
                 nz = false;
                 (self.reversebits(ah), self.reversebits(al))
@@ -2207,6 +2222,33 @@ impl Lw {
         let q = self.andc(q, 0x1111_1111);
         let k = self.c(15);
         self.mul(q, k)
+    }
+
+    /// One bit per nibble of `m` that has any bit set (`s_quadmask_b32`).
+    fn quadmask(&mut self, m: Value) -> Value {
+        let a = self.lshrc(m, 1);
+        let q = self.or(m, a);
+        let b = self.lshrc(q, 2);
+        let q = self.or(q, b);
+        let mut q = self.andc(q, 0x1111_1111);
+        for (sh, mask) in [(3, 0x0303_0303), (6, 0x000F_000F), (12, 0xFF)] {
+            let x = self.lshrc(q, sh);
+            let x = self.or(q, x);
+            q = self.andc(x, mask);
+        }
+        q
+    }
+
+    /// Each of the low 16 bits of `x` doubled into two adjacent bits.
+    fn bitrep16(&mut self, x: Value) -> Value {
+        let mut x = x;
+        for (sh, mask) in [(8, 0x00FF_00FF), (4, 0x0F0F_0F0F), (2, 0x3333_3333), (1, 0x5555_5555)] {
+            let y = self.shlc(x, sh);
+            let y = self.or(x, y);
+            x = self.andc(y, mask);
+        }
+        let y = self.shlc(x, 1);
+        self.or(x, y)
     }
 }
 
