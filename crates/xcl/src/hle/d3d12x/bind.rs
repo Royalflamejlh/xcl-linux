@@ -8074,7 +8074,9 @@ void main(uint t : SV_GroupIndex) {
         use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS, MAX_WINDOWS, VIEW_WINDOWS, WINDOW};
         let u = Uma::for_runtime_windows(16 << 20, 16 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
         let span = view_span_of(&u);
-        assert_eq!(span.1, (VIEW_WINDOWS * WINDOW) as u64);
+        let view_wins = (0..MAX_HEAP_WINDOWS).filter(|&k| u.is_view_window(k)).count();
+        assert!(view_wins >= VIEW_WINDOWS);
+        assert_eq!(span.1, (view_wins * WINDOW) as u64);
         let g = u.view_reserve(1 << 20).expect("a GPU view") as u64;
         assert!(in_span(span, g) && in_span(span, span.0 + span.1 - 1));
         assert!(!in_span(span, span.0 - 1) && !in_span(span, span.0 + span.1) && !in_span(span, 0));

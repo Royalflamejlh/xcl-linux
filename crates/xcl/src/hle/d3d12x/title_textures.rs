@@ -190,6 +190,9 @@ struct Table {
     /// 16 MiB blocks of the textures' sources -> how many active ones cover it: the part of the
     /// watched ranges that textures make (cheap to rebuild from, unlike all textures)
     coarse: BTreeMap<usize, u32>,
+    /// Active resources whose `link_src` incremented `coarse` (recorded at link time so
+    /// `unlink_src` stays balanced even if `GRAPHICS_RESERVATIONS` changes before removal).
+    coarse_res: std::collections::BTreeSet<usize>,
 }
 
 /// the size of `Table::coarse`'s blocks
@@ -201,10 +204,16 @@ static COARSE_GEN: AtomicU64 = AtomicU64::new(0);
 /// the piece (1 MiB) of an address, for `Table::src_pieces`
 const SRC_PIECE_SHIFT: usize = 20;
 
-/// Whether `src` lies in a view window of unified memory: never watched (`Uma::watch_regions`),
-/// so a texture read there (`Entry::paged`) adds no block to `Table::coarse`.
+fn in_view_window_for(uma: Option<&crate::gpu::uma::Uma>, src: usize) -> bool {
+    uma.is_some_and(|u| u.is_view(src)) && !crate::hle::kernelx::in_graphics_reservation(src)
+}
+
+/// Whether `src` lies in a CPU-inaccessible GPU-view window of unified memory: never watched
+/// (`Uma::watch_regions`), so a texture read there (`Entry::paged`) adds no block to
+/// `Table::coarse`. Self-backed graphics reservations placed in trailing view windows
+/// (`kernelx::in_graphics_reservation`) are write-watched and remain tracked.
 fn in_view_window(src: usize) -> bool {
-    crate::gpu::uma::get().is_some_and(|u| u.is_view(src))
+    in_view_window_for(crate::gpu::uma::get(), src)
 }
 
 impl Table {
@@ -219,21 +228,28 @@ impl Table {
             src_pieces: BTreeMap::new(),
             pending_res: std::collections::BTreeSet::new(),
             coarse: BTreeMap::new(),
+            coarse_res: std::collections::BTreeSet::new(),
         }
     }
 
     fn link_src(&mut self, res: usize, src: usize, size: usize) {
+        self.link_src_with(res, src, size, !in_view_window(src));
+    }
+
+    fn link_src_with(&mut self, res: usize, src: usize, size: usize, track_coarse: bool) {
         for p in (src >> SRC_PIECE_SHIFT)..=((src + size.max(1) - 1) >> SRC_PIECE_SHIFT) {
             self.src_pieces.entry(p).or_default().push(res);
         }
-        if in_view_window(src) {
+        if !track_coarse {
             return;
         }
-        for b in (src >> SRC_COARSE_SHIFT)..=((src + size.max(1) - 1) >> SRC_COARSE_SHIFT) {
-            let c = self.coarse.entry(b).or_insert(0);
-            *c += 1;
-            if *c == 1 {
-                COARSE_GEN.fetch_add(1, Ordering::Release);
+        if self.coarse_res.insert(res) {
+            for b in (src >> SRC_COARSE_SHIFT)..=((src + size.max(1) - 1) >> SRC_COARSE_SHIFT) {
+                let c = self.coarse.entry(b).or_insert(0);
+                *c += 1;
+                if *c == 1 {
+                    COARSE_GEN.fetch_add(1, Ordering::Release);
+                }
             }
         }
     }
@@ -247,7 +263,7 @@ impl Table {
                 }
             }
         }
-        if in_view_window(src) {
+        if !self.coarse_res.remove(&res) {
             return;
         }
         for b in (src >> SRC_COARSE_SHIFT)..=((src + size.max(1) - 1) >> SRC_COARSE_SHIFT) {
@@ -8170,5 +8186,37 @@ pub(super) mod tests {
 
             VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
         }
+    }
+
+    /// `Table::coarse` refcounts must stay balanced even if a trailing view-window graphics
+    /// reservation is released (`GRAPHICS_RESERVATIONS` entry removed, flipping `in_view_window`)
+    /// before the texture placed in it is unlinked.
+    #[test]
+    fn coarse_refcount_stays_balanced_after_graphics_reservation_release() {
+        use crate::gpu::uma::{Uma, GRAIN, MAX_HEAP_WINDOWS};
+
+        let u = Uma::for_runtime_windows(16 << 20, 512 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let len = 4 * GRAIN;
+        let base = u.view_reserve_graphics(len, GRAIN).expect("graphics reservation in trailing view window");
+        assert!(in_view_window_for(Some(&u), base), "unregistered view-window address is not coarse-tracked");
+
+        crate::hle::kernelx::set_graphics_reservation_for_test(base, Some(len));
+        assert!(!in_view_window_for(Some(&u), base), "registered graphics reservation in view window is coarse-tracked");
+
+        let mut t = Table::new();
+        let res = 0x1234_5678usize;
+        t.link_src_with(res, base, GRAIN, !in_view_window_for(Some(&u), base));
+        let blk = base >> SRC_COARSE_SHIFT;
+        assert_eq!(t.coarse.get(&blk), Some(&1));
+
+        // Release the graphics reservation before unlinking the texture (`in_view_window_for` flips to true).
+        crate::hle::kernelx::set_graphics_reservation_for_test(base, None);
+        assert!(in_view_window_for(Some(&u), base));
+
+        t.unlink_src(res, base, GRAIN);
+        assert!(t.coarse.is_empty(), "coarse block must be decremented even after GRAPHICS_RESERVATIONS removal");
+        assert!(t.coarse_res.is_empty());
+        assert!(t.src_pieces.is_empty());
+        assert_eq!(u.view_release(base), Some(len));
     }
 }

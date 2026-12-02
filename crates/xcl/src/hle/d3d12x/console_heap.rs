@@ -1721,7 +1721,7 @@ mod tests {
         assert!(!title_memory_fits(&u, b + WINDOW - 0x1_0000, view_heap, true), "into window 1");
         assert!(title_memory_fits(&u, b + WINDOW - view_heap, view_heap, true), "the end of window 0");
         // the coherent window, a view window, plain memory
-        for p in [b + 3 * WINDOW, b + 4 * WINDOW, 0xf2e0_0000] {
+        for p in [b + 4 * WINDOW, b + 5 * WINDOW, 0xf2e0_0000] {
             assert!(!title_memory_fits(&u, p, 0x1_0000, true), "{p:#x}");
         }
         assert!(!title_memory_fits(&u, b + 0x2001_0000, 0, true));

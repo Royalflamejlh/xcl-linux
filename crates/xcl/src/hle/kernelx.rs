@@ -163,6 +163,20 @@ pub fn in_graphics_reservation(p: usize) -> bool {
     GRAPHICS_RESERVATIONS.lock().unwrap().range(..=p).next_back().is_some_and(|(&b, &s)| p < b + s)
 }
 
+#[cfg(test)]
+pub(crate) fn set_graphics_reservation_for_test(base: usize, size: Option<usize>) {
+    let mut g = GRAPHICS_RESERVATIONS.lock().unwrap();
+    match size {
+        Some(len) => {
+            g.insert(base, len);
+        }
+        None => {
+            g.remove(&base);
+        }
+    }
+    GRAPHICS_RESERVATIONS_GEN.fetch_add(1, Ordering::Release);
+}
+
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
 /// GPU views of the title's CPU memory. A retail game reserves 24 GB of 64 KiB pages twice
@@ -939,10 +953,26 @@ unsafe fn virtual_alloc(addr: *const c_void, size: usize, t: u32, p: u32) -> *mu
         return q;
     }
     // committing in a GPU view (a view window): plain pages, as before the views had windows –
-    // never the sparse windows' commit, whose tiles would take these pages for the view's bytes
-    if !addr.is_null() && t & 0x1000 != 0 && uma.is_some_and(|u| u.is_view(addr as usize)) {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| crate::xlog_warn!("kernelx: the title commits memory in a GPU view ({addr:?}, {size:#x} bytes): plain pages there, which the GPU does not see"));
+    // never the sparse windows' commit, whose tiles would take these pages for the view's bytes.
+    // All trailing view windows share one OS MEM_RESERVE, so verify the requested range stays
+    // inside a live view reservation before committing; a self-backed graphics reservation notifies
+    // sparse so previously decommitted self-backed tiles regain video memory without a CPU write.
+    if !addr.is_null() && t & mem::MEM_COMMIT != 0 {
+        if let Some(u) = uma.filter(|u| u.is_view(addr as usize)) {
+            let a = addr as usize;
+            if in_graphics_reservation(a) {
+                let q = commit_in_view_graphics(u, addr, size, t, p);
+                trace_mem("VirtualAlloc (graphics view commit)", a, size, t as u64, p, q as usize);
+                return q;
+            }
+            if !u.view_reservation(a).is_some_and(|(base, len)| a.checked_add(size).is_some_and(|end| end <= base + len)) {
+                fnd::SetLastError(fnd::ERROR_INVALID_ADDRESS);
+                trace_mem("VirtualAlloc (view commit out of reservation)", a, size, t as u64, p, 0);
+                return std::ptr::null_mut();
+            }
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::xlog_warn!("kernelx: the title commits memory in a GPU view ({addr:?}, {size:#x} bytes): plain pages there, which the GPU does not see"));
+        }
     }
     // a GPU view of the title's CPU memory (`mirrors`) with a CPU view waiting for it: in the view
     // windows (16 windows), where shaders reach it; the CPU view stays where it is. Taken before
@@ -973,13 +1003,7 @@ unsafe fn virtual_alloc(addr: *const c_void, size: usize, t: u32, p: u32) -> *mu
         }
     }
     if addr.is_null() && t & MEM_GRAPHICS != 0 && t & 0x1000 != 0 {
-        let align = if t & 0x8000_0000 != 0 {
-            4 << 20
-        } else if t & 0x2000_0000 != 0 && t & 0x0040_0000 == 0 {
-            2 << 20
-        } else {
-            crate::gpu::uma::GRAIN
-        };
+        let align = graphics_alloc_align(t);
         let rounded = size.max(1).div_ceil(align) * align;
         if let Some((q, _)) = crate::hle::d3d12x::sparse::alloc(rounded, align) {
             trace_mem("VirtualAlloc (graphics, sparse VRAM)", 0, rounded, t as u64, p, q);
@@ -1009,6 +1033,11 @@ unsafe fn virtual_alloc(addr: *const c_void, size: usize, t: u32, p: u32) -> *mu
             mirrors::reserved(q as usize, size, t, p);
             trace_mem("VirtualAlloc (graphics reserve, UMA)", 0, size, t as u64, p, q as usize);
             return q as *mut c_void;
+        }
+        let align = graphics_alloc_align(t);
+        if let Some(q) = reserve_in_view_graphics(uma, size, align, t & !mem::MEM_COMMIT, p) {
+            trace_mem("VirtualAlloc (graphics reserve, view windows)", 0, size, t as u64, p, q as usize);
+            return q;
         }
         let q = mem::VirtualAlloc(addr, size, mem::MEM_RESERVE | MEM_WRITE_WATCH, sanitize_protect(p));
         if !q.is_null() {
@@ -1070,6 +1099,15 @@ unsafe fn virtual_alloc(addr: *const c_void, size: usize, t: u32, p: u32) -> *mu
     // like a graphics reservation. Without that such a texture was uploaded once, empty, and
     // never again (the game's glyph atlas: its menus lost their x-height letters).
     if gpu_visible_fallback(addr, t, p) {
+        if !mirrors::is_gpu_view_reservation(t, p) {
+            if let Some(q) = reserve_in_view_graphics(uma, size, graphics_alloc_align(t), t, p) {
+                if t & MEM_GRAPHICS == 0 {
+                    mirrors::reserved(q as usize, size, t, p);
+                }
+                trace_mem("VirtualAlloc (GPU-visible, view windows)", addr as usize, size, t as u64, p, q as usize);
+                return q;
+            }
+        }
         let q = reserve_watched(size, t, p);
         if !q.is_null() {
             mirrors::reserved(q as usize, size, t, p);
@@ -1126,6 +1164,37 @@ fn gpu_visible_fallback(addr: *const c_void, t: u32, p: u32) -> bool {
     addr.is_null() && t & 0x2000 != 0 && (t & (MEM_GRAPHICS | 0x2000_0000) != 0 || p & PAGE_GRAPHICS_GPU_ACCESS != 0)
 }
 
+/// Alignment for a console graphics allocation / reservation (`MEM_4MB_PAGES`, `MEM_LARGE_PAGES`,
+/// or default 64 KiB grain).
+fn graphics_alloc_align(t: u32) -> usize {
+    if t & 0x8000_0000 != 0 {
+        4 << 20
+    } else if t & 0x2000_0000 != 0 && t & 0x0040_0000 == 0 {
+        2 << 20
+    } else {
+        crate::gpu::uma::GRAIN
+    }
+}
+
+/// Reserve a CPU-accessible graphics reservation inside the 16-window UMA's write-watched trailing
+/// view windows (`Uma::view_reserve_graphics`), committing it when `MEM_COMMIT` is requested, and
+/// recording it in `GRAPHICS_RESERVATIONS` so both `title_textures` write-watch and `sparse`
+/// demand-mapped view tiles cover it.
+unsafe fn reserve_in_view_graphics(uma: Option<&crate::gpu::uma::Uma>, size: usize, align: usize, t: u32, p: u32) -> Option<*mut c_void> {
+    let u = uma?;
+    let q = u.view_reserve_graphics(size, align)?;
+    let reserved_len = u.view_reservation(q).map_or(size, |(_, len)| len);
+    if t & mem::MEM_COMMIT != 0 {
+        if mem::VirtualAlloc(q as *const c_void, size, mem::MEM_COMMIT, sanitize_protect(p)).is_null() {
+            u.view_release(q);
+            return None;
+        }
+    }
+    GRAPHICS_RESERVATIONS.lock().unwrap().insert(q, reserved_len);
+    GRAPHICS_RESERVATIONS_GEN.fetch_add(1, Ordering::Release);
+    Some(q as *mut c_void)
+}
+
 /// Plain memory for GPU-visible title memory, write-watched and recorded with the graphics
 /// reservations (whose ranges `title_textures` watches; `VirtualFree` forgets it). Null if
 /// Windows refuses it.
@@ -1180,7 +1249,7 @@ unsafe fn source_part(a: usize, n: usize) -> Option<(usize, usize)> {
         tests::SOURCES_GOING.with(|s| s.borrow_mut().push((lo, len, committed_page(lo))));
         return Some((lo, len));
     }
-    if n != 0 && mirrors::any_mapped() {
+    if n != 0 && (mirrors::any_mapped() || (crate::gpu::uma::get().is_some_and(|u| u.is_view(a)) && in_graphics_reservation(a))) {
         #[cfg(test)]
         tests::KEPT_GOING.with(|s| s.borrow_mut().push((a, n, committed_page(a))));
         return Some((a, n));
@@ -1209,6 +1278,80 @@ unsafe fn source_part_going<R>(part: Option<(usize, usize)>, release: bool, os: 
         Some((lo, len)) => crate::hle::d3d12x::sparse::source_decommit(lo, len, os),
         None => os(),
     }
+}
+
+/// Commit `[addr, addr + size)` inside a self-backed graphics reservation in a trailing view window
+/// and tell `sparse::source_committed` so any previously decommitted self-backed tiles regain video
+/// memory on the next submit without requiring a CPU write. Fails with `ERROR_INVALID_ADDRESS` if
+/// `[addr, addr + size)` does not lie within a live view reservation.
+unsafe fn commit_in_view_graphics(u: &crate::gpu::uma::Uma, addr: *const c_void, size: usize, t: u32, p: u32) -> *mut c_void {
+    let a = addr as usize;
+    if !u.view_reservation(a).is_some_and(|(base, len)| a.checked_add(size).is_some_and(|end| end <= base + len)) {
+        fnd::SetLastError(fnd::ERROR_INVALID_ADDRESS);
+        return std::ptr::null_mut();
+    }
+    let q = mem::VirtualAlloc(addr, size, sanitize_alloc_type(t), sanitize_protect(p));
+    if !q.is_null() {
+        let span = a.saturating_add(size).saturating_sub(q as usize);
+        crate::hle::d3d12x::sparse::source_committed(q as usize, span);
+    }
+    q
+}
+
+/// Decommit or release a GPU view or self-backed graphics reservation inside the view windows.
+/// Cleans up `GRAPHICS_RESERVATIONS`, mirror pairings, title physical-page mappings, and sparse
+/// mirror state before calling `u.view_release(a)` so another thread cannot reserve and map the
+/// recycled address before old state is forgotten.
+unsafe fn free_in_view(u: &crate::gpu::uma::Uma, addr: *mut c_void, size: usize, t: u32) -> BOOL {
+    let a = addr as usize;
+    let Some((n, release)) = reservation_part(a, size, t, u.view_reservation(a)) else { return 0 };
+    let graphics = in_graphics_reservation(a);
+    let mut released_in_span = false;
+    if n > 0 {
+        let ok = if graphics && release {
+            released_in_span = true;
+            crate::hle::d3d12x::sparse::source_release(a, n, || {
+                let ok = mem::VirtualFree(addr, n, mem::MEM_DECOMMIT);
+                if ok != 0 {
+                    if GRAPHICS_RESERVATIONS.lock().unwrap().remove(&a).is_some() {
+                        GRAPHICS_RESERVATIONS_GEN.fetch_add(1, Ordering::Release);
+                    }
+                    mirrors::released(a);
+                }
+                ok
+            })
+        } else if graphics {
+            crate::hle::d3d12x::sparse::source_decommit(a, n, || mem::VirtualFree(addr, n, mem::MEM_DECOMMIT))
+        } else {
+            crate::hle::d3d12x::sparse::decommitted(a, n);
+            mem::VirtualFree(addr, n, mem::MEM_DECOMMIT)
+        };
+        if ok == 0 {
+            return 0;
+        }
+    }
+    if release {
+        if !released_in_span {
+            let removed = GRAPHICS_RESERVATIONS.lock().unwrap().remove(&a);
+            if removed.is_some() {
+                GRAPHICS_RESERVATIONS_GEN.fetch_add(1, Ordering::Release);
+            }
+            mirrors::released(a);
+            forget_title_mappings(a, n);
+            if graphics || removed.is_some() {
+                let gone = mirrors::place_gone(a, n);
+                crate::hle::d3d12x::sparse::forget_mirrors(a, n);
+                crate::hle::d3d12x::sparse::remapped(&gone);
+            }
+        } else {
+            forget_title_mappings(a, n);
+            let gone = mirrors::place_gone(a, n);
+            crate::hle::d3d12x::sparse::remapped(&gone);
+        }
+        u.view_release(a);
+    }
+    trace_mem(if release { "VirtualFree (GPU view, released)" } else { "VirtualFree (GPU view, decommitted)" }, a, n, t as u64, 0, 1);
+    1
 }
 
 /// Blocks of the unified memory region go back to it (MEM_RELEASE) or stay (MEM_DECOMMIT
@@ -1290,25 +1433,12 @@ unsafe fn virtual_free(addr: *mut c_void, size: usize, t: u32) -> BOOL {
         }
         return 1;
     }
-    // a GPU view in the view windows: what the GPU has of it goes first (`sparse::decommitted`
-    // drops its tiles), then pages the title may have committed there; on release the pair, then
-    // the address space
+    // a GPU view or self-backed graphics reservation in the view windows: what the GPU has of it
+    // goes first (`sparse::source_decommit` for self-backed graphics reservations, or
+    // `sparse::decommitted` for GPU views), then pages the title committed there; on release the
+    // pair / graphics-reservation entry, title mappings, view tiles, and finally the address space
     if let Some(u) = crate::gpu::uma::get().filter(|u| u.is_view(addr as usize)) {
-        let a = addr as usize;
-        let Some((n, release)) = reservation_part(a, size, t, u.view_reservation(a)) else { return 0 };
-        if n > 0 {
-            crate::hle::d3d12x::sparse::decommitted(a, n);
-            if mem::VirtualFree(addr, n, mem::MEM_DECOMMIT) == 0 {
-                return 0;
-            }
-        }
-        if release {
-            mirrors::released(a);
-            u.view_release(a);
-            forget_title_mappings(a, n);
-        }
-        trace_mem(if release { "VirtualFree (GPU view, released)" } else { "VirtualFree (GPU view, decommitted)" }, a, n, t as u64, 0, 1);
-        return 1;
+        return free_in_view(u, addr, size, t);
     }
     if let Some(u) = crate::gpu::uma::get().filter(|u| u.contains(addr as usize)) {
         if t & 0x8000 != 0 {
@@ -2572,8 +2702,10 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
         return std::ptr::null_mut();
     }
     // pages in a GPU view (a view window) are plain pages there, as before the views had windows
-    // (`contains` and `is_sparse` are false there: no sparse commit), which the GPU does not see
-    if !va.is_null() && crate::gpu::uma::get().is_some_and(|u| u.is_view(va as usize)) {
+    // (`contains` and `is_sparse` are false there: no sparse commit), which the GPU does not see.
+    // Self-backed graphics reservations in trailing view windows (`in_graphics_reservation`) are
+    // expected to map physical pages here and reach the GPU through on-demand view tiles.
+    if !va.is_null() && crate::gpu::uma::get().is_some_and(|u| u.is_view(va as usize)) && !in_graphics_reservation(va as usize) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| crate::xlog_warn!("kernelx: the title maps physical pages in a GPU view ({va:?}, {n} pages): plain pages there, which the GPU does not see"));
     }
@@ -5729,6 +5861,137 @@ mod tests {
             let home = alloc_physical_home(&u, 2 * PHYS_PAGE).unwrap();
             assert!(u.is_committed(home), "coherent-only UMA should still back physical homes");
             assert!(u.free(home));
+        }
+    }
+
+    /// Fallback graphics reservations (`MEM_RESERVE` and `MEM_RESERVE | MEM_COMMIT`) land in the
+    /// 16-window UMA's write-watched trailing view windows, are recorded in `GRAPHICS_RESERVATIONS`
+    /// so shaders, write-watch, and `sparse` view tiles reach them, and reject 24 GiB CPU views.
+    #[test]
+    fn reserve_in_view_graphics_places_and_tracks_fallback_reservations() {
+        use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS, VIEW_WINDOWS, WINDOW};
+
+        let u = Uma::for_runtime_windows(16 << 20, 512 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        unsafe {
+            // 24 GiB CPU view is rejected so it stays in plain memory.
+            assert!(reserve_in_view_graphics(Some(&u), VIEW_WINDOWS * WINDOW, PHYS_PAGE, mem::MEM_RESERVE | MEM_64K_PAGES, mem::PAGE_READWRITE).is_none());
+
+            // Reserve-only graphics reservation (even with MEM_64K_PAGES) lands in trailing view
+            // windows without committing and is NOT registered as an unpaired CPU view in `mirrors`.
+            let uniq_size = 7 * PHYS_PAGE;
+            assert!(!mirrors::would_pair(uniq_size));
+            let r = reserve_in_view_graphics(
+                Some(&u),
+                uniq_size,
+                PHYS_PAGE,
+                mem::MEM_RESERVE | MEM_GRAPHICS | MEM_64K_PAGES,
+                mem::PAGE_READWRITE,
+            )
+                .expect("reserve-only graphics reservation in view window") as usize;
+            assert!(u.is_view(r) && u.is_title_address(r) && in_graphics_reservation(r));
+            assert!(!committed_page(r));
+            assert!(!mirrors::would_pair(uniq_size), "MEM_GRAPHICS overflow must not register as an unpaired CPU view");
+
+            // Reserve+commit graphics reservation commits and is immediately CPU-writable.
+            let c = reserve_in_view_graphics(Some(&u), 2 * PHYS_PAGE, 2 << 20, mem::MEM_RESERVE | mem::MEM_COMMIT | 0x2000_0000, mem::PAGE_READWRITE | 0x2000)
+                .expect("committed graphics reservation in view window") as usize;
+            assert_eq!(c % (2 << 20), 0);
+            assert!(u.is_view(c) && u.is_title_address(c) && in_graphics_reservation(c));
+            assert!(committed_page(c));
+            std::ptr::write_volatile(c as *mut u32, 0xABCD_1234);
+            assert_eq!(std::ptr::read_volatile(c as *const u32), 0xABCD_1234);
+
+            // Cleanup via `free_in_view`.
+            assert_eq!(free_in_view(&u, r as *mut c_void, 0, mem::MEM_RELEASE), 1);
+            assert_eq!(free_in_view(&u, c as *mut c_void, 0, mem::MEM_RELEASE), 1);
+            assert!(!in_graphics_reservation(r) && !in_graphics_reservation(c));
+            assert!(u.view_reservation(r).is_none() && u.view_reservation(c).is_none());
+        }
+    }
+
+    /// View-window graphics reservation lifecycle through `reserve_in_view_graphics`,
+    /// `commit_in_view_graphics`, and `free_in_view`: partial `MEM_DECOMMIT` preserves the
+    /// reservation, re-commit zeroes the page, `MEM_RELEASE` clears `GRAPHICS_RESERVATIONS` and
+    /// `AWAY.title` before returning the address range, and a subsequent reservation reuses it.
+    #[test]
+    fn view_graphics_free_decommit_release_and_reuse() {
+        use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS};
+
+        let u = Uma::for_runtime_windows(16 << 20, 512 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        unsafe {
+            let r = reserve_in_view_graphics(Some(&u), 4 * PHYS_PAGE, PHYS_PAGE, mem::MEM_RESERVE | MEM_GRAPHICS, mem::PAGE_READWRITE)
+                .expect("reserve graphics reservation in view window") as usize;
+            assert!(u.is_view(r) && in_graphics_reservation(r) && !committed_page(r));
+
+            // Commit page 0 and write a sentinel.
+            assert_eq!(commit_in_view_graphics(&u, r as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize, r);
+            assert!(committed_page(r));
+            std::ptr::write_volatile(r as *mut u32, 0x1122_3344);
+
+            // Commit past the reservation's end must fail with ERROR_INVALID_ADDRESS (never spilling
+            // into neighbouring or free space inside the shared view-window OS reservation).
+            assert!(commit_in_view_graphics(&u, (r + 3 * PHYS_PAGE) as *const c_void, 2 * PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            assert_eq!(fnd::GetLastError(), fnd::ERROR_INVALID_ADDRESS);
+            assert!(!committed_page(r + 4 * PHYS_PAGE));
+
+            // Simulate a title physical-page mapping recorded at `r`.
+            let had_away = {
+                let mut g = AWAY.lock().unwrap();
+                let had = g.is_some();
+                let away = g.get_or_insert_with(|| Away {
+                    at: Default::default(),
+                    page: Default::default(),
+                    gone: Vec::new(),
+                    ready: Default::default(),
+                    title: Default::default(),
+                });
+                away.title.insert(r, 0xDEAD_0001);
+                had
+            };
+
+            // Decommit page 0: page is unbacked, reservation stays tracked and intact.
+            assert_eq!(free_in_view(&u, r as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT), 1);
+            assert!(!committed_page(r));
+            assert!(in_graphics_reservation(r));
+            assert_eq!(u.view_reservation(r), Some((r, 4 * PHYS_PAGE)));
+
+            // Re-commit page 0: freshly zeroed and writable again.
+            assert_eq!(commit_in_view_graphics(&u, r as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize, r);
+            assert!(committed_page(r));
+            assert_eq!(std::ptr::read_volatile(r as *const u32), 0);
+            std::ptr::write_volatile(r as *mut u32, 0x5566_7788);
+
+            // Release the reservation: clears tracking, title mappings, backing, and view VA.
+            assert_eq!(free_in_view(&u, r as *mut c_void, 0, mem::MEM_RELEASE), 1);
+            assert!(!in_graphics_reservation(r));
+            assert_eq!(u.view_reservation(r), None);
+            assert!(!committed_page(r));
+            assert!(!AWAY.lock().unwrap().as_ref().is_some_and(|a| a.title.contains_key(&r)));
+            if !had_away {
+                *AWAY.lock().unwrap() = None;
+            }
+            assert_eq!(free_in_view(&u, r as *mut c_void, 0, mem::MEM_RELEASE), 0, "double release must fail");
+            assert!(commit_in_view_graphics(&u, r as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null(), "commit after release must fail");
+            assert_eq!(fnd::GetLastError(), fnd::ERROR_INVALID_ADDRESS);
+
+            // Address reuse: a fresh reservation immediately reuses the released range cleanly.
+            let r2 = reserve_in_view_graphics(
+                Some(&u),
+                4 * PHYS_PAGE,
+                PHYS_PAGE,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_GRAPHICS,
+                mem::PAGE_READWRITE,
+            )
+            .expect("re-reserve released graphics range") as usize;
+            assert_eq!(r2, r);
+            assert!(in_graphics_reservation(r2) && committed_page(r2));
+            assert_eq!(std::ptr::read_volatile(r2 as *const u32), 0);
+            std::ptr::write_volatile(r2 as *mut u32, 0x99AA_BBCC);
+            assert_eq!(std::ptr::read_volatile(r2 as *const u32), 0x99AA_BBCC);
+
+            assert_eq!(free_in_view(&u, r2 as *mut c_void, 0, mem::MEM_RELEASE), 1);
+            assert!(!in_graphics_reservation(r2));
+            assert_eq!(u.view_reservation(r2), None);
         }
     }
 }

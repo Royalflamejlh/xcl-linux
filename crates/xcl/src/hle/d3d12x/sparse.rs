@@ -6528,13 +6528,22 @@ enum Under {
     Cpu(usize),
 }
 
-/// What window tile `g` of a GPU view shows (`kernelx::mirrors::shows`; locks of its own, which
-/// take no other: it may be asked with `STATE` held). While nothing is mapped, the CPU view's tile
-/// as before.
+/// What window tile `g` of a GPU view or self-backed graphics reservation shows
+/// (`kernelx::mirrors::shows`; locks of its own, which take no other: it may be asked with `STATE`
+/// held). While nothing is mapped, the CPU view's tile as before; a self-backed graphics
+/// reservation placed in a trailing view window (`kernelx::in_graphics_reservation`) shows its own
+/// CPU pages at the same address.
 fn tile_shows(g: usize) -> Under {
     use crate::hle::kernelx::mirrors::{shows, Shows};
     match shows(g) {
-        Shows::NoView => Under::NoView,
+        Shows::NoView => {
+            let t = g & !(TILE - 1);
+            if crate::hle::kernelx::in_graphics_reservation(t) {
+                Under::Cpu(t)
+            } else {
+                Under::NoView
+            }
+        }
         Shows::Same(c) => Under::Cpu(c & !(TILE - 1)),
         Shows::Page { at, tile: true } => Under::Cpu(at & !(TILE - 1)),
         Shows::Page { .. } | Shows::Nothing => Under::Nothing,
@@ -6718,6 +6727,25 @@ pub unsafe fn source_decommitted(a: usize, n: usize) {
     forget_released(&mut g);
     let Some(s) = g.as_mut() else { return };
     s.source_decommitted_in(a, n);
+}
+
+/// The title committed `[a, a + n)` inside a self-backed graphics reservation in the view windows:
+/// any already-linked self-backed tile (`w == t`) whose video memory was parked by an earlier
+/// decommit is re-queued (`later`) so GPU-only reuse without a CPU write or fresh ask remaps it.
+/// Takes the state's lock only when tiles already show part of the range.
+pub unsafe fn source_committed(a: usize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let (start, end) = page_span(a, n);
+    if !lock_sources(&SOURCES).shows(start, end) {
+        return;
+    }
+    let mut g = lock_in_turn(&STATE, &SUBMITS_WAITING);
+    let _held = holding(Holder::Sources);
+    forget_released(&mut g);
+    let Some(s) = g.as_mut() else { return };
+    s.source_committed_in(a, n);
 }
 
 /// `[a, a + n)` is no GPU view or CPU view any more (released, or the pair is gone): tiles in it,
@@ -6987,10 +7015,11 @@ impl State {
                 if self.mirror_src.get(&w) != Some(&c) || self.mapped.contains_key(&w) {
                     continue;
                 }
-                if h == 0xFFFF {
+                if h == 0xFFFF && w != c {
                     self.refused.remove(&w);
                 } else if self.new_mirror(w, c, h, false) {
-                    *budget = budget.saturating_sub(PAGES_PER_TILE - h.count_ones() as usize);
+                    let cost = if h == 0xFFFF { PAGES_PER_TILE } else { PAGES_PER_TILE - h.count_ones() as usize };
+                    *budget = budget.saturating_sub(cost);
                 }
             }
             self.later.drain(..done);
@@ -7014,7 +7043,12 @@ impl State {
         asks.dedup();
         let mut want: Vec<(usize, usize)> = Vec::new();
         for g in asks {
-            if self.mirror_src.contains_key(&g) {
+            if let Some(&c) = self.mirror_src.get(&g) {
+                // Self-backed graphics-reservation tile whose video memory was parked on decommit
+                // (`source_decommitted_in` forgot its ask): re-queue so GPU-only reuse remaps it.
+                if g == c && !self.mapped.contains_key(&g) {
+                    self.later.push_back((g, c));
+                }
                 continue;
             }
             let under = if !self.mapped.contains_key(&g) && self.window_index(g).is_some() { tile_shows(g) } else { Under::NoView };
@@ -7245,7 +7279,9 @@ impl State {
 
     /// `source_decommitted` with the state locked: the pieces of the tiles over `[a, a + n)` get
     /// holes (`decommit_tiles`); a tile all holes is parked, and stays in `mirrors` (a commit and
-    /// write there gives it video memory again).
+    /// write there gives it video memory again). A self-backed graphics-reservation tile (`w == t`)
+    /// also forgets its ask (`forget_ask`) so a later GPU-only reuse (`map_mirror`) remaps it even
+    /// without a CPU write.
     unsafe fn source_decommitted_in(&mut self, a: usize, n: usize) {
         invalidate_source_range(a, n);
         let end = a.saturating_add(n);
@@ -7257,11 +7293,26 @@ impl State {
                 if !decommit_tiles(&mut self.mapped, &self.pinned, &mut Vec::new(), &mut self.to_zero, w + (lo - t), hi - lo).is_empty() {
                     self.mirrored -= 1;
                     self.give_back(w, pool);
+                    if w == t {
+                        forget_ask(w);
+                    }
                 }
             }
         }
         if self.parked.len() >= PARKED_MAX && self.flush_parked() {
             self.retire_free_pools();
+        }
+    }
+
+    /// `source_committed` with the state locked: re-queue already-linked unmapped self-backed
+    /// tiles (`w == t`) so a re-commit after decommit regains video memory without needing a CPU
+    /// write or a fresh GPU ask.
+    unsafe fn source_committed_in(&mut self, a: usize, n: usize) {
+        let end = a.saturating_add(n);
+        for t in self.src_tiles_in(a, end) {
+            if self.mirror_src.get(&t) == Some(&t) && !self.mapped.contains_key(&t) {
+                self.later.push_back((t, t));
+            }
         }
     }
 
@@ -14006,5 +14057,121 @@ mod tests {
         let again = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("answered once the lock was free");
         asker.join().unwrap();
         assert_ne!(again, fake);
+    }
+
+    /// Self-backed graphics reservations placed in trailing 16-window view windows map tiles over
+    /// their own address (`tile_shows(g) == Under::Cpu(g)`), including uncommitted/lazy-marked
+    /// GPU-only scratch tiles (`h == 0xFFFF`), without touching a hardware GPU (WARP-only).
+    #[test]
+    fn self_backed_graphics_reservation_maps_committed_and_uncommitted_tiles_on_warp() {
+        use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, PAGE_READWRITE};
+
+        let u = Uma::for_runtime_windows(16 << 20, 512 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let len = 4 * TILE;
+        let base = u.view_reserve_graphics(len, TILE).expect("graphics reservation in trailing view window");
+        assert!(u.is_view(base) && u.is_title_address(base));
+
+        // Before registration, tile_shows returns NoView; once recorded in GRAPHICS_RESERVATIONS,
+        // tile_shows resolves the tile to itself and cpu_of returns the same address.
+        assert_eq!(tile_shows(base + 0x100), Under::NoView);
+        crate::hle::kernelx::set_graphics_reservation_for_test(base, Some(len));
+        assert_eq!(tile_shows(base + 0x100), Under::Cpu(base));
+        assert_eq!(tile_shows(base + TILE + 0x200), Under::Cpu(base + TILE));
+        assert_eq!(cpu_of(base + 0x100), base + 0x100);
+
+        // Commit tile 0 (e.g. CPU-written vertices) and leave tile 1 uncommitted (GPU-only BVH scratch).
+        unsafe {
+            assert_eq!(VirtualAlloc(base as *const c_void, TILE, MEM_COMMIT, PAGE_READWRITE) as usize, base);
+            *(base as *mut u32) = 0x1234_5678;
+
+            let warp_dev = CreateDXGIFactory1::<IDXGIFactory4>()
+                .ok()
+                .and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>().ok())
+                .and_then(|a| {
+                    let mut d: Option<ID3D12Device> = None;
+                    D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut d).ok()?;
+                    d
+                });
+            if let Some(dev) = warp_dev {
+                let mut buf: Option<ID3D12Resource> = None;
+                dev.CreateReservedResource(&buffer_desc(len as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                    .expect("WARP CreateReservedResource");
+                let buf = buf.expect("WARP reserved resource");
+                let mut s = new_state(&dev, vec![(base, buf)]).expect("WARP sparse state");
+                s.sources = Box::leak(Box::default());
+                // Ask for 3 tiles through `map_mirror`: tile 0 committed, tiles 1 & 2 uncommitted GPU-only.
+                let t0 = base;
+                let t1 = base + TILE;
+                let t2 = base + 2 * TILE;
+                assert_eq!(map_mirror(t0, 3 * TILE), 3);
+                assert!(MIRROR_ASKED.contains(t0) && MIRROR_ASKED.contains(t1) && MIRROR_ASKED.contains(t2));
+                MIRROR_ASKS.lock().unwrap().retain(|&t| !(t >= t0 && t < t0 + 3 * TILE));
+                s.asks.extend([t0, t1, t2]);
+                s.map_mirrors();
+                let e0 = s.mapped.get(&t0).expect("committed vertex tile must map");
+                assert_eq!((e0.src, e0.holes), (t0, 0));
+                let e1 = s.mapped.get(&t1).expect("uncommitted GPU scratch tile must also map");
+                assert_eq!((e1.src, e1.holes), (t1, 0xFFFF));
+                let e2 = s.mapped.get(&t2).expect("second uncommitted GPU scratch tile must map");
+                assert_eq!((e2.src, e2.holes), (t2, 0xFFFF));
+
+                // Decommit parks all 3 tiles and clears `MIRROR_ASKED` / bumps `MIRROR_FORGOTTEN`
+                // for self-backed tiles so GPU-only reuse can re-ask and remap them.
+                let (counted, before) = (ASKS_FORGOTTEN.with(|n| n.get()), mirror_asks_forgotten());
+                s.source_decommitted_in(t0, 3 * TILE);
+                assert!(!s.mapped.contains_key(&t0) && !s.mapped.contains_key(&t1) && !s.mapped.contains_key(&t2));
+                assert!(!MIRROR_ASKED.contains(t0) && !MIRROR_ASKED.contains(t1) && !MIRROR_ASKED.contains(t2));
+                assert_eq!(ASKS_FORGOTTEN.with(|n| n.get()), counted + 3);
+                assert!(mirror_asks_forgotten() >= before + 3);
+
+                // Path 1: GPU-only tile re-asked via `map_mirror` (still uncommitted, no CPU write) remaps.
+                assert_eq!(map_mirror(t1, TILE), 1, "decommitted GPU-only tile must be re-askable");
+                MIRROR_ASKS.lock().unwrap().retain(|&t| t != t1);
+                s.asks.push(t1);
+                s.map_mirrors();
+                let e1_again = s.mapped.get(&t1).expect("re-asked GPU-only tile must remap after decommit");
+                assert_eq!((e1_again.src, e1_again.holes), (t1, 0xFFFF));
+
+                // Path 2: Re-commit via `source_committed_in` (no CPU write, no fresh `map_mirror`) remaps.
+                assert_eq!(VirtualAlloc(t2 as *const c_void, TILE, MEM_COMMIT, PAGE_READWRITE) as usize, t2);
+                s.source_committed_in(t2, TILE);
+                s.map_mirrors();
+                let e2_again = s.mapped.get(&t2).expect("re-committed self-backed tile must remap without CPU write");
+                assert_eq!((e2_again.src, e2_again.holes), (t2, 0));
+
+                // Path 3: CPU write via `mirror_writes` (no fresh `map_mirror`) remaps committed tile 0.
+                s.mirror_writes(&[t0], PAGE);
+                let e0_again = s.mapped.get(&t0).expect("CPU write must still remap linked self-backed tile");
+                assert_eq!((e0_again.src, e0_again.holes), (t0, 0));
+
+                // Uncommitted self-backed tile (`h == 0xFFFF`) consumes a full tile (`PAGES_PER_TILE`)
+                // from `fill_later`'s page budget so GPU-only scratch cannot 16x overrun the budget.
+                let t3 = base + 3 * TILE;
+                s.mirror_src.insert(t3, t3);
+                s.later.push_back((t3, t3));
+                let mut budget = PAGES_PER_TILE;
+                s.fill_later(&mut budget);
+                let e3 = s.mapped.get(&t3).expect("uncommitted self-backed tile should map with full-tile budget");
+                assert_eq!((e3.src, e3.holes), (t3, 0xFFFF));
+                assert_eq!(budget, 0, "uncommitted self-backed tile must charge PAGES_PER_TILE against fill_later budget");
+
+                MIRROR_ASKS.lock().unwrap().retain(|&t| !(t >= t0 && t < t0 + 3 * TILE));
+                for t in [t0, t1, t2] {
+                    MIRROR_ASKED.remove(t);
+                }
+                let _ = VirtualFree(t2 as *mut c_void, TILE, MEM_DECOMMIT);
+            } else {
+                eprintln!("SKIPPED self_backed_graphics_reservation_maps_committed_and_uncommitted_tiles_on_warp: WARP device unavailable");
+            }
+
+            let _ = VirtualFree(base as *mut c_void, TILE, MEM_DECOMMIT);
+        }
+
+        crate::hle::kernelx::set_graphics_reservation_for_test(base, None);
+        assert_eq!(tile_shows(base + 0x100), Under::NoView);
+        assert_eq!(u.view_release(base), Some(len));
     }
 }

@@ -353,6 +353,10 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
     watchdog for a GPU queue wait (5000 ms). A value that is not a number above 0 keeps the
     default. Expiry stops the title before later GPU work is submitted; it never treats elapsed
     time as proof that the waited-for work completed.
+  - `XCL_SPARSE_WINDOWS=<n>` (1 to 8): the number of sparse windows (title memory the GPU sees, in
+    video memory) of the `XCL_UMA_WINDOWS` layout. Unset: 4 with 16 windows, 3 with 4 or 8. A title's
+    `MEM_64K_PAGES` reservations go there while they fit, and plain write-watched memory, which
+    shaders read as zeros, takes the rest; more windows can take more video memory.
 - Retired two-pass mesh buffers from tracked command lists can be reused once all GPU
   submissions that used them complete, even while the title still holds the command allocator.
 - Direct two-pass mesh draws can reuse one smaller record buffer across several slices when
