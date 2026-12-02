@@ -232,7 +232,8 @@ pub(super) fn take(u: &Uma, exit: bool) -> Option<Taken> {
     let logged = s.pages.len() - fresh.len();
     let frame = super::present::presents();
     let names = NAMES.lock().unwrap();
-    for &(p, id) in fresh.iter().take(FIRST.saturating_sub(logged)) {
+    // (at exit `region` would take kernelx's locks, which an ended thread may hold)
+    for &(p, id) in fresh.iter().take(if exit { 0 } else { FIRST.saturating_sub(logged) }) {
         let va = (p as usize) << 16;
         crate::xlog_info!("{}", fault_line(va, super::window_stats::region(va), id, names.get(&id).copied(), frame));
     }
