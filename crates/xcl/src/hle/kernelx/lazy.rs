@@ -212,6 +212,9 @@ mod tests {
 
     #[test]
     fn failed_lazy_commit_stays_lazy_and_reports_in_crash_line() {
+        if crate::util::under_wine() {
+            return crate::gpu::recomp::runner::skip_test("Wine does not enforce a job's process memory limit");
+        }
         if std::env::var_os("XCL_LAZY_LIMIT_CHILD").is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "hle::kernelx::lazy::tests::failed_lazy_commit_stays_lazy_and_reports_in_crash_line", "--nocapture"])
@@ -238,9 +241,14 @@ mod tests {
             crate::eh::install_crash_handler();
 
             // Pre-commit stack pages before applying the job commit limit so the crash handler
-            // itself does not hit a stack-guard commit failure.
-            let mut stack_warm = [0u8; 64 * 1024];
-            std::hint::black_box(&mut stack_warm);
+            // itself does not hit a stack-guard commit failure (below this frame: the calls
+            // after it grow the stack there).
+            #[inline(never)]
+            fn warm_stack() {
+                let mut pages = [0u8; 512 * 1024];
+                std::hint::black_box(&mut pages);
+            }
+            warm_stack();
 
             let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
             assert_ne!(GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, std::mem::size_of_val(&pmc) as u32), 0);
