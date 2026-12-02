@@ -14,6 +14,7 @@
 //!
 //! `XCL_PRESS_A_AT=s1,s2…`: press A for 200 ms at those seconds after start (tests);
 //! `XCL_PRESS_HOLD=s`: hold each press that many seconds instead.
+//! `XCL_PRESS_BASE=frame`: count those seconds from the first game frame, not from the host's start.
 
 #![allow(non_snake_case)]
 
@@ -257,16 +258,32 @@ fn parse_presses(script: &str, a_only: &str) -> Vec<(f64, u32)> {
     v
 }
 
+/// Host uptime (ms) at the first game frame, set by the presenter (0: none yet).
+pub static FIRST_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn scripted() -> u32 {
     static AT: OnceLock<Vec<(f64, u32)>> = OnceLock::new();
     let at = AT.get_or_init(|| {
         let var = |n: &str| std::env::var(n).unwrap_or_default();
         parse_presses(&var("XCL_PRESS_AT"), &var("XCL_PRESS_A_AT"))
     });
-    // seconds since the host started, as the log's times (not since the title first polled)
     static HOLD: OnceLock<f64> = OnceLock::new();
     let hold = *HOLD.get_or_init(|| std::env::var("XCL_PRESS_HOLD").ok().and_then(|v| v.trim().parse().ok()).filter(|&h: &f64| h > 0.0).unwrap_or(0.2));
-    held(at, crate::log::uptime(), hold)
+    static FROM_FRAME: OnceLock<bool> = OnceLock::new();
+    let from_frame = *FROM_FRAME.get_or_init(|| std::env::var("XCL_PRESS_BASE").as_deref() == Ok("frame"));
+    let first = FIRST_FRAME_MS.load(std::sync::atomic::Ordering::Relaxed);
+    press_clock(crate::log::uptime(), from_frame, first).map_or(0, |t| held(at, t, hold))
+}
+
+/// The time the press script is read at: seconds since the host started, as the log's times (not
+/// since the title first polled); with `XCL_PRESS_BASE=frame`, seconds since the first game frame
+/// (`first_frame_ms`, host uptime in ms; 0 = none yet, nothing is pressed), so a long shader
+/// preparation before the title starts does not make the presses miss.
+fn press_clock(uptime: f64, from_frame: bool, first_frame_ms: u64) -> Option<f64> {
+    if !from_frame {
+        return Some(uptime);
+    }
+    (first_frame_ms != 0).then(|| uptime - first_frame_ms as f64 / 1000.0)
 }
 
 /// The buttons of `at` held at `t` seconds, each for `hold` seconds from its time.
@@ -1375,6 +1392,20 @@ mod tests {
         assert_eq!(held(&at, 12.5, 8.0), A | B, "presses that overlap are held together");
         assert_eq!(held(&at, 18.0, 8.0), B);
         assert_eq!(held(&at, 20.0, 8.0), 0);
+    }
+
+    #[test]
+    fn press_times_count_from_the_first_frame_when_asked() {
+        // default: the host's uptime, whether or not a frame was shown
+        assert_eq!(press_clock(300.0, false, 0), Some(300.0));
+        assert_eq!(press_clock(300.0, false, 288_000), Some(300.0));
+        // XCL_PRESS_BASE=frame: nothing before the first frame, then seconds since it
+        assert_eq!(press_clock(300.0, true, 0), None);
+        assert_eq!(press_clock(300.0, true, 288_000), Some(12.0));
+        // a preparation of 288 s no longer makes a press at 10 s miss
+        let at = [(10.0, 1u32)];
+        assert_eq!(press_clock(298.1, true, 288_000).map_or(0, |t| held(&at, t, 0.2)), 1);
+        assert_eq!(held(&at, 298.1, 0.2), 0);
     }
 
     #[test]
