@@ -9088,7 +9088,7 @@ fn graphics_wave32_first_lane_uses_its_own_half() {
         assert!(t.complete(), "{:?}", t.unsupported);
         assert!(t.hlsl.contains("xcl_half = xcl_w32 ? xcl_hw_lane >> 5 : 0u"));
         assert!(t.hlsl.contains("select(and(xcl_w32, xcl_half != 0u), m.y, m.x)"));
-        assert!(t.hlsl.contains("rla(v0, first_lane(exec_lo, 0u))"));
+        assert!(t.hlsl.contains("rla(v0, first_lane_live(exec_lo, 0u))"));
         assert!(t.hlsl.contains("WaveReadLaneAt(v, l + 32u * xcl_half)"));
     }
 }
