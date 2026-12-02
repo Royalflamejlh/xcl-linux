@@ -161,12 +161,32 @@ unsafe fn device_can(dev: &ID3D12Device) -> bool {
     can
 }
 
-/// Whether `dev` samples R9G9B9E5 volumes (asked at a volume writer's creation: they are few).
+/// Whether `dev` samples R9G9B9E5 volumes (cached per device).
 unsafe fn samples_volumes(dev: &ID3D12Device) -> bool {
-    let mut fs = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP, ..Default::default() };
-    let required = D3D12_FORMAT_SUPPORT1_TEXTURE3D.0 | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0;
-    dev.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &mut fs as *mut _ as *mut c_void, std::mem::size_of_val(&fs) as u32).is_ok()
-        && fs.Support1.0 & required == required
+    let luid = dev.GetAdapterLuid();
+    cached_volume_support((luid.HighPart, luid.LowPart), || {
+        let mut fs = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP, ..Default::default() };
+        let required = D3D12_FORMAT_SUPPORT1_TEXTURE3D.0 | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0;
+        dev.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &mut fs as *mut _ as *mut c_void, std::mem::size_of_val(&fs) as u32).is_ok()
+            && fs.Support1.0 & required == required
+    })
+}
+
+/// Cache the volume-format query per device, including a negative result.
+fn cached_volume_support(key: (i32, u32), query: impl FnOnce() -> bool) -> bool {
+    static CACHE: Mutex<Option<HashMap<(i32, u32), bool>>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    *cache.get_or_insert_with(HashMap::new).entry(key).or_insert_with(query)
+}
+
+fn light_writer(desc: &D3D12_RESOURCE_DESC, samples_volumes: impl FnOnce() -> bool) -> bool {
+    desc.Format == LIGHT[0]
+        && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+        && match desc.Dimension {
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D => true,
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D => samples_volumes(),
+            _ => false,
+        }
 }
 
 /// The layout and cast list to make the GPU-owned texture `desc` with, in `state` (None: made
@@ -178,8 +198,7 @@ pub(super) unsafe fn for_writer(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, 
     let mut casts = TITLE.with(|t| t.borrow().clone());
     // (a volume too: the title's 128x128x8 one of bounced light, #505, where R9G9B9E5 is
     // sampled as one)
-    let volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    let light = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D || (volume && samples_volumes(dev))) && desc.Format == LIGHT[0] && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+    let light = light_writer(desc, || samples_volumes(dev));
     if light {
         casts.extend(LIGHT.iter().map(|f| f.0));
     }
@@ -334,6 +353,34 @@ mod tests {
         for ty in [c, k] {
             assert_eq!(widen_state(0x800, ty) & 0x80, 0, "no PIXEL_SHADER_RESOURCE on list type {}", ty.0);
         }
+    }
+
+    #[test]
+    fn volume_format_support_is_queried_once_per_device_including_failure() {
+        static NEXT_KEY: AtomicUsize = AtomicUsize::new(1);
+        let key = (i32::MIN, NEXT_KEY.fetch_add(1, Ordering::Relaxed) as u32);
+        let calls = AtomicUsize::new(0);
+        assert!(!cached_volume_support(key, || { calls.fetch_add(1, Ordering::Relaxed); false }));
+        assert!(!cached_volume_support(key, || { calls.fetch_add(1, Ordering::Relaxed); true }));
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "negative feature results are cached too");
+        let other_key = (i32::MIN, NEXT_KEY.fetch_add(1, Ordering::Relaxed) as u32);
+        assert!(cached_volume_support(other_key, || { calls.fetch_add(1, Ordering::Relaxed); true }));
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "another device is queried independently");
+    }
+
+    #[test]
+    fn volume_support_is_only_queried_for_r32_uav_volume_writers() {
+        let calls = AtomicUsize::new(0);
+        let tex = |dimension, format, flags| D3D12_RESOURCE_DESC { Dimension: dimension, Format: format, Flags: flags, ..Default::default() };
+        let uav = D3D12_RESOURCE_FLAGS(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0);
+        let query = || { calls.fetch_add(1, Ordering::Relaxed); true };
+
+        assert!(!light_writer(&tex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT_R16_UINT, uav), query));
+        assert!(!light_writer(&tex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, LIGHT[0], D3D12_RESOURCE_FLAG_NONE), query));
+        assert!(light_writer(&tex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, LIGHT[0], uav), query));
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "2D writers do not need the volume feature query");
+        assert!(light_writer(&tex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, LIGHT[0], uav), query));
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "only a compatible 3D writer queries volume support");
     }
 
     /// A sampled R9G9B9E5 texture at a writer's address and shape is viewed on the writer; one
