@@ -8115,6 +8115,7 @@ void main(uint t : SV_GroupIndex) {
         // (before the assertions: nothing of this test stays)
         let left = ALLOC_RES.lock().unwrap().as_mut().and_then(|m| m.remove(&busy));
         drop(left);
+        super::super::alloc_pool::drop_synthetic_for_test(busy);
         assert!(held_done.is_empty(), "the released allocator's buffers do not wait for a Reset that never comes");
         assert_eq!(freed, vec![a_raw], "they are kept for reuse");
         assert_eq!(held_busy, vec![b_raw], "a list still records on the other: its buffers stay");

@@ -8292,7 +8292,7 @@ mod tests {
         );
         assert_eq!(super::super::console_list::take_pending_for_test(0x111), vec![0x4444]);
 
-        LISTS.lock().unwrap().as_mut().unwrap().remove(&key);
+        on_release(key);
         super::super::bind::remove_state_for_test(list);
         unsafe {
             super::super::alloc_pool::forget(0x111);
@@ -8332,7 +8332,7 @@ mod tests {
         let held_for_pc = super::super::console_list::take_pending_for_test(pc);
         let held_for_title = super::super::console_list::take_pending_for_test(title);
 
-        LISTS.lock().unwrap().as_mut().unwrap().remove(&key);
+        on_release(key);
         super::super::bind::remove_state_for_test(list);
         super::super::alloc_pool::stand_in_for_test(title, title);
         unsafe {
@@ -8340,6 +8340,9 @@ mod tests {
             super::super::alloc_pool::forget(pc);
             super::super::alloc_pool::forget(other);
         }
+        // (a backing left on a fake id is released through it when a reused stack address goes)
+        let left = [key, title, pc, other].map(super::super::alloc_pool::tracks_for_test);
+        assert_eq!(left, [false; 4], "the test leaves nothing keyed by its fake ids");
         assert_eq!(recording_on, pc, "the recording is on the PC allocator the title's allocator stands for");
         assert_eq!(held_for_pc, vec![block]);
         assert!(held_for_title.is_empty());
