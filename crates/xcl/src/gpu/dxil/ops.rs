@@ -288,11 +288,11 @@ fn typed_props(comp: CompType, ncomp: u32) -> u32 {
 impl Shader {
     fn is_i64(&mut self, v: Value) -> bool {
         let t = self.m.type_of(v);
-        t == self.m.i64()
+        self.m.int_width(t) == Some(64)
     }
     fn is_f64(&mut self, v: Value) -> bool {
         let t = self.m.type_of(v);
-        t == self.m.f64()
+        self.m.float_width(t) == Some(64)
     }
 
     /// A float unary op on `v` (f16 / f32; f64 only where DXIL allows).
@@ -536,7 +536,7 @@ impl Shader {
     /// Declares `groupshared <elem> name[n]`.
     pub fn groupshared(&mut self, name: &str, elem: Ty, n: u64) -> GroupShared {
         let arr = self.m.array(n, elem);
-        let align = if elem == self.m.i64() || elem == self.m.f64() { 8 } else { 4 };
+        let align = self.elem_align(elem);
         let global = self.m.global(name, arr, 3, None, false, align);
         GroupShared { global, elem }
     }
@@ -545,8 +545,8 @@ impl Shader {
         let zero = self.m.i32c(0);
         self.m.gep(g.global, &[zero, idx])
     }
-    fn elem_align(&mut self, t: Ty) -> u32 {
-        if t == self.m.i64() || t == self.m.f64() {
+    fn elem_align(&self, t: Ty) -> u32 {
+        if self.m.int_width(t) == Some(64) || self.m.float_width(t) == Some(64) {
             8
         } else {
             4
@@ -910,7 +910,7 @@ impl Shader {
         args.extend(c);
         args.extend(vals);
         args.push(mk);
-        let t = if t == self.m.f64() { panic!("no f64 texture stores") } else { t };
+        assert_ne!(self.m.float_width(t), Some(64), "no f64 texture stores");
         self.op(67, "textureStore", Some(t), void, &args, FnAttrs::NoUnwind);
     }
 

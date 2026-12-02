@@ -1509,7 +1509,7 @@ impl Lw {
     /// IsNaN of a float or double (doubles from their bits: DXC narrows `isnan`).
     pub fn isnan_any(&mut self, x: Value) -> Value {
         let t = self.s.m.type_of(x);
-        if t == self.s.m.f64() {
+        if self.s.m.float_width(t) == Some(64) {
             self.isnan_d(x)
         } else {
             self.isnan(x)

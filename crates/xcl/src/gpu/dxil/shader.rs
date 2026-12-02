@@ -198,46 +198,31 @@ impl Shader {
 
     /// Calls `dx.op.<name>[.<overload>]` with opcode `op` and the given arguments.
     pub fn op(&mut self, op: u32, name: &str, overload: Option<Ty>, ret: Ty, args: &[Value], attrs: FnAttrs) -> Value {
-        let full = match overload {
-            Some(t) => format!("dx.op.{name}.{}", self.type_suffix(t)),
-            None => format!("dx.op.{name}"),
-        };
-        let i32 = self.m.i32();
-        let mut params = vec![i32];
-        for &a in args {
-            params.push(self.m.type_of(a));
-        }
+        let suffix = overload.map(|t| self.type_suffix(t));
         if let Some(want) = dxc_fn_attrs(op) {
             debug_assert_eq!(attrs, want, "dx.op {op} ({name}) attributes differ from DXC's");
         }
-        let fty = self.m.func_ty(ret, &params);
-        let f = self.m.declare(&full, fty, attrs);
+        let f = self.m.declare_dx_op(op, name, suffix, ret, args, attrs);
         let opc = self.m.i32c(op);
         let mut all = vec![opc];
         all.extend_from_slice(args);
         self.m.call(f, &all)
     }
 
-    pub(super) fn type_suffix(&mut self, t: Ty) -> &'static str {
-        if t == self.m.f16() {
-            "f16"
-        } else if t == self.m.f32() {
-            "f32"
-        } else if t == self.m.f64() {
-            "f64"
-        } else if t == self.m.i1() {
-            "i1"
-        } else if t == self.m.int(16) {
-            "i16"
-        } else if t == self.m.i32() {
-            "i32"
-        } else if t == self.m.i64() {
-            "i64"
-        } else if t == self.m.i8() {
-            "i8"
-        } else {
-            self.m.fail(format!("no dx.op overload suffix for type {t:?}"));
-            "i32"
+    pub(super) fn type_suffix(&self, t: Ty) -> &'static str {
+        match (self.m.int_width(t), self.m.float_width(t)) {
+            (Some(1), _) => "i1",
+            (Some(8), _) => "i8",
+            (Some(16), _) => "i16",
+            (Some(32), _) => "i32",
+            (Some(64), _) => "i64",
+            (_, Some(16)) => "f16",
+            (_, Some(32)) => "f32",
+            (_, Some(64)) => "f64",
+            _ => {
+                self.m.fail(format!("no dx.op overload suffix for type {t:?}"));
+                "i32"
+            }
         }
     }
 
