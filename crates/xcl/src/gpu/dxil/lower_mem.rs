@@ -1276,6 +1276,10 @@ impl Lw {
                 let carry = self.cmp(Pred::ULt, base, d0);
                 self.scalar_flat_read(hi, carry, base_aligned, count, lim, coherent)
             } else {
+                if self.mem_stats {
+                    let first = self.cmp(Pred::ULt, off, lim);
+                    self.count_in_range(first);
+                }
                 let raw = self.mem_ld_chunks(base_aligned, count);
                 // (a V# on the constant data in the code)
                 let raw = if self.code_loads.contains_key(&d.pc) {
@@ -1418,6 +1422,7 @@ impl Lw {
                 let nv = self.c(n);
                 return self.guarded(c, &mut |lw| lw.st_bytes(a, [data, z, z, z], nv));
             }
+            self.count_in_range(ok);
             let r0 = self.ld_raw_u32_guarded(Some(act), a, None);
             let z = self.c(0);
             let raw = self.sel(ok, r0, z);
@@ -1435,6 +1440,7 @@ impl Lw {
                 let nv = self.c(n);
                 return self.guarded(c, &mut |lw| lw.st_bytes(a, [v, z, z, z], nv));
             }
+            self.count_in_range(ok);
             let r0 = self.ld_raw_u32_guarded(Some(act), a, None);
             let bits = 8 * n;
             let val = if signed {
@@ -1456,6 +1462,7 @@ impl Lw {
                         in_range(self, b)
                     })
                     .collect();
+                self.count_in_range(oks[0]);
                 let loaded = self.mem_ld_n(Some(act), a, count as u32);
                 let z = self.c(0);
                 for i in 0..count {
@@ -1494,6 +1501,7 @@ impl Lw {
                     let ea3 = self.andc(ea, 3);
                     let ea3_8 = self.shlc(ea3, 3);
                     let s = self.or(ea3_8, c1.off_bits);
+                    self.count_in_range(ok);
                     let w = self.with_mem_raw_loads(Some(act), &[(eb, 0x3)]);
                     let lo = self.bin(BinOp::LShr, w[0], s);
                     let k32 = self.c(32);
@@ -1544,6 +1552,7 @@ impl Lw {
                 let desc = self.fmt_desc(d3, mtbuf_fmt);
                 let rng = in_range(self, desc.nb);
                 let ok = self.land(desc.has, rng);
+                self.count_in_range(ok);
                 let r = self.ld_raw_guarded(Some(act), a);
                 let z = self.c(0);
                 let num_comp = d16_format.map_or(count, |(_, components, _)| components);
