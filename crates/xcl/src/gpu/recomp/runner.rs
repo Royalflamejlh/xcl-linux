@@ -1358,17 +1358,38 @@ pub fn mesh_draw_split(
     size: u32,
     clear: [f32; 4],
 ) -> Result<(Vec<[f32; 4]>, Vec<u32>), String> {
+    mesh_draw_with(Some(cs), ms, ps, groups, split, record_dwords, sgprs, mem, size, clear)
+}
+
+#[cfg(test)]
+pub fn mesh_draw_native(ms: &[u8], ps: &[u8], groups: u32, sgprs: &[u32], mem: &[u32], size: u32) -> Result<Vec<[f32; 4]>, String> {
+    mesh_draw_with(None, ms, ps, groups, 1, 0, sgprs, mem, size, [0.0; 4]).map(|(pixels, _)| pixels)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mesh_draw_with(
+    cs: Option<&[u8]>,
+    ms: &[u8],
+    ps: &[u8],
+    groups: u32,
+    split: u32,
+    record_dwords: usize,
+    sgprs: &[u32],
+    mem: &[u32],
+    size: u32,
+    clear: [f32; 4],
+) -> Result<(Vec<[f32; 4]>, Vec<u32>), String> {
     let mut g = GPU.lock().unwrap();
     let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
     unsafe {
         let dev = &gpu.dev;
-        let cpso: ID3D12PipelineState = dev
+        let cpso: Option<ID3D12PipelineState> = cs.map(|cs| dev
             .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: transmute_copy(&gpu.rs),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() },
                 ..Default::default()
             })
-            .map_err(|x| format!("CreateComputePipelineState: {x}"))?;
+            .map_err(|x| format!("CreateComputePipelineState: {x}"))).transpose()?;
         let mut blend = D3D12_BLEND_DESC::default();
         blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         let rast = D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() };
@@ -1439,34 +1460,35 @@ pub fn mesh_draw_split(
         upload.Unmap(0, None);
         let io_buf = buffer(dev, io_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true)?;
         let mem_buf = buffer(dev, mem_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true)?;
-        let res_buf = buffer(dev, res_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true)?;
+        let res_buf = cpso.as_ref().map(|_| buffer(dev, res_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true)).transpose()?;
         let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0u64;
         dev.GetCopyableFootprints(&tex, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total));
         let readback = buffer(dev, total + res_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false)?;
 
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(e)?;
-        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cpso).map_err(e)?;
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, cpso.as_ref()).map_err(e)?;
         list.CopyBufferRegion(&io_buf, 0, &upload, 0, io_bytes);
         list.CopyBufferRegion(&mem_buf, 0, &upload, io_bytes, mem_bytes);
         list.ResourceBarrier(&[
             transition(&io_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             transition(&mem_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            transition(&res_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
         // pass 1: the console program as a compute shader
         let _bound = bind_resources(dev, &list, &[], &[])?;
-        list.SetComputeRootSignature(&gpu.rs);
-        list.SetComputeRootUnorderedAccessView(0, io_buf.GetGPUVirtualAddress());
-        list.SetComputeRootUnorderedAccessView(1, res_buf.GetGPUVirtualAddress());
-        list.SetComputeRootUnorderedAccessView(2, mem_buf.GetGPUVirtualAddress());
-        list.Dispatch(groups, 1, 1);
-        list.ResourceBarrier(&[uav_barrier(&res_buf)]);
-        // pass 2: rasterise the records
+        if let Some(res_buf) = &res_buf {
+            list.ResourceBarrier(&[transition(res_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.SetComputeRootSignature(&gpu.rs);
+            list.SetComputeRootUnorderedAccessView(0, io_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(1, res_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, mem_buf.GetGPUVirtualAddress());
+            list.Dispatch(groups, 1, 1);
+            list.ResourceBarrier(&[uav_barrier(res_buf)]);
+        }
         list.SetPipelineState(&mpso);
         list.SetGraphicsRootSignature(&gpu.rs);
         list.SetGraphicsRootUnorderedAccessView(0, io_buf.GetGPUVirtualAddress());
-        list.SetGraphicsRootUnorderedAccessView(1, res_buf.GetGPUVirtualAddress());
+        list.SetGraphicsRootUnorderedAccessView(1, res_buf.as_ref().unwrap_or(&io_buf).GetGPUVirtualAddress());
         list.SetGraphicsRootUnorderedAccessView(2, mem_buf.GetGPUVirtualAddress());
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
         list.ClearRenderTargetView(rtv, &clear, None);
@@ -1474,14 +1496,14 @@ pub fn mesh_draw_split(
         list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: size as i32, bottom: size as i32 }]);
         let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(e)?;
         list6.DispatchMesh(groups * split, 1, 1);
-        list.ResourceBarrier(&[
-            transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition(&res_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-        ]);
+        list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&readback), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
         let src = D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&rt), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
         list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-        list.CopyBufferRegion(&readback, total, &res_buf, 0, res_bytes);
+        if let Some(res_buf) = &res_buf {
+            list.ResourceBarrier(&[transition(res_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&readback, total, res_buf, 0, res_bytes);
+        }
         list.Close().map_err(e)?;
         submit_list(&gpu.queue, &list)?;
         gpu.value += 1;

@@ -17,6 +17,7 @@ pub(super) enum Flow {
 }
 
 pub(super) struct Em {
+    pub(super) native_mesh: bool,
     /// whole-wave reductions (`graphics_reductions`)
     pub reductions: super::Reductions,
     opt: Options,
@@ -609,6 +610,7 @@ impl Em {
     pub fn new(opt: Options) -> Self {
         Em {
             opt,
+            native_mesh: false,
             reductions: Default::default(),
             out: String::new(),
             indent: 1,
@@ -1528,9 +1530,13 @@ impl Em {
                 // GS_ALLOC_REQ: M0 = primitives << 12 | vertices (scalar: whatever EXEC is)
                 if rdna2::field_value(d.enc, &d.words, "SIMM16").unwrap_or(0) & 0xF == 9 {
                     let m0 = self.sreg(124);
-                    self.line(&format!(
-                        "if (lane_id == 0u) {{ res.Store(xcl_rec * 4u, {m0} & 0x3FFu); res.Store(xcl_rec * 4u + 4u, ({m0} >> 12) & 0x7FFu); }}"
-                    ));
+                    if self.native_mesh {
+                        self.line(&format!("if (lane_id == 0u) xcl_counts = {m0};"));
+                    } else {
+                        self.line(&format!(
+                            "if (lane_id == 0u) {{ res.Store(xcl_rec * 4u, {m0} & 0x3FFu); res.Store(xcl_rec * 4u + 4u, ({m0} >> 12) & 0x7FFu); }}"
+                        ));
+                    }
                 }
                 Flow::Next
             }
@@ -2617,7 +2623,7 @@ impl Em {
             (Mode::Mesh(_), 12) => {
                 for c in 0..4 {
                     if enabled(c) {
-                        st.push(format!("if (xcl_vok) res.Store((xcl_vtx + {c}u) * 4u, {});", Self::exp_comp(srcs, compr, c)));
+                        st.push(self.mesh_vertex_store(c, &Self::exp_comp(srcs, compr, c)));
                     }
                 }
             }
@@ -2634,12 +2640,16 @@ impl Em {
                 for j in at {
                     for c in 0..4 {
                         if enabled(c) {
-                            st.push(format!("if (xcl_vok) res.Store((xcl_vtx + {}u) * 4u, {});", 4 * (j + 1) + c, Self::exp_comp(srcs, compr, c)));
+                            st.push(self.mesh_vertex_store(4 * (j + 1) + c, &Self::exp_comp(srcs, compr, c)));
                         }
                     }
                 }
             }
-            (Mode::Mesh(_), 20) => st.push(format!("if (xcl_pok) res.Store(xcl_prm * 4u, {});", srcs[0])),
+            (Mode::Mesh(_), 20) => st.push(if self.native_mesh {
+                format!("xcl_primitive = {};", srcs[0])
+            } else {
+                format!("if (xcl_pok) res.Store(xcl_prm * 4u, {});", srcs[0])
+            }),
             (Mode::Mesh(_), 9) => {}
             _ => return Err("export target"),
         }
@@ -2658,6 +2668,14 @@ impl Em {
             }
         }
         Ok(())
+    }
+
+    fn mesh_vertex_store(&self, component: usize, value: &str) -> String {
+        if self.native_mesh {
+            format!("xcl_vertex[{component}] = {value};")
+        } else {
+            format!("if (xcl_vok) res.Store((xcl_vtx + {component}u) * 4u, {value});")
+        }
     }
 
     /// (vdst, I/J VGPR or interp_mov parameter, attribute, channel)
@@ -5424,7 +5442,12 @@ impl Em {
             // lane reads within a quad see helper lanes (`rla`)
             h.push_str("#define XCL_PIXEL 1\n");
         }
-        h.push_str("RWByteAddressBuffer io : register(u0);\nRWByteAddressBuffer res : register(u1);\n");
+        if self.native_mesh {
+            // The PS reads its own title arguments from u0. Native mesh uses the old record slot.
+            h.push_str("RWByteAddressBuffer io : register(u1);\n");
+        } else {
+            h.push_str("RWByteAddressBuffer io : register(u0);\nRWByteAddressBuffer res : register(u1);\n");
+        }
         // compute work across workgroups (bottom-up BVH builds: atomics, then reading what
         // other groups wrote) relies on GLC / cache invalidation on the console: keep the flat
         // memory coherent across the GPU only when the program actually uses those; otherwise
@@ -5761,7 +5784,11 @@ static uint xcl_cap = 1u << 16;
                 self.safe_barrier_prelude(&mut h);
                 // whole console waves: a program can widen EXEC past its declared threads
                 let t = ms.launch_threads(self.opt.wave64);
-                let _ = writeln!(h, "[WaveSize({native_lanes})]\n[numthreads({t}, 1, 1)]\nvoid main(uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)\n{{");
+                if self.native_mesh {
+                    super::native_mesh::entry(&mut h, ms);
+                } else {
+                    let _ = writeln!(h, "[WaveSize({native_lanes})]\n[numthreads({t}, 1, 1)]\nvoid main(uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)\n{{");
+                }
                 if self.safe_barrier {
                     h.push_str("    xcl_s_barrier_init(gi);\n");
                 }
@@ -5774,17 +5801,21 @@ static uint xcl_cap = 1u << 16;
                 }
                 // thread index in the group as the console numbers it: wave · lanes + lane
                 let _ = writeln!(h, "    uint xcl_wave = gi / {lanes}u;\n    uint xcl_slot = xcl_wave * {lanes}u + lane_id;");
-                let _ = writeln!(h, "    uint xcl_rec = gid.x * {}u;", ms.record_dwords());
-                let _ = writeln!(h, "    uint xcl_vtx = xcl_rec + {MESH_HEADER}u + xcl_slot * {}u;", ms.vert_dwords());
-                let _ = writeln!(h, "    uint xcl_prm = xcl_rec + {}u + xcl_slot;", MESH_HEADER + ms.max_vertices as usize * ms.vert_dwords());
+                if !self.native_mesh {
+                    let _ = writeln!(h, "    uint xcl_rec = gid.x * {}u;", ms.record_dwords());
+                    let _ = writeln!(h, "    uint xcl_vtx = xcl_rec + {MESH_HEADER}u + xcl_slot * {}u;", ms.vert_dwords());
+                    let _ = writeln!(h, "    uint xcl_prm = xcl_rec + {}u + xcl_slot;", MESH_HEADER + ms.max_vertices as usize * ms.vert_dwords());
+                }
                 // A record has room for `max_vertices` vertices and `max_primitives` primitives; a
                 // thread past either exports nothing (the console's hardware drops an export past
                 // what the program asked room for). `res` is a root UAV: nothing bounds a store
                 // there, and one past the last record of the buffer is a store to an unmapped
                 // address (a retail title's first frames with mesh programs lost the device to a
                 // shader's access to unmapped memory on five shader units at once).
-                let _ = writeln!(h, "    bool xcl_vok = xcl_slot < {}u;", ms.max_vertices);
-                let _ = writeln!(h, "    bool xcl_pok = xcl_slot < {}u;", ms.max_primitives);
+                if !self.native_mesh {
+                    let _ = writeln!(h, "    bool xcl_vok = xcl_slot < {}u;", ms.max_vertices);
+                    let _ = writeln!(h, "    bool xcl_pok = xcl_slot < {}u;", ms.max_primitives);
+                }
                 load_sgprs(&mut h);
                 if sg.contains(&3) {
                     h.push_str("    s3 = (s3 & 0xF0FFFFFFu) | (xcl_wave << 24);\n");
@@ -5806,6 +5837,9 @@ static uint xcl_cap = 1u << 16;
                 h.push_str(body);
                 if self.safe_barrier {
                     h.push_str("    xcl_s_barrier_exit();\n");
+                }
+                if self.native_mesh {
+                    super::native_mesh::finish(&mut h, ms);
                 }
                 h.push_str("}\n");
             }

@@ -2900,24 +2900,49 @@ impl Lw {
     // ------------------------------------------------------------ exports
 
     /// Mesh mode `s_sendmsg`: GS_ALLOC_REQ (M0 = primitives << 12 | vertices) into the
-    /// record header by lane 0 of each wave.
+    /// record header (two-pass UAV) or `xcl_counts` groupshared array (native `ms_6_6`)
+    /// by lane 0 of each wave.
     pub fn mesh_sendmsg(&mut self, d: &Decoded) -> LResult<()> {
         if Self::fv(d, "SIMM16") & 0xF != 9 {
             return Ok(());
         }
         let m0 = self.sreg(124);
-        let rec = self.mesh.as_ref().expect("mesh").rec;
-        let res = self.res.expect("res");
+        let (rec, target) = {
+            let m = self.mesh.as_ref().expect("mesh");
+            let t = match &m.target {
+                super::lower::MeshTarget::Uav => None,
+                super::lower::MeshTarget::Native { counts, wave, .. } => Some((*counts, *wave)),
+            };
+            (m.rec, t)
+        };
         let lane = self.lane;
         let first = self.cmpc(Pred::Eq, lane, 0);
         self.guarded(first, &mut |lw| {
             let v = lw.andc(m0, 0x3FF);
             let p = lw.lshrc(m0, 12);
             let p = lw.andc(p, 0x7FF);
-            let a = lw.shlc(rec, 2);
-            lw.s.raw_store(res, a, &[v]);
-            let a4 = lw.addc(a, 4);
-            lw.s.raw_store(res, a4, &[p]);
+            match target {
+                None => {
+                    let res = lw.res.expect("res");
+                    let a = lw.shlc(rec, 2);
+                    lw.s.raw_store(res, a, &[v]);
+                    let a4 = lw.addc(a, 4);
+                    lw.s.raw_store(res, a4, &[p]);
+                }
+                Some((counts, wave)) => {
+                    let k3 = lw.c(3);
+                    let base = lw.mul(wave, k3);
+                    let pv = lw.s.gs_ptr(counts, base);
+                    lw.s.m.store(pv, v, 4);
+                    let b1 = lw.addc(base, 1);
+                    let pp = lw.s.gs_ptr(counts, b1);
+                    lw.s.m.store(pp, p, 4);
+                    let b2 = lw.addc(base, 2);
+                    let pw = lw.s.gs_ptr(counts, b2);
+                    let one = lw.c(1);
+                    lw.s.m.store(pw, one, 4);
+                }
+            }
             Ok(())
         })
     }
@@ -2938,11 +2963,15 @@ impl Lw {
             }
         };
         let enabled = |c: usize| if compr { en >> (c / 2 * 2) & 3 != 0 } else { en >> c & 1 == 1 };
-        let (vtx, prm, vok, pok) = {
+        let (vtx, prm, vok, pok, private_record) = {
             let m = self.mesh.as_ref().expect("mesh");
-            (m.vtx, m.prm, m.vok, m.pok)
+            let gs = match &m.target {
+                super::lower::MeshTarget::Uav => None,
+                super::lower::MeshTarget::Native { record, .. } => Some(*record),
+            };
+            (m.vtx, m.prm, m.vok, m.pok, gs)
         };
-        // (dword index in res, value)
+        // (dword index in record, value)
         let mut st: Vec<(Value, Value)> = Vec::new();
         match tgt {
             12 => {
@@ -2957,15 +2986,30 @@ impl Lw {
             13..=15 | 9 => {}
             32..=63 => {
                 let k = (tgt - 32) as usize;
-                let outputs = self.mesh.as_ref().expect("mesh").outputs.clone();
+                let (outputs, staged_comp) = {
+                    let m = self.mesh.as_ref().expect("mesh");
+                    let sc = match &m.target {
+                        super::lower::MeshTarget::Uav => None,
+                        super::lower::MeshTarget::Native { staged_comp, .. } => Some(staged_comp.clone()),
+                    };
+                    (m.outputs.clone(), sc)
+                };
                 let at = crate::gpu::recomp::param_registers(&outputs, true).get(k).map(|&r| crate::gpu::recomp::elements_at(&outputs, true, r)).unwrap_or_default();
                 for j in at {
                     for c in 0..4 {
-                        if enabled(c) {
-                            let a = self.addc(vtx, (4 * (j + 1) + c) as u32);
-                            let v = comp(self, c);
-                            st.push((a, v));
+                        if !enabled(c) {
+                            continue;
                         }
+                        let off = match &staged_comp {
+                            None => 4 * (j as u32 + 1) + c as u32,
+                            Some(map) => match map.get(j).and_then(|a| a[c]) {
+                                Some(o) => o,
+                                None => continue,
+                            },
+                        };
+                        let a = self.addc(vtx, off);
+                        let v = comp(self, c);
+                        st.push((a, v));
                     }
                 }
             }
@@ -2975,14 +3019,25 @@ impl Lw {
         if st.is_empty() {
             return Ok(());
         }
-        let res = self.res.expect("res");
         let act = self.act();
         // (only into this thread's own slot of the record: `MeshCtx::vok` / `pok`)
         let act = self.land(act, if tgt == 20 { pok } else { vok });
         self.guarded(act, &mut |lw| {
-            for &(at, v) in &st {
-                let off = lw.shlc(at, 2);
-                lw.s.raw_store(res, off, &[v]);
+            match private_record {
+                None => {
+                    let res = lw.res.expect("res");
+                    for &(at, v) in &st {
+                        let off = lw.shlc(at, 2);
+                        lw.s.raw_store(res, off, &[v]);
+                    }
+                }
+                Some(record) => {
+                    for &(at, v) in &st {
+                        let zero = lw.c(0);
+                        let p = lw.s.m.gep(record, &[zero, at]);
+                        lw.s.m.store(p, v, 4);
+                    }
+                }
             }
             Ok(())
         })

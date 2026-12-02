@@ -7,6 +7,60 @@ use super::runner::{self, KernelState};
 use super::{translate, Mode, Options};
 use crate::gpu::rdna2::encode;
 
+#[test]
+fn gpu_native_mesh_matches_two_pass() {
+    if !gpu_ready() || !mesh_ready() {
+        return;
+    }
+    if runner::wave64_supported() == Ok(true) || runner::wave32_supported() != Ok(true) {
+        runner::skip_test("native mesh fixture requires a wave32-only adapter");
+        return;
+    }
+    let code = prog(&[
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some(1 << 12 | 3)),
+        ("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+        ("V_MBCNT_LO_U32_B32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 193), ("SRC1", 128)], None),
+        ("BUFFER_LOAD_DWORDX4", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 15), ("VSRC0", 10), ("VSRC1", 11), ("VSRC2", 12), ("VSRC3", 13)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 21), ("SRC0", 255)], Some(1 << 10 | 2 << 20)),
+        ("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 21), ("DONE", 1)], None),
+    ]);
+    let ms = super::MsInterface {
+        outputs: vec![crate::gpu::dxbc::SigElement {
+            name: "SV_Position".into(), index: 0, system_value: 1, component_type: 3,
+            register: 0, mask: 15, rw_mask: 15, stream: 0,
+        }],
+        threads: 32, max_vertices: 3, max_primitives: 1,
+    };
+    let opt = Options { mode: Mode::Mesh(ms.clone()), wave64: false, ..Default::default() };
+    let oversized = super::MsInterface { max_vertices: 33, ..ms.clone() };
+    let rejected = Options { mode: Mode::Mesh(oversized.clone()), ..opt.clone() };
+    assert!(super::translate_native_mesh(&code, &rejected).is_err());
+    let fallback = translate(&code, &rejected).unwrap();
+    assert!(fallback.complete());
+    let native = super::translate_native_mesh(&code, &opt).unwrap();
+    assert!(native.complete(), "{:?}", native.unsupported_why);
+    let two_pass = translate(&code, &opt).unwrap();
+    let compile = |source: &str, profile| super::dxc::compile(source, "main", profile, &[]).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    let native = compile(&native.hlsl, "ms_6_6");
+    let cs = compile(&two_pass.hlsl, "cs_6_6");
+    let passthrough = compile(&super::mesh_passthrough(&ms), "ms_6_6");
+    let ps = compile("float4 main() : SV_Target0 { return float4(1, 0.5, 0.25, 1); }", "ps_6_6");
+    let mut sgprs = vec![0; 128];
+    sgprs[16..20].copy_from_slice(&[0x100, 16 << 16, 3, 0]);
+    let mut mem = vec![0; 256];
+    for (i, (x, y)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0)].into_iter().enumerate() {
+        mem[64 + i * 4..68 + i * 4].copy_from_slice(&[f(x), f(y), f(0.0), f(1.0)]);
+    }
+    let (expected, _) = runner::mesh_draw(&cs, &passthrough, &ps, 1, ms.record_dwords(), &sgprs, &mem, 16, [0.0; 4]).unwrap();
+    assert!(expected.contains(&[1.0, 0.5, 0.25, 1.0]));
+    assert_eq!(runner::mesh_draw_native(&native, &ps, 1, &sgprs, &mem, 16).unwrap(), expected);
+    let fallback = compile(&fallback.hlsl, "cs_6_6");
+    let oversized_pass = compile(&super::mesh_passthrough(&oversized), "ms_6_6");
+    let (fallback, _) = runner::mesh_draw(&fallback, &oversized_pass, &ps, 1, oversized.record_dwords(), &sgprs, &mem, 16, [0.0; 4]).unwrap();
+    assert_eq!(fallback, expected);
+}
+
 /// A GPU and DXC for the instruction tests. Wave64 programs run natively where the adapter
 /// has 64-lane waves and in the split form (`runner::options`) where it has only 32 (an
 /// adapter with neither, such as WARP, skips).

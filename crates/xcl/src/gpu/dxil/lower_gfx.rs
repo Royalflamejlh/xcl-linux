@@ -31,8 +31,9 @@ pub struct GfxCtx {
     /// VS: SV_Position, then the params `p<k>` (`ranked(outputs, true)`)
     pub pos: Option<GfxOut>,
     pub params: Vec<GfxOut>,
-    /// PS: the inputs `a<k>` (`ranked(inputs, false)`), SV_Target<i> by index, depth
-    pub ps_in: Vec<(Sig, u32)>,
+    /// PS: the inputs `a<k>` (`ranked(inputs, false)`): `(sig, component_type, start_chan, cols)`,
+    /// SV_Target<i> by index, depth
+    pub ps_in: Vec<(Sig, u32, u8, u8)>,
     pub targets: BTreeMap<u32, (GfxOut, u32)>,
     pub depth: Option<GfxOut>,
     /// PS: SV_Coverage output (declared on finish only when an `exp mrtz` writes the sample mask)
@@ -61,6 +62,74 @@ fn out_comps(e: &SigElement) -> u8 {
     } else {
         4
     }
+}
+
+/// Compact, console-register-preserving placement of a user signature element (`system_value == 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PackedElem {
+    /// DXIL signature row (`1..`, after `SV_Position` at row 0).
+    pub reg: u32,
+    /// First console channel (`0..4`) covered by this element (`mask.trailing_zeros()`).
+    pub start_chan: u8,
+    /// Number of contiguous DXIL columns (`1..=4`) covering `mask`.
+    pub cols: u8,
+}
+
+/// Whether console-register packing saves at least one signature row over unpacked 4-comp elements
+/// (i.e. two or more user inputs share a console register with compatible interpolation class).
+pub(crate) fn ps_needs_packed_isg1(ps_inputs: &[SigElement]) -> bool {
+    let user = ranked(ps_inputs, false);
+    if user.len() <= 1 {
+        return false;
+    }
+    let layout = packed_user_layout(&user);
+    let max_reg = layout.iter().map(|p| p.reg).max().unwrap_or(0);
+    (max_reg as usize) < user.len()
+}
+
+/// Deterministic, console-register-preserving layout for `ranked(sig, false)` user elements.
+///
+/// Groups elements sharing `(e.register, e.component_type == 3)` into the same dense DXIL row
+/// (`1, 2, ...`, after `SV_Position` at row 0), placing each element at its console start column
+/// `mask.trailing_zeros()` with width covering its mask span (`hi - start + 1`).
+///
+/// Because `setup_pixel` derives `Interp` purely from `(e.register, e.component_type == 3)`
+/// (`ps_slot_attribute` maps by `e.register`), elements in the same row are guaranteed to have
+/// identical `Interp` modes while using only `SigElement` fields so MS OSG1 and PS ISG1 compute
+/// the bit-for-bit identical placement. Overlapping spans fall back cleanly to a fresh row.
+pub(crate) fn packed_user_layout(elems: &[&SigElement]) -> Vec<PackedElem> {
+    let mut group_row: HashMap<(u32, bool), u32> = HashMap::new();
+    let mut row_used: Vec<u8> = vec![0xF]; // row 0 reserved for SV_Position
+    let mut out = Vec::with_capacity(elems.len());
+    for e in elems {
+        let raw_m = e.mask & 0xF;
+        let (start_chan, cols) = if raw_m == 0 {
+            (0u8, 4u8)
+        } else {
+            let s = raw_m.trailing_zeros() as u8;
+            let hi = 7 - raw_m.leading_zeros() as u8;
+            (s, hi - s + 1)
+        };
+        let span_mask = (((1u16 << cols) - 1) as u8) << start_chan;
+        let key = (e.register, e.component_type == 3);
+        let placed = if let Some(&r) = group_row.get(&key) {
+            if row_used[r as usize] & span_mask == 0 {
+                row_used[r as usize] |= span_mask;
+                PackedElem { reg: r, start_chan, cols }
+            } else {
+                let r = row_used.len() as u32;
+                row_used.push(0xF);
+                PackedElem { reg: r, start_chan: 0, cols: 4 }
+            }
+        } else {
+            let r = row_used.len() as u32;
+            row_used.push(span_mask);
+            group_row.insert(key, r);
+            PackedElem { reg: r, start_chan, cols }
+        };
+        out.push(placed);
+    }
+    out
 }
 
 impl Lw {
@@ -158,7 +227,9 @@ impl Lw {
 
     /// PS entry: signatures, initial registers (`modes`: the interpolation of each
     /// attribute from the I/J pair its `v_interp` uses, `emit::ps_attr_modes`).
-    pub fn setup_pixel(&mut self, ps: &PsInterface, modes: &BTreeMap<u32, String>) {
+    /// When `pack_inputs` is true and console inputs share registers, user inputs are
+    /// narrowed and packed via [`packed_user_layout`] to match 1-pass native MS OSG1.
+    pub fn setup_pixel(&mut self, ps: &PsInterface, modes: &BTreeMap<u32, String>, pack_inputs: bool) {
         let mut io = GraphicsIo::new(super::container::Stage::Pixel);
         let conservative = ps.outputs.iter().any(|e| matches!(e.system_value, 67 | 68));
         let mut pos_e = GSig::new("SV_Position", 0, SemKind::Position, GCt::F32, 4);
@@ -166,8 +237,10 @@ impl Lw {
             pos_e = pos_e.interp(Interp::LinearNoperspectiveCentroid);
         }
         let pos = io.input(pos_e);
+        let user_inputs = ranked(&ps.inputs, false);
+        let packed = (pack_inputs && ps_needs_packed_isg1(&ps.inputs)).then(|| packed_user_layout(&user_inputs));
         let mut ps_in = Vec::new();
-        for (k, e) in ranked(&ps.inputs, false).iter().enumerate() {
+        for (k, e) in user_inputs.iter().enumerate() {
             let attr = ps_slot_attribute(ps, k);
             let m = attr.and_then(|a| modes.get(&(a as u32))).cloned().unwrap_or_default();
             let float = e.component_type == 3;
@@ -184,8 +257,14 @@ impl Lw {
                     _ => Interp::Linear,
                 }
             };
-            let s = io.input(GSig::user(&e.name, e.index, gct(e.component_type), 4).interp(interp));
-            ps_in.push((s, e.component_type));
+            let (sig_elem, start_chan, cols) = if let Some(ref lay) = packed {
+                let p = lay[k];
+                (GSig::user(&e.name, e.index, gct(e.component_type), p.cols).at(p.reg, p.start_chan).interp(interp), p.start_chan, p.cols)
+            } else {
+                (GSig::user(&e.name, e.index, gct(e.component_type), 4).interp(interp), 0u8, 4u8)
+            };
+            let s = io.input(sig_elem);
+            ps_in.push((s, e.component_type, start_chan, cols));
         }
         // DXIL wants SV_IsFrontFace as uint (`bool` in HLSL becomes uint 0 / 0xFFFFFFFF)
         let ff = (ps.input_ena >> 12 & 1 == 1).then(|| io.input(GSig::new("SV_IsFrontFace", 0, SemKind::IsFrontFace, GCt::U32, 1).interp(Interp::Constant)));
@@ -427,8 +506,13 @@ impl Lw {
         let Some(slot) = ps_attribute_slot(&ps, attr as usize, chan as usize) else { return err(d, "attribute outside ISG1") };
         let load = |lw: &mut Lw| -> (Value, u32) {
             let g = lw.gfx.as_mut().expect("gfx");
-            let (sig, ct) = g.ps_in[slot];
-            (g.io.load_input(&mut lw.s, sig, 0, chan as u8), ct)
+            let (sig, ct, start_chan, cols) = g.ps_in[slot];
+            let c = chan as u8;
+            if c < start_chan || c >= start_chan + cols {
+                let z = if matches!(ct, 1 | 2) { lw.s.m.i32c(0) } else { lw.s.m.f32c(0) };
+                return (z, ct);
+            }
+            (g.io.load_input(&mut lw.s, sig, 0, c - start_chan), ct)
         };
         let as_f32 = |lw: &mut Lw, x: Value, ct: u32| -> Value {
             let f32 = lw.s.m.f32();
@@ -637,6 +721,95 @@ mod tests {
             let dxil_px = runner::draw(&dvs, &dps, &layout, &verts, 8, &[], &[], 4, [0.0; 4]).unwrap();
             assert_eq!(hlsl_px[0], expect, "{label} HLSL baseline");
             assert_eq!(dxil_px, hlsl_px, "{label} direct DXIL vs HLSL");
+        }
+    }
+
+    #[test]
+    fn ps_packed_isg1_narrows_shared_registers_and_validates() {
+        use super::super::kernel::translate_pixel_packed;
+        use crate::gpu::dxbc;
+        const V: u64 = 256;
+        // Reads from shared console registers:
+        //   reg 1: COLOR0 (.xyzw, f32)
+        //   reg 2: TEXCOORD0 (.xy, f32) + TEXCOORD1 (.zw, f32) -> shares 1 packed row!
+        //   reg 3: TEXCOORD2 (.xyz, f32) + TEXCOORD3 (.w, f32) -> shares 1 packed row!
+        //   reg 4: TEXCOORD4 (.xy, f32) + NORMAL0 (.zw, uint) -> mixed interp class splits cleanly!
+        //   reg 5: COLOR1 (.xyz, f16 ct=6) -> read at OOB chan=3 via V_INTERP_P2_F16 must not panic!
+        let psi = PsInterface {
+            inputs: vec![
+                sig("SV_Position", 0, 1, 3, 0, 0xF),
+                sig("COLOR", 0, 0, 3, 1, 0xF),
+                sig("TEXCOORD", 0, 0, 3, 2, 0x3),
+                sig("TEXCOORD", 1, 0, 3, 2, 0xC),
+                sig("TEXCOORD", 2, 0, 3, 3, 0x7),
+                sig("TEXCOORD", 3, 0, 3, 3, 0x8),
+                sig("TEXCOORD", 4, 0, 3, 4, 0x3),
+                sig("NORMAL", 0, 0, 1, 4, 0xC),
+                sig("COLOR", 1, 0, 6, 5, 0x7),
+            ],
+            outputs: vec![sig("SV_Target", 0, 64, 3, 0, 0xF)],
+            input_ena: 0x1302, // includes SV_IsFrontFace (bit 12)
+            attrs: None,
+        };
+        let code = prog(&[
+            // attr 1 (reg 2) chan 2 (.z -> TEXCOORD1 col 0)
+            ("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 4), ("VSRC", 1), ("ATTR", 1), ("ATTRCHAN", 2)], None),
+            // attr 2 (reg 3) chan 3 (.w -> TEXCOORD3 col 0)
+            ("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 5), ("VSRC", 1), ("ATTR", 2), ("ATTRCHAN", 3)], None),
+            // attr 3 (reg 4) chan 2 (.z -> NORMAL0 col 0, flat)
+            ("V_INTERP_MOV_F32", "ENC_VINTRP", &[("VDST", 6), ("VSRC", 2), ("ATTR", 3), ("ATTRCHAN", 2)], None),
+            // attr 4 (reg 5) chan 3 (.w -> OOB on COLOR1 mask=0x7): returns 0 without panicking
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)], None),
+            ("V_INTERP_P2_F16", "ENC_VOP3", &[("VDST", 7), ("SRC0", 4 | (3 << 6)), ("SRC1", V + 1), ("SRC2", V + 7), ("OP_SEL", 0)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7), ("DONE", 1), ("VM", 1)], None),
+        ]);
+
+        let packed = translate_pixel_packed(&code, ko(), &psi).expect("translate_pixel_packed");
+        let unpacked = translate_pixel(&code, ko(), &psi).expect("translate_pixel");
+        validate::validate(&packed.dxil).expect("validate packed PS");
+        validate::validate(&unpacked.dxil).expect("validate unpacked PS");
+
+        let (p_isg, _) = dxbc::signatures(&packed.dxil);
+        fn find<'a>(isg: &'a [SigElement], name: &str, idx: u32) -> &'a SigElement {
+            isg.iter().find(|e| e.name.eq_ignore_ascii_case(name) && e.index == idx).unwrap_or_else(|| panic!("missing {name}{idx}"))
+        }
+        // Packed ISG1 shares rows for console-packed f32 pairs and preserves start column masks.
+        assert_eq!(find(&p_isg, "TEXCOORD", 0).register, find(&p_isg, "TEXCOORD", 1).register);
+        assert_eq!(find(&p_isg, "TEXCOORD", 0).mask, 0x3);
+        assert_eq!(find(&p_isg, "TEXCOORD", 1).mask, 0xC);
+        assert_eq!(find(&p_isg, "TEXCOORD", 2).register, find(&p_isg, "TEXCOORD", 3).register);
+        assert_eq!(find(&p_isg, "TEXCOORD", 2).mask, 0x7);
+        assert_eq!(find(&p_isg, "TEXCOORD", 3).mask, 0x8);
+        // Mixed f32/u32 in console reg 4 must split into distinct rows to avoid DXIL interp conflicts.
+        assert_ne!(find(&p_isg, "TEXCOORD", 4).register, find(&p_isg, "NORMAL", 0).register);
+        // Total user rows dropped from 8 unpacked to 6 packed (reg 1..=6).
+        let max_user_reg = p_isg.iter().filter(|e| e.system_value == 0).map(|e| e.register).max().unwrap();
+        assert_eq!(max_user_reg, 6);
+
+        // Standard translate_pixel stays unpacked (1 row per element, mask=0xF) to keep full
+        // VS->PS and HLSL/two-pass linkage compatibility.
+        let (u_isg, _) = dxbc::signatures(&unpacked.dxil);
+        assert_ne!(find(&u_isg, "TEXCOORD", 0).register, find(&u_isg, "TEXCOORD", 1).register);
+        assert_eq!(find(&u_isg, "TEXCOORD", 1).mask, 0xF);
+        let u_max_user = u_isg.iter().filter(|e| e.system_value == 0).map(|e| e.register).max().unwrap();
+        assert_eq!(u_max_user, 8);
+
+        // Verify Direct VS OSG1 links bit-for-bit against standard Direct PS ISG1 (CPU-only check).
+        let vsi = VsInterface {
+            inputs: vec![sig("POSITION", 0, 0, 3, 0, 0x3)],
+            outputs: psi.inputs.clone(),
+            attr_base: 4,
+            params: None,
+        };
+        let vs_code = prog(&[
+            ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 4), ("VSRC3", 5), ("DONE", 1)], None),
+        ]);
+        let dvs = translate_vertex(&vs_code, ko(), &vsi).expect("translate_vertex");
+        validate::validate(&dvs.dxil).expect("validate VS");
+        let (_, vs_osg) = dxbc::signatures(&dvs.dxil);
+        for pe in u_isg.iter().filter(|e| e.system_value == 0) {
+            let vo = find(&vs_osg, &pe.name, pe.index);
+            assert_eq!((vo.register, vo.mask, vo.component_type), (pe.register, pe.mask, pe.component_type), "VS->PS mismatch on {}{}", pe.name, pe.index);
         }
     }
 }

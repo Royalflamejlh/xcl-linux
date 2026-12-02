@@ -23,8 +23,13 @@ pub mod wave_form;
 pub enum Stage {
     Vertex,
     Pixel,
+    /// Direct-DXIL pixel shader with console-register-packed ISG1 for 1-pass native MS linkage
+    PixelPacked,
     Compute,
     Mesh,
+    /// 1-pass native `ms_6_6` (`console_native_mesh_packed`), cached separately from two-pass `Stage::Mesh`
+    /// by MS container + linked PS input signature + packing flag (`native_mesh_key_blob`)
+    NativeMesh,
     /// a legacy GS pipeline's compute pass: the ES variant of its VS + the GS
     /// (`console_geometry`), cached by both containers (`geometry_key_blob`)
     Geometry,
@@ -243,6 +248,49 @@ pub fn console_to_dxil_for(blob: &[u8], stage: Stage, sampler_base: u32, split_w
 /// `console_to_dxil_for`.
 pub fn console_ps_to_dxil_for(blob: &[u8], sampler_base: u32, split_wave64: bool, rt32_mask: u8) -> Result<Compiled, String> {
     console_to_dxil_in_with(blob, Stage::Pixel, sampler_base, split_wave64, mem_windows(), rt32_mask)
+}
+
+/// Whether a console pixel shader's `ISG1` has shared console registers that console-register
+/// packing compacts into fewer signature rows for 1-pass native `ms_6_6` linkage.
+pub fn ps_needs_packed_isg1(blob: &[u8]) -> bool {
+    let (ins, _) = crate::gpu::dxbc::signatures(blob);
+    crate::gpu::dxil::kernel::ps_needs_packed_isg1(&ins)
+}
+
+/// Direct-DXIL pixel shader with console-register-packed `ISG1` for 1-pass native `ms_6_6`
+/// linkage (zero HLSL fallback — returns `Err` when direct graphics cannot translate this PS
+/// or PS debug hooks are active, so the caller can fall back cleanly to unpacked linkage).
+pub fn console_ps_packed_to_dxil_for(blob: &[u8], sampler_base: u32, split_wave64: bool, rt32_mask: u8) -> Result<Compiled, String> {
+    if !crate::gpu::dxil::kernel::enabled_graphics() {
+        return Err("packed PS requires direct graphics".into());
+    }
+    let ps_debug = debug_color(blob).is_some()
+        || ["XCL_DEBUG_LOD0", "XCL_DEBUG_PS_SUB", "XCL_DEBUG_PS_EXPR"].iter().any(|v| std::env::var_os(v).is_some());
+    if ps_debug {
+        return Err("packed PS disabled under PS debug hooks".into());
+    }
+    let windows = windows_for_stage(mem_windows(), Stage::PixelPacked);
+    let compile_one = || {
+        if dxc::defer() {
+            return Err("DXIL not compiled yet".into());
+        }
+        direct_graphics(blob, Stage::PixelPacked, sampler_base, windows, split_wave64, rt32_mask)
+    };
+    if !cache_allowed(Stage::PixelPacked, |name| std::env::var_os(name).is_some()) {
+        return compile_one();
+    }
+    let dir = dxc::cache_dir();
+    let key = ShaderKey {
+        hash: crate::gpu::shader::fnv64(blob),
+        stage: Stage::PixelPacked,
+        sampler_base,
+        windows,
+        split_wave64,
+        rt32_mask,
+        cache_dir: dir.clone(),
+    };
+    let from_disk = || translated::cached_for(&dir, blob, Stage::PixelPacked, sampler_base, windows, split_wave64, rt32_mask, || compile_one().map(|c| (c, true)));
+    cached_shader(shader_cache(), key, blob, from_disk).map(|shader| shader.as_ref().clone())
 }
 
 /// Global in-memory cache for translated shaders shared by `console_to_dxil_in` and `console_mesh`.
@@ -1352,7 +1400,7 @@ fn cache_allowed(stage: Stage, present: impl Fn(&str) -> bool) -> bool {
     !["XCL_RECOMP_NO_STRUCTURED", "XCL_RECOMP_WHY", "XCL_X64_ALL_MASKS", "XCL_WAVE64_SPIN", "XCL_SAFE_BARRIER", "XCL_DXIL_NO_OPT"]
         .iter()
         .any(|name| present(name))
-        && (stage != Stage::Pixel
+        && (!matches!(stage, Stage::Pixel | Stage::PixelPacked)
             || ![
                 "XCL_DEBUG_MAGENTA",
                 "XCL_DEBUG_LOD0",
@@ -1581,9 +1629,16 @@ fn direct_graphics(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, s
     let entry = match (&mode, stage) {
         (Mode::Vertex(vs), Stage::Vertex) => crate::gpu::dxil::kernel::Entry::Vertex(vs.clone()),
         (Mode::Pixel(ps), Stage::Pixel) => crate::gpu::dxil::kernel::Entry::Pixel(ps.clone()),
+        (Mode::Pixel(ps), Stage::PixelPacked) => crate::gpu::dxil::kernel::Entry::PixelPacked(ps.clone()),
         _ => return Err("the shader stage does not match its slot in the PSO".into()),
     };
-    let k = crate::gpu::dxil::kernel::translate_entry_rodata_rt32(code, o, entry, &f.rodata(p), if stage == Stage::Pixel { rt32_mask } else { 0 })?;
+    let k = crate::gpu::dxil::kernel::translate_entry_rodata_rt32(
+        code,
+        o,
+        entry,
+        &f.rodata(p),
+        if matches!(stage, Stage::Pixel | Stage::PixelPacked) { rt32_mask } else { 0 },
+    )?;
     dump_direct(blob, &k.dxil);
     trace_direct(blob, stage, wave64, code, None, &k);
     Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
@@ -1610,9 +1665,10 @@ pub(crate) fn console_translation_with(blob: &[u8], stage: Stage, sampler_base: 
     // the hardware variant for this pipeline slot: VS (not the ES variant used with GS), PS
     let want = match stage {
         Stage::Vertex => 4,
-        Stage::Pixel => 5,
+        Stage::Pixel | Stage::PixelPacked => 5,
         Stage::Compute => 6,
         Stage::Mesh => return Err("mesh shaders go through console_mesh".into()),
+        Stage::NativeMesh => return Err("native mesh shaders go through console_native_mesh".into()),
         Stage::Geometry => return Err("geometry shaders go through console_geometry".into()),
     };
     let f = sh
@@ -1770,6 +1826,115 @@ pub fn console_mesh(blob: &[u8], ps: Option<&[u8]>, split_wave64: bool) -> Resul
     console_mesh_with(blob, ps, split_wave64, windows, &dir, shader_cache(), |code, rodata, ms, wave64| {
         compile_console_mesh(blob, code, rodata, ms, wave64, windows, split_wave64)
     })
+}
+
+/// Whether a console mesh shader container's NGG variant runs in wave64 mode.
+pub(crate) fn console_ms_is_wave64(blob: &[u8]) -> Option<bool> {
+    let sh = xbox::parse(blob)?;
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7))?;
+    let p = f.programs.first()?;
+    let code = &f.data[p.offset..p.offset + p.len];
+    Some(super::fssm_wave64(f, code))
+}
+
+/// Cache key bytes for a 1-pass native `ms_6_6` shader: length-prefixed MS container plus the
+/// canonical linked PS `ISG1` signature (which determines output pruning and `SV_PrimitiveID`)
+/// and the `pack_ps_inputs` flag. Two PS containers with identical `ISG1` share one cache entry.
+fn native_mesh_key_blob(blob: &[u8], ps_inputs: Option<&[crate::gpu::dxbc::SigElement]>, pack_ps_inputs: bool) -> Vec<u8> {
+    let mut b = Vec::with_capacity(10 + blob.len() + ps_inputs.map_or(0, |ins| 4 + ins.len() * 44));
+    b.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+    b.extend_from_slice(blob);
+    b.push(u8::from(pack_ps_inputs));
+    match ps_inputs {
+        None => b.push(0),
+        Some(ins) => {
+            b.push(1);
+            b.extend_from_slice(&(ins.len() as u32).to_le_bytes());
+            for e in ins {
+                b.extend_from_slice(&(e.name.len() as u32).to_le_bytes());
+                b.extend_from_slice(e.name.as_bytes());
+                for w in [e.index, e.system_value, e.component_type, e.register, e.mask as u32, e.rw_mask as u32, e.stream] {
+                    b.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+    }
+    b
+}
+
+#[allow(clippy::too_many_arguments)]
+fn console_native_mesh_with_packing(
+    blob: &[u8],
+    ps: Option<&[u8]>,
+    sampler_base: u32,
+    windows: u32,
+    pack_ps_inputs: bool,
+    cache_dir: &std::path::Path,
+    cache: &Mutex<ShaderCache>,
+    compile: impl FnOnce(&[u8], Vec<(u32, Vec<u32>)>, &super::MsInterface, Option<&[crate::gpu::dxbc::SigElement]>) -> Result<Compiled, String>,
+) -> Result<Compiled, String> {
+    let sh = xbox::parse(blob).ok_or("not a console shader container")?;
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)).ok_or("no NGG variant")?;
+    let Mode::Mesh(ms) = interface(blob, &sh, f).ok_or("unknown mesh interface")? else { return Err("not MS".into()) };
+    let p = f.programs.first().ok_or("no program")?;
+    let code = &f.data[p.offset..p.offset + p.len];
+    if !super::fssm_wave64(f, code) {
+        return Err("native MS requires wave64".into());
+    }
+    let ps_inputs = ps.map(|b| crate::gpu::dxbc::signatures(b).0);
+    let compile_one = || compile(code, f.rodata(p), &ms, ps_inputs.as_deref());
+    // Cache in RAM (`ShaderCache` + in-flight coalescing) and on disk (`translated/v2`, keyed by
+    // direct-DXIL source identity via `rerouted = true`) under `Stage::NativeMesh`.
+    if cache_allowed(Stage::NativeMesh, |name| std::env::var_os(name).is_some()) {
+        let key_blob = native_mesh_key_blob(blob, ps_inputs.as_deref(), pack_ps_inputs);
+        let key = ShaderKey {
+            hash: crate::gpu::shader::fnv64(&key_blob),
+            stage: Stage::NativeMesh,
+            sampler_base,
+            windows,
+            split_wave64: true,
+            rt32_mask: 0,
+            cache_dir: cache_dir.to_path_buf(),
+        };
+        let from_disk = || translated::cached_for(cache_dir, &key_blob, Stage::NativeMesh, sampler_base, windows, true, 0, || compile_one().map(|c| (c, true)));
+        Ok(cached_shader(cache, key, &key_blob, from_disk)?.as_ref().clone())
+    } else {
+        compile_one()
+    }
+}
+
+/// 1-pass native Wave64 `ms_6_6` directly via RDNA2 -> DXIL (zero HLSL, zero DXC), with
+/// explicit PS signature packing (`pack_ps_inputs = true` when linked against Direct-DXIL
+/// `Stage::PixelPacked`, `false` when linked against an unpacked PS).
+pub fn console_native_mesh_packed(blob: &[u8], ps: Option<&[u8]>, sampler_base: u32, pack_ps_inputs: bool) -> Result<Compiled, String> {
+    let windows = windows_for_stage(mem_windows(), Stage::NativeMesh);
+    let dir = dxc::cache_dir();
+    console_native_mesh_with_packing(blob, ps, sampler_base, windows, pack_ps_inputs, &dir, shader_cache(), |code, rodata, ms, ps_inputs| {
+        let o = crate::gpu::dxil::kernel::KernelOptions {
+            wave64: true,
+            split: true,
+            mem_windows: windows,
+            sampler_base,
+        };
+        let k = crate::gpu::dxil::native_mesh::translate_with_packing(code, o, ms, &rodata, ps_inputs, pack_ps_inputs)?;
+        Ok(Compiled { dxil: k.dxil, samplers: k.static_samplers, dispatch_chain: None, dispatch_remap: None })
+    })
+}
+
+pub(crate) fn console_native_mesh(blob: &[u8]) -> Result<Vec<u8>, String> {
+    let sh = xbox::parse(blob).ok_or("not a console shader container")?;
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)).ok_or("no NGG hardware variant")?;
+    let mode = interface(blob, &sh, f).ok_or("unknown mesh interface")?;
+    let p = f.programs.first().ok_or("FSSM without a program")?;
+    let code = &f.data[p.offset..p.offset + p.len];
+    let t = super::translate_native_mesh(code, &Options {
+        mode, wave64: super::fssm_wave64(f, code), rodata: f.rodata(p),
+        mem_windows: windows_for_stage(mem_windows(), Stage::Mesh), ..Default::default()
+    })?;
+    if !t.complete() || !t.static_samplers.is_empty() {
+        return Err("native mesh translation or sampler layout unsupported".into());
+    }
+    Ok(dxc::compile_cached(&t.hlsl, "main", "ms_6_6")?.0)
 }
 
 /// Whether the adapter runs only 32-lane waves (its wave range lacks 64): wave64 compute,
@@ -3299,6 +3464,102 @@ mod shader_cache_tests {
     }
 
     #[test]
+    fn console_native_mesh_caches_in_memory_and_on_disk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::gpu::rdna2::encode;
+        use crate::gpu::xbox::shader_container::mesh_psv;
+        use crate::gpu::xbox::tests::{container, dxil_part, fssm};
+
+        let code = [
+            encode("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 193)], None).unwrap(),
+            encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some(128 | (128 << 12))).unwrap(),
+            encode("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None).unwrap(),
+            encode("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 15), ("VSRC0", 5), ("VSRC1", 5), ("VSRC2", 5), ("VSRC3", 5)], None).unwrap(),
+            encode("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 5), ("DONE", 1)], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+        let psv0 = mesh_psv(128, 128, [128, 1, 1], [0, 0]);
+        let name = b"SV_Position\0";
+        let mut osg1 = Vec::new();
+        osg1.extend_from_slice(&1u32.to_le_bytes());
+        osg1.extend_from_slice(&8u32.to_le_bytes());
+        for w in [0u32, 40, 0, 1, 3, 0, 0x0F0F, 0] {
+            osg1.extend_from_slice(&w.to_le_bytes());
+        }
+        osg1.extend_from_slice(name);
+        let blob = container(&[
+            (b"SFI0", &[0; 8]),
+            (b"HASH", &[0; 20]),
+            (b"OSG1", &osg1),
+            (b"PSV0", &psv0),
+            (b"DXIL", &dxil_part(13, &[fssm(&code, &[(7, 0)])])),
+        ]);
+
+        // Minimal PS container declaring SV_PrimitiveID in ISG1.
+        let pname = b"SV_PrimitiveID\0";
+        let mut isg1 = Vec::new();
+        isg1.extend_from_slice(&1u32.to_le_bytes());
+        isg1.extend_from_slice(&8u32.to_le_bytes());
+        for w in [0u32, 40, 0, 7, 1, 1, 0x0101, 0] {
+            isg1.extend_from_slice(&w.to_le_bytes());
+        }
+        isg1.extend_from_slice(pname);
+        let ps_with_prim_id = container(&[(b"ISG1", &isg1)]);
+
+        let dir = std::env::temp_dir().join(format!("xcl-native-mesh-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Mutex::new(ShaderCache::new(64 << 20));
+        let compiles = AtomicUsize::new(0);
+
+        let run = |c: &Mutex<ShaderCache>, ps: Option<&[u8]>, sampler_base: u32| {
+            console_native_mesh_with_packing(&blob, ps, sampler_base, 1, true, &dir, c, |code, rodata, ms, ps_inputs| {
+                compiles.fetch_add(1, Ordering::SeqCst);
+                let o = crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base };
+                let k = crate::gpu::dxil::native_mesh::translate_with_packing(code, o, ms, &rodata, ps_inputs, true)?;
+                Ok(Compiled { dxil: k.dxil, samplers: k.static_samplers, dispatch_chain: None, dispatch_remap: None })
+            })
+        };
+
+        let first = run(&cache, None, 0).expect("first native mesh translate");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+
+        // Repeat lookup hits in-memory ShaderCache without re-translating.
+        let second = run(&cache, None, 0).expect("in-memory cached native mesh");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(second.dxil, first.dxil);
+
+        // Cold RAM cache hits on-disk translated/v2 Stage::NativeMesh entry.
+        if std::env::var("XCL_TRANSLATED_CACHE").ok().as_deref() != Some("0") {
+            let cold_cache = Mutex::new(ShaderCache::new(64 << 20));
+            let third = run(&cold_cache, None, 0).expect("disk cached native mesh");
+            assert_eq!(compiles.load(Ordering::SeqCst), 1);
+            assert_eq!(third.dxil, first.dxil);
+            let names: Vec<String> = std::fs::read_dir(dir.join("translated").join("v2"))
+                .unwrap()
+                .flatten()
+                .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()))
+                .collect();
+            assert!(names.iter().any(|n| n.ends_with("_NativeMesh_0_1_1.bin")), "{names:?}");
+        }
+
+        // Different sampler_base and different PS ISG1 (adding SV_PrimitiveID) miss and cache separately.
+        let sb2 = run(&cache, None, 2).expect("sampler_base=2");
+        assert_eq!(compiles.load(Ordering::SeqCst), 2);
+        let with_prim = run(&cache, Some(&ps_with_prim_id), 0).expect("PS with SV_PrimitiveID");
+        assert_eq!(compiles.load(Ordering::SeqCst), 3);
+        assert_ne!(with_prim.dxil, first.dxil);
+        assert_eq!(run(&cache, Some(&ps_with_prim_id), 0).unwrap().dxil, with_prim.dxil);
+        assert_eq!(compiles.load(Ordering::SeqCst), 3);
+        assert_eq!(sb2.dxil, run(&cache, None, 2).unwrap().dxil);
+        assert_eq!(compiles.load(Ordering::SeqCst), 3);
+        assert!(!cache_allowed(Stage::NativeMesh, |v| v == "XCL_DXIL_NO_OPT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn shader_cache_bypasses_debug_overrides() {
         for name in ["XCL_RECOMP_NO_STRUCTURED", "XCL_RECOMP_WHY", "XCL_X64_ALL_MASKS", "XCL_WAVE64_SPIN", "XCL_SAFE_BARRIER", "XCL_DXIL_NO_OPT"] {
             assert!(!cache_allowed(Stage::Compute, |v| v == name));
@@ -3313,9 +3574,11 @@ mod shader_cache_tests {
             "XCL_DEBUG_PS_EXPR",
         ] {
             assert!(!cache_allowed(Stage::Pixel, |v| v == name));
+            assert!(!cache_allowed(Stage::PixelPacked, |v| v == name));
             assert!(cache_allowed(Stage::Compute, |v| v == name));
         }
         assert!(cache_allowed(Stage::Pixel, |_| false));
+        assert!(cache_allowed(Stage::PixelPacked, |_| false));
     }
 
     /// `XCL_DEBUG_PS_SUB` / `XCL_DEBUG_CS_SUB`: the pairs of the shader named, none for another.
@@ -3691,6 +3954,11 @@ mod direct_probe_tests {
         let b = cached_shader(&cache, k1, blob, || Ok(mk(2))).unwrap();
         assert!(!Arc::ptr_eq(&a, &b));
         assert_eq!(b.dxil[67], 2);
+
+        // Packed PS and unpacked PS must never collide in RAM or on disk, nor packed/unpacked native MS keys.
+        let pfile = translated::file_for(dir, 0x1234, blob, Stage::PixelPacked, 0, 1, false, 0);
+        assert_ne!(base, pfile);
+        assert_ne!(native_mesh_key_blob(b"ms", Some(&[]), true), native_mesh_key_blob(b"ms", Some(&[]), false));
     }
 }
 
