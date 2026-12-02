@@ -4966,6 +4966,19 @@ pub(super) unsafe fn note_reserved(hr: HRESULT, ppv: *mut *mut c_void) -> HRESUL
     hr
 }
 
+/// `res` is no longer one of the reserved resources `note_reserved` keeps (a spare or an evicted one
+/// of `vram`'s pool, which goes without the title's Release).
+pub(super) fn forget_reserved(res: usize) {
+    if let Some(s) = RESERVED.lock().unwrap().as_mut() {
+        s.remove(&res);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn is_noted_reserved(res: usize) -> bool {
+    RESERVED.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&res))
+}
+
 unsafe fn is_reserved(res: *mut c_void) -> bool {
     let kept = RESERVED.lock().unwrap().as_ref().and_then(|m| m.get(&(res as usize)).copied());
     kept.is_some_and(|k| desc_of(res) == Some(k))

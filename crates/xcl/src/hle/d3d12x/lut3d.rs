@@ -29,7 +29,21 @@ const DUMPED_MOST: usize = 256;
 const WRITES_LOGGED: u64 = 12;
 
 pub fn on() -> bool {
+    #[cfg(test)]
+    if FORCE_ON.load(Ordering::Relaxed) {
+        return true;
+    }
     super::targets::enabled()
+}
+
+/// Tests: track 3D textures as `XCL_DUMP_TARGETS` does.
+#[cfg(test)]
+pub static FORCE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: `res` is one of the 3D textures a dump enumerates.
+#[cfg(test)]
+pub fn tracked(res: usize) -> bool {
+    VOLS.lock().unwrap().contains_key(&res)
 }
 
 /// Whether `created` is to be told of a resource made (`on`, or `XCL_CAPTURE_FRAME`).
