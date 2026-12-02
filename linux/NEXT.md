@@ -62,6 +62,11 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
   took 0.4 ms against 10.2. #3625's group barrier (`XCL_WAVE64_SPIN=0`) in place of the counters changed it by
   nothing (25.9 against 26.4 ms), made a 4x4x4 program 4.7x slower and the frame 1.5-2x slower here (1 run each):
   not taken.
+- **#3655 ended every run under Wine until #3707 (2026-12-02).** main's #3655 writes the split-wave helpers as DXIL
+  functions with groupshared pointer parameters; dxil-spirv terminates on those (exit 0x3 in `d3d12core.dll`, 2.4 s
+  in). #3707 writes every helper into its callers; with it next runs again (frame 2,100 at 3.8 fps, 1 run). Writing
+  in only the pointer-taking helpers was not enough (1 run). Eleven of #3654's tests check outlined helpers and fail
+  until they count the written-in form.
 - **The squares are stale 64 KiB tiles of the R32_UINT light target (2026-12-02, one run each).** Every block edge
   lies on the 128-pixel grid (one 64 KiB tile of a full-resolution 4-byte target; the larger blocks are groups of
   them), and an earlier target dump shows the block already in that target. They stay on the same cells whether every
