@@ -193,6 +193,16 @@ pub fn translate_pixel_rt32(code: &[u8], o: KernelOptions, ps: &PsInterface, ps_
     translate_entry_with(code, o, Entry::Pixel(ps.clone()), None, None, Vec::new(), ps_rt32_mask, None)
 }
 
+/// `translate_pixel` with console-register-packed ISG1 inputs for 1-pass native MS linkage.
+pub fn translate_pixel_packed(code: &[u8], o: KernelOptions, ps: &PsInterface) -> Result<Kernel, String> {
+    translate_entry_with(code, o, Entry::PixelPacked(ps.clone()), None, None, Vec::new(), 0, None)
+}
+
+/// Whether console-register packing compacts `ps_inputs` into fewer signature rows.
+pub fn ps_needs_packed_isg1(ps_inputs: &[crate::gpu::dxbc::SigElement]) -> bool {
+    super::lower_gfx::ps_needs_packed_isg1(ps_inputs)
+}
+
 /// A geometry-mode (ES+GS) program: the compute pass that writes one mesh record per
 /// group of 21 triangles into `res` (the recompiler's `Mode::Geometry`). Always wave64.
 pub fn translate_geometry(code: &[u8], o: KernelOptions, g: &GsInterface) -> Result<Kernel, String> {
@@ -241,6 +251,8 @@ pub enum Entry {
     Mesh(MsInterface),
     Vertex(VsInterface),
     Pixel(PsInterface),
+    /// Pixel shader with console-register-packed ISG1 inputs (linked to 1-pass native MS).
+    PixelPacked(PsInterface),
     Geometry(GsInterface),
 }
 
@@ -375,12 +387,12 @@ fn translate_on_this_thread(
         Some(g) => Cfg::build_geometry(code, g.gs_start)?,
         None => Cfg::build(code)?,
     };
-    if matches!(entry, Entry::Pixel(_)) {
+    if matches!(entry, Entry::Pixel(_) | Entry::PixelPacked(_)) {
         crate::gpu::recomp::patch_ps_32bit_exports(&mut cfg.insts, ps_rt32_mask);
     }
     let kernel = matches!(entry, Entry::Kernel);
     let follow_loads = matches!(entry, Entry::Kernel | Entry::Compute(_));
-    let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
+    let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_) | Entry::PixelPacked(_));
     if gfx {
         let upper = crate::gpu::recomp::upper_lanes::analyze_for(&cfg.insts, o.wave64);
         if upper.reads.values().any(|&r| r == crate::gpu::recomp::upper_lanes::Read::Shadow) {
@@ -511,7 +523,13 @@ fn translate_on_this_thread(
         Entry::Pixel(ps) => {
             lw.setup_lanes_gfx();
             let modes = crate::gpu::recomp::emit::ps_attr_modes(&cfg.insts, ps.input_ena);
-            lw.setup_pixel(ps, &modes);
+            lw.setup_pixel(ps, &modes, false);
+            [1, 1, 1]
+        }
+        Entry::PixelPacked(ps) => {
+            lw.setup_lanes_gfx();
+            let modes = crate::gpu::recomp::emit::ps_attr_modes(&cfg.insts, ps.input_ena);
+            lw.setup_pixel(ps, &modes, true);
             [1, 1, 1]
         }
     };
@@ -756,7 +774,17 @@ impl Lw {
         Self::new_with_slot(insts, leaders, o, entry, 1, false)
     }
 
+    /// Creates a `Lw` configured for 1-pass native `ms_6_6` (`Stage::Mesh`, MS IO at `u1`,
+    /// no `res` UAV, `Partner::Barrier` double-buffered exchanges, zero spin barriers).
+    pub(super) fn new_native_mesh(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, ms: &MsInterface, batch_words: u32) -> Lw {
+        Self::new_with_slot_mode(insts, leaders, o, &Entry::Mesh(ms.clone()), batch_words, false, true)
+    }
+
     fn new_with_slot(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry, batch_words: u32, apart: bool) -> Lw {
+        Self::new_with_slot_mode(insts, leaders, o, entry, batch_words, apart, false)
+    }
+
+    fn new_with_slot_mode(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry, batch_words: u32, apart: bool, native_mesh: bool) -> Lw {
         let split = o.wave64 && o.split;
         let kernel = matches!(entry, Entry::Kernel);
         let cs = match entry {
@@ -767,16 +795,20 @@ impl Lw {
             Entry::Mesh(ms) => Some(ms.clone()),
             _ => None,
         };
-        let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
+        let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_) | Entry::PixelPacked(_));
         let split = split && !gfx;
-        let stage = match entry {
-            Entry::Vertex(_) => Stage::Vertex,
-            Entry::Pixel(_) => Stage::Pixel,
-            _ => Stage::Compute,
+        let stage = if native_mesh {
+            Stage::Mesh
+        } else {
+            match entry {
+                Entry::Vertex(_) => Stage::Vertex,
+                Entry::Pixel(_) | Entry::PixelPacked(_) => Stage::Pixel,
+                _ => Stage::Compute,
+            }
         };
         let mut s = Shader::new(stage, (6, 6));
-        let io = s.raw_uav(0, 0);
-        let res = if kernel || ms.is_some() || matches!(entry, Entry::Geometry(_)) { Some(s.raw_uav(1, 0)) } else { None };
+        let io = s.raw_uav(if native_mesh { 1 } else { 0 }, 0);
+        let res = if !native_mesh && (kernel || ms.is_some() || matches!(entry, Entry::Geometry(_))) { Some(s.raw_uav(1, 0)) } else { None };
         if stage == Stage::Pixel && uses_pops(insts) {
             s.enable_rov();
         }
@@ -904,9 +936,9 @@ impl Lw {
                 slot = slot.max(w);
             }
         }
-        lw.static_samplers = crate::gpu::recomp::constant_samplers(insts, leaders, matches!(entry, Entry::Vertex(_) | Entry::Pixel(_)));
+        lw.static_samplers = crate::gpu::recomp::constant_samplers(insts, leaders, matches!(entry, Entry::Vertex(_) | Entry::Pixel(_) | Entry::PixelPacked(_)));
         let group_threads: Option<u32> = match entry {
-            Entry::Vertex(_) | Entry::Pixel(_) => None,
+            Entry::Vertex(_) | Entry::Pixel(_) | Entry::PixelPacked(_) => None,
             Entry::Kernel => None,
             Entry::Compute(cs) => Some(cs.threads.iter().product()),
             Entry::Mesh(ms) => Some(ms.threads),
@@ -922,13 +954,25 @@ impl Lw {
         if split && std::env::var_os("XCL_X64_ALL_MASKS").is_none() {
             lw.whole_live = crate::gpu::recomp::x64_masks::by_pc(insts, kernel);
         }
-        if matches!(entry, Entry::Pixel(_)) && !split {
+        if matches!(entry, Entry::Pixel(_) | Entry::PixelPacked(_)) && !split {
             lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts, o.wave64);
             if ps_skip_run_through() {
                 lw.flat_skips = crate::gpu::recomp::ps_masks::flat_skips(insts, o.wave64);
             }
         }
         // (before the storage: the spin exchange has its own slots and counters)
+        if native_mesh {
+            lw.waves = 1;
+            lw.barrier_waves = Some(if split { 2 } else { 1 });
+            // `native_mesh.rs` promotes `lw.partner` to `Partner::Barrier` (and allocates
+            // `xcl_xs`) only when the shader actually has cross-half exchanges.
+            // `Partner::Spin` starves on Blackwell ms_6_6; half-divergence-scoped `agree_cond`
+            // on divergent barrier-reaching branches keeps `Partner::Barrier` deadlock-free.
+            lw.partner = Partner::Missing;
+            lw.writes_lds = false;
+            lw.setup_storage(false, if split { slot } else { 1 }, false);
+            return lw;
+        }
         if let (Some(t), true) = (group_threads, split) {
             lw.partner = match t {
                 0..=32 => Partner::Missing,
@@ -1470,7 +1514,7 @@ pub fn mesh_init(lw: &mut Lw, ms: &MsInterface, tid: Value, io: super::shader::R
     let mut vgpr = HashMap::new();
     vgpr.insert(5, v5);
     lw.init.compute = Some(ComputeInit { sgpr, vgpr, zero });
-    lw.mesh = Some(super::lower::MeshCtx { rec, vtx, prm, vok, pok, outputs: ms.outputs.clone() });
+    lw.mesh = Some(super::lower::MeshCtx { rec, vtx, prm, vok, pok, outputs: ms.outputs.clone(), target: super::lower::MeshTarget::Uav });
 }
 
 /// EXEC at entry: the console wave's threads (static per wave in the split form: no

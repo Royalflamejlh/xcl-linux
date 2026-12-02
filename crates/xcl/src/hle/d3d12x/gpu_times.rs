@@ -113,6 +113,7 @@ pub(super) enum Kind {
     Graphics,
     /// a pipeline XCL built from a console MS or GS ("MS" / "GS"): a compute pass and a mesh pass
     Mesh(&'static str),
+    NativeMesh,
     /// an ExecuteIndirect with a PC pipeline
     Pc,
     /// the argument rewrites and compute passes of a run of deferred two-pass draws
@@ -337,6 +338,8 @@ pub(super) unsafe fn before_op(list: *mut c_void, pso: usize, kind: super::gpu_p
         P::IndirectDispatch => (Kind::Compute, true),
         P::Draw => (Kind::Graphics, false),
         P::IndirectDraw => (Kind::Graphics, true),
+        P::NativeMesh => (Kind::NativeMesh, false),
+        P::IndirectNativeMesh => (Kind::NativeMesh, true),
         P::PcIndirect => (Kind::Pc, true),
     };
     before(list, pso, kind, size, indirect);
@@ -644,9 +647,11 @@ fn program_text(p: &Program, wave: &dyn Fn(u64) -> Option<&'static str>) -> Stri
         Kind::Compute if p.a != 0 => format!("compute {}{}", shader_text("cs", p.a), wave(p.a).map_or(String::new(), |w| format!(", {w}"))),
         Kind::Graphics if p.a != 0 => format!("graphics {}, {}", shader_text("vs", p.a), ps(p.b)),
         Kind::Mesh(k) if p.a != 0 => format!("mesh two-pass {}, {}", shader_text(&k.to_lowercase(), p.a), ps(p.b)),
+        Kind::NativeMesh if p.a != 0 => format!("mesh native {}, {}", shader_text("ms", p.a), ps(p.b)),
         Kind::Compute => format!("compute pipeline {:#x} (its CS not known)", p.pso),
         Kind::Graphics => format!("graphics pipeline {:#x} (its shaders not known)", p.pso),
         Kind::Mesh(k) => format!("mesh two-pass {k} pipeline {:#x} (its shaders not known)", p.pso),
+        Kind::NativeMesh => format!("mesh native pipeline {:#x} (its shaders not known)", p.pso),
         Kind::Pc => format!("PC pipeline {:#x}", p.pso),
         Kind::MeshBatch => "mesh two-pass compute passes of deferred draws (all programs)".into(),
     }

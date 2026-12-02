@@ -53,6 +53,8 @@ pub(super) enum Kind {
     IndirectDraw,
     /// an ExecuteIndirect with a PC pipeline
     PcIndirect,
+    NativeMesh,
+    IndirectNativeMesh,
 }
 
 impl Kind {
@@ -63,6 +65,8 @@ impl Kind {
             Kind::Draw => "draw",
             Kind::IndirectDraw => "ExecuteIndirect (draws)",
             Kind::PcIndirect => "ExecuteIndirect with a PC pipeline",
+            Kind::NativeMesh => "native DispatchMesh",
+            Kind::IndirectNativeMesh => "native ExecuteIndirect (DispatchMesh)",
         }
     }
 }
@@ -467,7 +471,12 @@ pub(super) struct Pair {
 /// Before the PC call of an op of console code on `list` (`pso`: its pipeline as bound).
 pub(super) unsafe fn begin(list: *mut c_void, pso: usize, kind: Kind, size: [u32; 3]) -> Option<Pair> {
     // (every draw and dispatch with a translated pipeline comes by here: the ring of the last ones)
-    super::watch::note(pso, kind as u8 + 1, size);
+    let watch_kind = match kind {
+        Kind::NativeMesh => super::watch::NATIVE_MESH,
+        Kind::IndirectNativeMesh => super::watch::INDIRECT_NATIVE_MESH,
+        _ => kind as u8 + 1,
+    };
+    super::watch::note(pso, watch_kind, size);
     super::gpu_times::before_op(list, pso, kind, size);
     if !on() || list.is_null() {
         return None;
@@ -584,17 +593,19 @@ fn program(key: Key, shapes: &HashMap<u64, Shape>) -> String {
         }
         Kind::Draw | Kind::IndirectDraw if a != 0 => format!("VS {a:016x} PS {b:016x} {}", kind.name()),
         Kind::Draw | Kind::IndirectDraw => format!("{} with no console shader known", kind.name()),
+        Kind::NativeMesh | Kind::IndirectNativeMesh if a != 0 => format!("MS {a:016x} PS {b:016x} {}", kind.name()),
+        Kind::NativeMesh | Kind::IndirectNativeMesh => format!("{} with no console shader known", kind.name()),
         Kind::PcIndirect => kind.name().to_owned(),
     }
 }
 
 fn size_text(kind: Kind, size: [u32; 3]) -> String {
     match kind {
-        Kind::Dispatch => format!("{}x{}x{} groups", size[0], size[1], size[2]),
+        Kind::Dispatch | Kind::NativeMesh => format!("{}x{}x{} groups", size[0], size[1], size[2]),
         Kind::Draw => format!("{} vertices or indices x {} instances", size[0], size[1]),
         Kind::IndirectDispatch if size[1..] != [0, 0] => format!("{}x{}x{} groups, the GPU's", size[0], size[1], size[2]),
         Kind::IndirectDraw if size[1..] != [0, 0] => format!("{} vertices or indices x {} instances, the GPU's", size[0], size[1]),
-        Kind::IndirectDispatch | Kind::IndirectDraw | Kind::PcIndirect => format!("max count {} (its counts are the GPU's)", size[0]),
+        Kind::IndirectDispatch | Kind::IndirectDraw | Kind::IndirectNativeMesh | Kind::PcIndirect => format!("max count {} (its counts are the GPU's)", size[0]),
     }
 }
 

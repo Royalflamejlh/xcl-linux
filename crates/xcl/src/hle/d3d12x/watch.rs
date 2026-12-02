@@ -43,11 +43,13 @@ static RING_PSO: [AtomicUsize; RING] = [const { AtomicUsize::new(0) }; RING];
 /// frame (28 bits) << 36 | work (32 bits) << 4 | kind
 static RING_INFO: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
 
-/// kinds of work in the ring (`gpu_profile::Kind` + 1, then the mesh draws; 4 bits)
+/// Mesh draw kinds in the ring, after the legacy `gpu_profile::Kind` values (4 bits).
 pub(super) const MESH: u8 = 6;
 pub(super) const INDIRECT_MESH: u8 = 7;
 /// a DispatchMesh with a PC pipeline (a translated pass-through one)
 pub(super) const PC_MESH: u8 = 8;
+pub(super) const NATIVE_MESH: u8 = 9;
+pub(super) const INDIRECT_NATIVE_MESH: u8 = 10;
 
 fn kind_name(kind: u8) -> &'static str {
     match kind {
@@ -59,6 +61,8 @@ fn kind_name(kind: u8) -> &'static str {
         MESH => "DispatchMesh in two passes",
         INDIRECT_MESH => "ExecuteIndirect (DispatchMesh) in two passes",
         PC_MESH => "DispatchMesh",
+        NATIVE_MESH => "native DispatchMesh",
+        INDIRECT_NATIVE_MESH => "native ExecuteIndirect (DispatchMesh)",
         _ => "?",
     }
 }

@@ -23,6 +23,18 @@ thread_local! {
     pub(super) static QUAD_OP_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// How a barrier-synced split-wave64 group (`Partner::Barrier`) combines the two halves'
+/// 1-bit branch conditions when a conditional branch may diverge across halves around a barrier.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CondAgree {
+    /// Both halves take half 0's scalar decision (e.g. `S_CBRANCH_SCC*` after a non-coherent SMEM load).
+    Half0,
+    /// True iff BOTH halves are true (`S_CBRANCH_EXECZ` / `S_CBRANCH_VCCZ`: skip only when both halves are zero).
+    All,
+    /// True iff EITHER half is true (`S_CBRANCH_EXECNZ` / `S_CBRANCH_VCCNZ`, or loop-cap exhaustion).
+    Any,
+}
+
 impl Lw {
     /// Groupshared storage, created in the entry block before anything else:
     /// the program's LDS (`lds_words` > 0), multi-wave safe-barrier counters
@@ -539,7 +551,7 @@ impl Lw {
     /// The halves meet with nothing to exchange.
     fn meet_only(&mut self) {
         match self.partner {
-            Partner::Present => self.meet(),
+            Partner::Present | Partner::Barrier => self.meet(),
             Partner::Spin => {
                 let _ = self.spin_exchange(&[], &[]);
             }
@@ -551,6 +563,7 @@ impl Lw {
     pub fn exchange_n(&mut self, vals: &[Value]) -> Vec<Value> {
         match self.partner.clone() {
             Partner::Present => {}
+            Partner::Barrier => return self.exchange_barrier(vals),
             Partner::Spin => return self.exchange_spin(vals),
             Partner::Missing => return vals.iter().map(|_| self.c(0)).collect(),
         }
@@ -735,6 +748,78 @@ impl Lw {
         });
     }
 
+    /// Double-buffered single-barrier exchange for a single console wave running in two
+    /// time-sliced wave32 halves (`Partner::Barrier`, native `ms_6_6`). One
+    /// `GroupMemoryBarrierWithGroupSync()` per exchange, zero spin loops, zero atomics.
+    fn exchange_barrier(&mut self, vals: &[Value]) -> Vec<Value> {
+        use super::lower::VAR_XK;
+        self.exchange_sites += 1;
+        let (xs, base) = self.xs_storage_double();
+        let slot = self.xslot;
+        assert!(vals.len() as u32 <= slot, "exchange of {} words, slot {slot}", vals.len());
+        let k = self.rd(VAR_XK);
+        let k1 = self.addc(k, 1);
+        self.wr(VAR_XK, k1);
+        let par = self.andc(k, 1);
+        let h = self.half;
+        let ks = self.c(slot);
+        let mine_idx = self.shlc(h, 1);
+        let mine_idx = self.add(mine_idx, par);
+        let mine = self.mul(mine_idx, ks);
+        let mine = self.addc(mine, base);
+        for (i, &v) in vals.iter().enumerate() {
+            let at = self.addc(mine, i as u32);
+            let p = self.s.gs_ptr(xs, at);
+            self.s.m.store(p, v, 4);
+        }
+        self.meet();
+        let one = self.c(1);
+        let o = self.xor(h, one);
+        let their_idx = self.shlc(o, 1);
+        let their_idx = self.add(their_idx, par);
+        let theirs = self.mul(their_idx, ks);
+        let theirs = self.addc(theirs, base);
+        let mut out = Vec::with_capacity(vals.len());
+        for i in 0..vals.len() {
+            let at = self.addc(theirs, i as u32);
+            let q = self.s.gs_ptr(xs, at);
+            out.push(self.s.m.load(q, 4));
+        }
+        out
+    }
+
+    /// Agree on a 1-bit scalar branch condition across both halves of a barrier-synced
+    /// split-wave64 group (`Partner::Barrier`) so time-sliced virtual warps never diverge
+    /// around a `GroupMemoryBarrierWithGroupSync()`.
+    pub fn agree_cond(&mut self, cond: Value, mode: CondAgree) -> Value {
+        if !self.split || self.partner != Partner::Barrier {
+            return cond;
+        }
+        if self.s.m.const_u64(cond).is_some() {
+            return cond;
+        }
+        let v = self.u(cond);
+        let v = self.s.wave_read_lane_first(v);
+        let o = self.exchange(v);
+        let agreed = match mode {
+            CondAgree::Half0 => self.sel(self.upper, o, v),
+            CondAgree::All => self.and(v, o),
+            CondAgree::Any => self.or(v, o),
+        };
+        self.nz(agreed)
+    }
+
+    /// Double-buffered exchange words (`4 * xslot`) for `Partner::Barrier`, created on first use.
+    fn xs_storage_double(&mut self) -> (super::ops::GroupShared, u32) {
+        if let Some(x) = self.xs {
+            return x;
+        }
+        let i32 = self.s.m.i32();
+        let x = self.s.groupshared("xcl_xs", i32, 4 * self.xslot as u64);
+        self.xs = Some((x, 0));
+        (x, 0)
+    }
+
     /// The exchange words (created on first use when the program has no LDS).
     fn xs_storage(&mut self) -> (super::ops::GroupShared, u32) {
         if let Some(x) = self.xs {
@@ -763,6 +848,42 @@ impl Lw {
             let own = self.s.wave_read_lane_at(v, src31);
             let lh = self.lshrc(l, 5);
             let h = self.half;
+            let same = self.cmp(Pred::Eq, lh, h);
+            return self.sel(same, own, other);
+        }
+        if self.partner == Partner::Barrier {
+            use super::lower::VAR_XK;
+            self.exchange_sites += 1;
+            let (xs, base) = self.xs_storage_double();
+            let slot = self.xslot;
+            assert!(slot >= 32, "ds_bpermute needs slot >= 32, got {slot}");
+            let k = self.rd(VAR_XK);
+            let k1 = self.addc(k, 1);
+            self.wr(VAR_XK, k1);
+            let par = self.andc(k, 1);
+            let h = self.half;
+            let ks = self.c(slot);
+            let mine_idx = self.shlc(h, 1);
+            let mine_idx = self.add(mine_idx, par);
+            let mine = self.mul(mine_idx, ks);
+            let mine = self.addc(mine, base);
+            let l31 = self.lane31;
+            let at = self.add(mine, l31);
+            let p = self.s.gs_ptr(xs, at);
+            self.s.m.store(p, v, 4);
+            self.meet();
+            let one = self.c(1);
+            let o = self.xor(h, one);
+            let their_idx = self.shlc(o, 1);
+            let their_idx = self.add(their_idx, par);
+            let theirs = self.mul(their_idx, ks);
+            let theirs = self.addc(theirs, base);
+            let src31 = self.andc(l, 31);
+            let at = self.add(theirs, src31);
+            let q = self.s.gs_ptr(xs, at);
+            let other = self.s.m.load(q, 4);
+            let own = self.s.wave_read_lane_at(v, src31);
+            let lh = self.lshrc(l, 5);
             let same = self.cmp(Pred::Eq, lh, h);
             return self.sel(same, own, other);
         }
