@@ -1942,13 +1942,21 @@ impl Lw {
 
     /// 64-bit atomic at `a`; data at VGPRs `data`/+1, compare at `cmp`/+1; old → `dst` (GLC).
     #[allow(clippy::too_many_arguments)]
-    fn atomic64(&mut self, d: &Decoded, op: &str, a: Value, data: u64, cmp: u64, glc: bool, dst: u64, active: Value) -> LResult<()> {
+    fn atomic64(&mut self, d: &Decoded, op: &str, a: Value, data: u64, cmp: u64, glc: bool, dst: u64, act: Value, ok: Option<Value>) -> LResult<()> {
         let (lo, hi) = (self.vreg(data), self.vreg(data + 1));
         let (clo, chi) = (self.vreg(cmp), self.vreg(cmp + 1));
         let v = self.pack64(lo, hi);
         let cv = self.pack64(clo, chi);
         let ops = op.to_string();
         let mut failed = None;
+        let (ol, oh) = (self.tmp_var(), self.tmp_var());
+        let z = self.c(0);
+        self.wr(ol, z);
+        self.wr(oh, z);
+        let active = match ok {
+            Some(ok) => self.land(act, ok),
+            None => act,
+        };
         self.guarded(active, &mut |lw| {
             let z64 = lw.c64(0);
             let old = match ops.as_str() {
@@ -2049,15 +2057,21 @@ impl Lw {
                     return Ok(());
                 }
             };
-            if glc {
-                let (l, h) = lw.unpack64(old);
-                lw.vset(dst, l);
-                lw.vset(dst + 1, h);
-            }
+            let (l, h) = lw.unpack64(old);
+            lw.wr(ol, l);
+            lw.wr(oh, h);
             Ok(())
         })?;
         if let Some(why) = failed {
             return err(d, why);
+        }
+        if glc {
+            let (l, h) = (self.rd(ol), self.rd(oh));
+            let (cl, ch) = (self.vreg(dst), self.vreg(dst + 1));
+            let l = self.sel(act, l, cl);
+            let h = self.sel(act, h, ch);
+            self.vset(dst, l);
+            self.vset(dst + 1, h);
         }
         Ok(())
     }
@@ -2108,10 +2122,10 @@ impl Lw {
         let r2 = self.cmp(Pred::ULt, index, d2);
         let ok = self.sel(szero, r1, r2);
         let act = self.act();
-        let active = self.land(act, ok);
         if x2 {
-            return self.atomic64(d, op, a, vdata, vdata + 2, f("GLC") == 1, vdata, active);
+            return self.atomic64(d, op, a, vdata, vdata + 2, f("GLC") == 1, vdata, act, Some(ok));
         }
+        let active = self.land(act, ok);
         let v = self.vreg(vdata);
         let glc = f("GLC") == 1;
         let ops = op.to_string();
@@ -2244,7 +2258,7 @@ impl Lw {
         let glc = Self::fv(d, "GLC") == 1;
         let data = Self::fv(d, "DATA");
         if x2 {
-            return self.atomic64(d, op, a, data, data + 2, glc, Self::fv(d, "VDST"), act);
+            return self.atomic64(d, op, a, data, data + 2, glc, Self::fv(d, "VDST"), act, None);
         }
         let v = self.vreg(data);
         let vd = Self::fv(d, "VDST");
