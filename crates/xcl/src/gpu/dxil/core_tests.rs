@@ -117,8 +117,7 @@ fn a_single_split_wave_of_a_compute_group_exchanges_without_a_group_barrier() {
 {d}");
     assert!(rest.contains(", 8185"), "the slots from word 8185:
 {d}");
-    assert_eq!(rest.matches(", 8189").count(), 2, "this half's and the partner's counter:
-{d}");
+    assert_eq!(rest.matches(", 8189").count(), 3, "this half's, the partner's, and the exit counter:\n{d}");
     assert!(rest.contains("i32 8184)"), "the program's LDS below the exchange:
 {d}");
 }
@@ -169,7 +168,7 @@ fn split_lds_reads_meet_after_writes() {
         syncs(&super::validate::disassemble(&translate(&code, o).unwrap_or_else(|e| panic!("{e}"))).unwrap())
     };
     assert!(looped(&[read, write]) >= looped(&[read]) + 2, "the loop's read and write meet when the bits are set");
-    // compute groups: the counters' meet (two more atomics), none without a partner half
+    // compute groups: the counters' meet (two atomics) plus the exit bit-30 or (one atomic), none without a partner half
     let atomics = |threads: u32, list: &[Inst]| {
         let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
         let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
@@ -177,7 +176,7 @@ fn split_lds_reads_meet_after_writes() {
         d.matches("atomicrmw").count()
     };
     for threads in [64, 128] {
-        assert_eq!(atomics(threads, &[write, read]), atomics(threads, &[write]) + 2, "{threads} threads");
+        assert_eq!(atomics(threads, &[write, read]), atomics(threads, &[write]) + 3, "{threads} threads");
     }
     assert_eq!(atomics(32, &[write, read]), atomics(32, &[write]), "32 threads: no partner half");
 }

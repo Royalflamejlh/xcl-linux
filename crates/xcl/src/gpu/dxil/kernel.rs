@@ -132,25 +132,25 @@ thread_local! {
     pub(super) static EXCHANGE_COUNTS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `XCL_WAVE64_SPIN_LOG2=<n>` (8 to 24, 20 by default): a half of a split wave64 program gives up
-/// waiting for its partner after 2^n polls.
-pub fn spin_log2() -> u32 {
-    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+/// `XCL_WAVE64_SPIN_LOG2=<n>` (8 to 24): a half of a split wave64 program gives up waiting for
+/// its partner after 2^n polls (unset: 2^12 at an exchange, 2^16 at a barrier).
+pub fn spin_log2() -> Option<u32> {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *N.get_or_init(|| spin_log2_of(std::env::var("XCL_WAVE64_SPIN_LOG2").ok().as_deref()))
 }
 
-fn spin_log2_of(v: Option<&str>) -> u32 {
-    v.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (8..=24).contains(n)).unwrap_or(20)
+fn spin_log2_of(v: Option<&str>) -> Option<u32> {
+    v.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (8..=24).contains(n))
 }
 
 #[cfg(test)]
 #[test]
-fn the_spin_limit_is_twenty_unless_set_between_eight_and_twenty_four() {
-    assert_eq!(spin_log2_of(None), 20);
-    assert_eq!(spin_log2_of(Some(" 14 ")), 14);
-    assert_eq!(spin_log2_of(Some("7")), 20);
-    assert_eq!(spin_log2_of(Some("25")), 20);
-    assert_eq!(spin_log2_of(Some("many")), 20);
+fn the_spin_limit_is_set_only_between_eight_and_twenty_four() {
+    assert_eq!(spin_log2_of(None), None);
+    assert_eq!(spin_log2_of(Some(" 14 ")), Some(14));
+    assert_eq!(spin_log2_of(Some("7")), None);
+    assert_eq!(spin_log2_of(Some("25")), None);
+    assert_eq!(spin_log2_of(Some("many")), None);
 }
 
 /// `XCL_PS_SKIP_RUN_THROUGH`: `1` or `0` runs pixel shaders' execz skips through
@@ -188,7 +188,7 @@ pub fn compact_nest_tag() -> Option<String> {
         exchange_counts().then(|| "xcl-exchange-counts".to_string()),
         (!super::fold::enabled()).then(|| "xcl-wave64-fold-0".to_string()),
         (!super::idioms::enabled()).then(|| "xcl-wave64-idioms-0".to_string()),
-        (spin_log2() != 20).then(|| format!("xcl-wave64-spin-{}", spin_log2())),
+        spin_log2().map(|n| format!("xcl-wave64-spin-{n}")),
         super::lane_loop::cache_tag(),
     ];
     let tags: Vec<String> = tags.into_iter().flatten().collect();
@@ -742,6 +742,7 @@ fn translate_on_this_thread(
         lw.s.m.set_block(gate);
         let leave = fold.is_none() && !cfg.insts.iter().any(|d| d.inst.name == "S_BARRIER");
         let runs = compute_gate(&mut lw, &st, leave);
+        lw.spin_entered = Some(runs);
         lw.cond_br(runs, h0, exit);
         first = gate;
     } else {
@@ -867,6 +868,7 @@ fn translate_on_this_thread(
     lw.br(tail);
     lw.s.m.set_block(tail);
     lw.safe_barrier_exit();
+    lw.spin_exchange_exit();
     if let (Some(res), true) = (res, kernel) {
         store_registers(&mut lw, res);
     }
@@ -1017,6 +1019,8 @@ impl Lw {
             xc: None,
             xcount,
             exchange_sites: 0,
+            has_spin_exchange: false,
+            spin_entered: None,
             barrier_waves: None,
             safe_bar: None,
             waves: 1,

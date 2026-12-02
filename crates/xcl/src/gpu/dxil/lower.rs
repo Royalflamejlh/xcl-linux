@@ -372,6 +372,11 @@ pub struct Lw {
     /// `kernel::exchange_counts`: halves that met, polls before the partner came, halves that failed
     pub xcount: Option<RawUav>,
     pub exchange_sites: u32,
+    /// set once any `Partner::Spin` exchange is emitted in this shader
+    pub has_spin_exchange: bool,
+    /// per-lane gate from `compute_gate` (`runs`): only lanes that entered the program may
+    /// signal `spin_exchange_exit` (prevents out-of-limit lanes from racing under ITS)
+    pub spin_entered: Option<Value>,
     /// hardware waves of a compute or mesh thread group (None: another kind of entry), as the
     /// HLSL emitter's `compute_or_mesh_hw_waves`
     pub barrier_waves: Option<u32>,
