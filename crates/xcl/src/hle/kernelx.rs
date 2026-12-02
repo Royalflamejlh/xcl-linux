@@ -1823,8 +1823,9 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const 
         | mem::PAGE_EXECUTE_READ
         | mem::PAGE_EXECUTE_READWRITE
         | mem::PAGE_EXECUTE_WRITECOPY;
-    let protect = (*mbi).Protect;
-    let cpu = (*mbi).State == mem::MEM_COMMIT && (protect & mem::PAGE_GUARD) == 0 && (protect & READABLE) != 0;
+    let m = mbi.read_unaligned();
+    let protect = m.Protect;
+    let cpu = m.State == mem::MEM_COMMIT && (protect & mem::PAGE_GUARD) == 0 && (protect & READABLE) != 0;
     let gpu = xmem_gpu_visible(address);
     write_xmem_flags(info, (cpu as u32) | ((gpu as u32) << 1));
     1
@@ -5747,6 +5748,17 @@ mod tests {
         let stub_h = modules::hle_handle("unit_stub_probe.dll");
         assert_ne!(stub_h, 0);
         assert_eq!(module_handle_in(&reg, "unit_stub_probe.dll"), stub_h);
+    }
+
+    #[test]
+    fn xmem_virtual_query_takes_an_unaligned_buffer() {
+        let local = 0u64;
+        let mut buf = [0u8; 80];
+        unsafe {
+            let info = buf.as_mut_ptr().add(1) as *mut c_void;
+            assert_eq!(XMemVirtualQuery(thr::GetCurrentProcess(), &local as *const u64 as *const c_void, info), 1);
+        }
+        assert_eq!(u32::from_ne_bytes(buf[49..53].try_into().unwrap()) & 1, 1, "the stack is CPU-readable");
     }
 
     #[test]
