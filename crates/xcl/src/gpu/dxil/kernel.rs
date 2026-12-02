@@ -625,6 +625,7 @@ fn translate_on_this_thread(
         lw.s.m.set_block(gate);
         let leave = fold.is_none() && !cfg.insts.iter().any(|d| d.inst.name == "S_BARRIER");
         let runs = compute_gate(&mut lw, &st, leave);
+        lw.spin_entered = Some(runs);
         lw.cond_br(runs, h0, exit);
         first = gate;
     } else {
@@ -711,6 +712,7 @@ fn translate_on_this_thread(
     lw.br(tail);
     lw.s.m.set_block(tail);
     lw.safe_barrier_exit();
+    lw.spin_exchange_exit();
     if let (Some(res), true) = (res, kernel) {
         store_registers(&mut lw, res);
     }
@@ -874,6 +876,7 @@ impl Lw {
             safe_bar: None,
             waves: 1,
             spin_bases: None,
+            spin_entered: None,
             xn: z,
             live_exec: None,
             xslot: 1,

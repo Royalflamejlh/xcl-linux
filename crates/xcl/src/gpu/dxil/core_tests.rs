@@ -178,8 +178,10 @@ fn split_lds_reads_meet_after_writes() {
             assert_eq!(signals.iter().filter(|p| Some(**p) == own).count(), exchanges, "one arrival per exchange on one counter:\n{d}");
             assert!(d.matches("call void @dx.op.barrier(i32 80, i32 8)").count() >= 2 * exchanges, "a fence before and after each:\n{d}");
             assert!(d.matches("@dx.op.waveIsFirstLane(").count() >= exchanges, "a first lane elected per exchange:\n{d}");
+            assert_eq!(d.matches("atomicrmw or ").count(), 1, "one spin_exchange_exit bit-30 or:\n{d}");
         }
-        d.matches("atomicrmw").count()
+        // (the exit signal is no exchange)
+        d.matches("atomicrmw").count() - d.matches("atomicrmw or ").count()
     };
     for threads in [64, 128] {
         assert_eq!(atomics(threads, &[write, read]), atomics(threads, &[write]) + 2, "{threads} threads");
