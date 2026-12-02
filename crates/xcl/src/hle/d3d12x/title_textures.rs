@@ -572,6 +572,20 @@ fn is_small_cpu_filled_target(w: u64, h: u32, samples: u32, flags: u32) -> bool 
     w <= 2048 && h <= 2048 && (64 * 64..=1024 * 1024).contains(&pixels) && samples <= 1 && flags & 0x2 == 0
 }
 
+/// Whether the render target `desc` (laid out as `tex`) is one `register` keeps in step with the
+/// title's memory: small, single-sample, colour, with texels and more than one plane (the
+/// metadata plane of a glyph cache the CPU fills; a single-plane texture is not a target here),
+/// unless `XCL_SYNC_SMALL_TARGETS=0`. XG gives such a target (R8 256x256 render target, layout
+/// 0x102) the alignment 0x2000, so it sits at addresses the console-alignment rule of
+/// `vram::place` accepts, but the CPU's texels reach it only through `register`.
+pub(super) fn cpu_filled_small_target(desc: &[u8; 0x38], tex: &xg::Texture) -> bool {
+    let (w, h) = (u64::from_le_bytes(desc[0x10..0x18].try_into().unwrap()), u32::from_le_bytes(desc[0x18..0x1c].try_into().unwrap()));
+    let (samples, flags) = (u32::from_le_bytes(desc[0x24..0x28].try_into().unwrap()), u32::from_le_bytes(desc[0x30..0x34].try_into().unwrap()));
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| std::env::var("XCL_SYNC_SMALL_TARGETS").is_ok_and(|v| v.trim() == "0"));
+    !off && is_small_cpu_filled_target(w, h, samples, flags) && tex.texels().is_some() && tex.planes.len() != 1
+}
+
 /// A texture the title placed at `va` (its console desc `desc`): kept in step with the memory.
 pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, desc: &[u8; 0x38], state: D3D12_RESOURCE_STATES) -> Result<(), String> {
     // (a new texture object, or the address of an old one again: no stale fingerprint schedule)
@@ -589,14 +603,7 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
     // its letters. Such a target is uploaded like any texture when the CPU wrote its pages; one
     // the title only renders to is not CPU-written and so not uploaded over.
     // `XCL_SYNC_SMALL_TARGETS=0` turns this off.
-    let small_target = {
-        let (w, h) = (u64::from_le_bytes(desc[0x10..0x18].try_into().unwrap()), u32::from_le_bytes(desc[0x18..0x1c].try_into().unwrap()));
-        let (samples, flags) = (u32::from_le_bytes(desc[0x24..0x28].try_into().unwrap()), u32::from_le_bytes(desc[0x30..0x34].try_into().unwrap()));
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let off = *OFF.get_or_init(|| std::env::var("XCL_SYNC_SMALL_TARGETS").is_ok_and(|v| v.trim() == "0"));
-        !off && is_small_cpu_filled_target(w, h, samples, flags)
-    };
-    if tex.texels().is_none() || (tex.planes.len() != 1 && !small_target) {
+    if tex.texels().is_none() || (tex.planes.len() != 1 && !cpu_filled_small_target(desc, &tex)) {
         return Err("a render target / depth buffer".into());
     }
     if tex.planes.len() != 1 {
@@ -664,7 +671,7 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
 /// Validate and retain the console layout of a GPU-owned UAV/render target. Depth/stencil,
 /// MSAA, format-promoted resources, and multiple texel planes are deliberately unsupported:
 /// their PC bytes cannot be tiled back into the console layout without conversion/metadata.
-fn gpu_owned_layout(desc: &[u8; 0x38], pc: &D3D12_RESOURCE_DESC) -> Result<xg::Texture, String> {
+pub(super) fn gpu_owned_layout(desc: &[u8; 0x38], pc: &D3D12_RESOURCE_DESC) -> Result<xg::Texture, String> {
     let u = |o: usize| u32::from_le_bytes(desc[o..o + 4].try_into().unwrap());
     let flags = u(0x30);
     if flags & 2 != 0 || flags & 5 == 0 {

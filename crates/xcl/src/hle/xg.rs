@@ -883,6 +883,23 @@ mod tests {
         assert_eq!(optimal_mode(0, 0, 32, 256, 256), 5);
     }
 
+    /// Size and base alignment of the 1280x720 descriptions of a written R32_UINT (layout 0x102,
+    /// flags 0x300004) and the R9G9B9E5 views of it (layouts 0 and 2), as the console's library
+    /// (xg_xs.dll of GDK 261000) answers: `vram::unaligned_on_pages` relies on this model, and a
+    /// 16 KiB-aligned address can hold the first two.
+    #[test]
+    fn a_written_texture_and_its_views_have_the_alignments_the_console_gives() {
+        let size_align = |format: u32, layout: u32, flags: u32| {
+            let mut x = desc(1280, 720, 1, 1, format, layout);
+            x[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
+            let t = Texture::new(&x).unwrap();
+            (t.size(), t.alignment())
+        };
+        assert_eq!(size_align(42, 0x102, 0x300004), (0x38_4000, 0x100));
+        assert_eq!(size_align(67, 0, 0), (0x39_8000, 0x1000));
+        assert_eq!(size_align(67, 2, 0), (0x3c_0000, 0x1_0000));
+    }
+
     fn usages_and_bytes(t: &Texture) -> Vec<(u32, u32)> {
         t.planes.iter().map(|p| (p.usage, if let PlaneKind::Surface(s) = &p.kind { s.bpe } else { 0 })).collect()
     }
