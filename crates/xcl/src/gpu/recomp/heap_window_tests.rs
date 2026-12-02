@@ -675,7 +675,7 @@ fn heap_windows_graphics_stages_validate() {
 #[test]
 fn gpu_mem_stats_name_only_the_page_outside_the_windows() {
     use crate::gpu::dxil::kernel::{translate, KernelOptions};
-    use crate::gpu::dxil::lower_window::{STAT_FAULTS, STAT_PAGES, STAT_WRITERS};
+    use crate::gpu::dxil::lower_window::{program_id, STAT_FAULTS, STAT_FAULT_PROGRAMS, STAT_PAGES, STAT_WRITERS};
 
     if !gpu_kernel_ready() {
         return;
@@ -699,8 +699,9 @@ fn gpu_mem_stats_name_only_the_page_outside_the_windows() {
     let dxil = translate(&code, opt).unwrap();
     let mut stats = Vec::new();
     super::runner::run_in_arena_counted(&dxil, &st, &arena, &mut stats).unwrap();
-    let faults: Vec<u32> = stats[..STAT_FAULTS as usize].iter().copied().filter(|&v| v != 0).collect();
-    assert_eq!(faults, [((base_hi + 5) << 16 | 3) + 1]);
+    let faults: Vec<usize> = (0..STAT_FAULTS as usize).filter(|&i| stats[i] != 0).collect();
+    assert_eq!(faults.iter().map(|&i| stats[i]).collect::<Vec<_>>(), [((base_hi + 5) << 16 | 3) + 1]);
+    assert_eq!(stats[STAT_FAULT_PROGRAMS as usize + faults[0]], program_id(&code), "the program that reached it");
     let count = |page: u32, write: u32| stats[(STAT_FAULTS + 2 * page + write) as usize];
     assert_eq!(count(1 << 16 | 2, 0), 1, "lane 0's read of window 1");
     assert_eq!(count(0, 1), 1, "lane 0's write of window 0");

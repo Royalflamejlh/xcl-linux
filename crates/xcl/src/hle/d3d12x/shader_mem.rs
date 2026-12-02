@@ -2,11 +2,11 @@
 //! through the memory windows (`recomp::MEM_STATS`, `dxil::Lw::count_access`) into a buffer in
 //! system memory that the `XCL_WINDOW_STATS` lines read: each window's reads and writes in console
 //! lane 0 (one access of each wave's memory instruction), and the 64 KiB pages accessed outside
-//! every window, the first `FIRST` logged where they lie. With each line, and at exit,
-//! `placement_<n>.tsv` in the logs folder: per allocation of the title's (`XCL_TRACE_MEM`'s
-//! routes), and per window for the pages none holds, the GPU accesses counted, the pages the CPU
-//! wrote, the bytes uploaded and a suggestion (`suggest`). Nothing is moved. Each page also keeps
-//! its last `STAT_SLOTS` writing programs, for `writers`.
+//! every window, the first `FIRST` logged with where they lie and a program that reached them.
+//! With each line, and at exit, `placement_<n>.tsv` in the logs folder: per allocation of the
+//! title's (`XCL_TRACE_MEM`'s routes), and per window for the pages none holds, the GPU accesses
+//! counted, the pages the CPU wrote, the bytes uploaded and a suggestion (`suggest`). Nothing is moved. Each page also keeps its last `STAT_SLOTS` writing programs,
+//! for `writers`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,7 +16,7 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-use crate::gpu::dxil::lower_window::{STAT_DWORDS, STAT_FAULTS, STAT_PAGES, STAT_SLOTS, STAT_WRITERS};
+use crate::gpu::dxil::lower_window::{STAT_DWORDS, STAT_FAULTS, STAT_FAULT_PROGRAMS, STAT_PAGES, STAT_SLOTS, STAT_WRITERS};
 use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS, WINDOW};
 
 /// pages outside every window logged in a run
@@ -176,9 +176,10 @@ pub(super) fn take(u: &Uma) -> Option<Taken> {
         // the GPU writes these meanwhile: a page missed now comes again
         let v = unsafe { at.add(i).read_volatile() };
         if v != 0 {
+            let id = unsafe { at.add(STAT_FAULT_PROGRAMS as usize + i).read_volatile() };
             unsafe { at.add(i).write_volatile(0) };
             if s.pages.insert(v - 1) {
-                fresh.push(v - 1);
+                fresh.push((v - 1, id));
             }
         }
     }
@@ -199,10 +200,13 @@ pub(super) fn take(u: &Uma) -> Option<Taken> {
         }
     }
     let logged = s.pages.len() - fresh.len();
-    for &p in fresh.iter().take(FIRST.saturating_sub(logged)) {
+    let frame = super::present::presents();
+    let names = NAMES.lock().unwrap();
+    for &(p, id) in fresh.iter().take(FIRST.saturating_sub(logged)) {
         let va = (p as usize) << 16;
-        crate::xlog_info!("{}", fault_line(va, super::window_stats::region(va)));
+        crate::xlog_info!("{}", fault_line(va, super::window_stats::region(va), id, names.get(&id).copied(), frame));
     }
+    drop(names);
     s.lines += 1;
     write_table(u, &s.total, s.lines);
     Some(t)
@@ -237,8 +241,9 @@ fn writer_line(page: usize, k: usize, id: u32, shader: Option<u64>, frame: Optio
     format!("GPU program {id:08x} ({shader}) stored in the 64 KiB page at {page:#x} (writer {} of {STAT_SLOTS}, newest first), {when}", k + 1)
 }
 
-fn fault_line(va: usize, region: &str) -> String {
-    format!("D3D12.X: XCL_SHADER_MEM_STATS: a shader reached the 64 KiB page at {va:#x}, in no memory window: {region}")
+fn fault_line(va: usize, region: &str, id: u32, shader: Option<u64>, frame: u64) -> String {
+    let shader = shader.map_or_else(|| "shader not named".into(), |h| format!("shader {h:016x}"));
+    format!("D3D12.X: XCL_SHADER_MEM_STATS: a shader reached the 64 KiB page at {va:#x}, in no memory window: {region}; by GPU program {id:08x} ({shader}) by frame {frame}")
 }
 
 /// The ` GPU …` part of a window's line.
@@ -386,6 +391,9 @@ mod tests {
             row(0x50_0000_0000, 0x10_0000, "VirtualAlloc (graphics, coherent window)", "4", "coherent", [900, 100, 2, 8192]),
             "0x5000000000\t1048576\tVirtualAlloc (graphics, coherent window)\t4\tcoherent\t900\t100\t2\t8\tvideo memory\n"
         );
-        assert_eq!(fault_line(0x1_0000, "no memory committed"), "D3D12.X: XCL_SHADER_MEM_STATS: a shader reached the 64 KiB page at 0x10000, in no memory window: no memory committed");
+        assert_eq!(
+            fault_line(0x1_0000, "no memory committed", 0x1a2b_3c4d, Some(0x0123_4567_89ab_cdef), 40),
+            "D3D12.X: XCL_SHADER_MEM_STATS: a shader reached the 64 KiB page at 0x10000, in no memory window: no memory committed; by GPU program 1a2b3c4d (shader 0123456789abcdef) by frame 40"
+        );
     }
 }
