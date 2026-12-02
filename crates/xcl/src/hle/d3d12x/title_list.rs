@@ -289,6 +289,14 @@ pub fn backing(list: *mut c_void) -> Option<*mut c_void> {
     unsafe { (*(list as *const usize) == vtable()).then(|| *((list as usize + F_PRIMARY) as *const *mut c_void)) }
 }
 
+/// The currently active recording PC command list segment behind a console list object (None: not one).
+pub fn active_backing(list: *mut c_void) -> Option<*mut c_void> {
+    if list.is_null() || !crate::gpu::shader::readable(list as usize, 8) {
+        return None;
+    }
+    unsafe { (*(list as *const usize) == vtable()).then(|| *((list as usize + F_BACKING) as *const *mut c_void)) }
+}
+
 /// Expand a console list object into all of its recorded PC command list segments (in exact
 /// recording order). Returns `false` if `list` is not a `title_list` wrapper.
 pub fn push_segments(list: *mut c_void, out: &mut Vec<*mut c_void>) -> bool {
@@ -1121,6 +1129,34 @@ mod tests {
             assert_eq!(release(w), 0);
             assert!(!super::super::title_textures::is_list_closed_for_test(w as usize));
             drop(Box::from_raw(fake));
+        }
+    }
+
+    #[test]
+    fn active_backing_tracks_primary_and_split_segment() {
+        #[repr(C)]
+        struct Fake {
+            vt: *const usize,
+        }
+        unsafe extern "system" fn noop_release(_this: *mut c_void) -> u32 {
+            0
+        }
+        let mut vt = vec![0usize; LIST_SLOTS];
+        vt[2] = noop_release as usize;
+        let primary = Box::into_raw(Box::new(Fake { vt: vt.as_ptr() }));
+        let seg1 = Box::into_raw(Box::new(Fake { vt: vt.as_ptr() }));
+        unsafe {
+            assert_eq!(active_backing(std::ptr::null_mut()), None);
+            assert_eq!(active_backing(primary as *mut c_void), None);
+            let w = wrap(primary as *mut c_void);
+            assert_eq!(backing(w), Some(primary as *mut c_void));
+            assert_eq!(active_backing(w), Some(primary as *mut c_void));
+            activate_segment(w, primary as *mut c_void, seg1 as *mut c_void);
+            assert_eq!(backing(w), Some(primary as *mut c_void));
+            assert_eq!(active_backing(w), Some(seg1 as *mut c_void));
+            assert_eq!(release(w), 0);
+            drop(Box::from_raw(primary));
+            drop(Box::from_raw(seg1));
         }
     }
 }

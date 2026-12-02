@@ -180,10 +180,12 @@ static COARSE_GEN: AtomicU64 = AtomicU64::new(0);
 /// the piece (1 MiB) of an address, for `Table::src_pieces`
 const SRC_PIECE_SHIFT: usize = 20;
 
-/// Whether `src` lies in a view window of unified memory: never watched (`Uma::watch_regions`),
-/// so a texture read there (`Entry::paged`) adds no block to `Table::coarse`.
+/// Whether `src` lies in a CPU-inaccessible GPU-view window of unified memory: never watched
+/// (`Uma::watch_regions`), so a texture read there (`Entry::paged`) adds no block to
+/// `Table::coarse`. Self-backed graphics reservations placed in trailing view windows
+/// (`kernelx::in_graphics_reservation`) are write-watched and remain tracked.
 fn in_view_window(src: usize) -> bool {
-    crate::gpu::uma::get().is_some_and(|u| u.is_view(src))
+    crate::gpu::uma::get().is_some_and(|u| u.is_view(src)) && !crate::hle::kernelx::in_graphics_reservation(src)
 }
 
 impl Table {
