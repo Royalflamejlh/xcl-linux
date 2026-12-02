@@ -721,6 +721,7 @@ impl Module {
             type_ids: self.type_ids.clone(),
             consts: self.consts.clone(),
             const_ids: self.const_ids.clone(),
+            small_words: self.small_words,
             funcs: self.funcs.clone(),
             func_ids: self.func_ids.clone(),
             globals: self.globals.clone(),
