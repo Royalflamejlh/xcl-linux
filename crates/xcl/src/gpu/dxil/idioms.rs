@@ -225,7 +225,7 @@ pub(super) fn uniform_reads(cfg: &Cfg) -> BTreeSet<u64> {
                     field(d, "SDST").filter(|_| mask("SSRC0") && mask("SSRC1"))
                 }
                 "S_MOV_B64" | "S_NOT_B64" => field(d, "SDST").filter(|_| mask("SSRC0")),
-                _ => mask_exchange::cmp_dst(d, mask_exchange::uses(d)).filter(|_| uniform).map(|m| m.trailing_zeros() as u64),
+                _ => mask_exchange::cmp_dst(d, mask_exchange::uses(d, &Default::default())).filter(|_| uniform).map(|m| m.trailing_zeros() as u64),
             };
             masks &= !(w | w >> 1);
             if w & EXEC != 0 {
@@ -677,7 +677,7 @@ mod tests {
                 *n.entry("v_readfirstlane of a value every lane of EXEC holds").or_default() += with_idioms(true, || uniform_reads(&cfg)).len();
                 let votes = cfg.blocks.iter().filter(|b| matches!(b.term, Term::Cond(i, ..) if cfg.insts[i].inst.name == "S_CBRANCH_EXECZ")).count();
                 *n.entry("(s_cbranch_execz)").or_default() += votes;
-                *n.entry("(s_cbranch_execz over lane work)").or_default() += with_idioms(true, || candidates(&cfg, &cfg.insts.iter().map(mask_exchange::uses).collect::<Vec<_>>())).len();
+                *n.entry("(s_cbranch_execz over lane work)").or_default() += with_idioms(true, || candidates(&cfg, &cfg.insts.iter().map(|d| mask_exchange::uses(d, &Default::default())).collect::<Vec<_>>())).len();
                 if off + others > 0 {
                     *n.entry("programs that exchange, idioms off").or_default() += 1;
                 }

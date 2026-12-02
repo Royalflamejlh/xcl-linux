@@ -558,12 +558,13 @@ fn translate_on_this_thread(
     if gfx && !crate::gpu::recomp::graphics_reductions(&cfg.insts, &leaders, o.wave64).reads.is_empty() {
         return Err("graphics whole-wave reduction needs the HLSL path".into());
     }
-    let waterfall_ssamp = super::waterfall::collapse(&mut cfg);
+    let waterfall = super::waterfall::collapse(&mut cfg);
+    let leaders: BTreeSet<u64> = cfg.blocks.iter().filter_map(|b| b.insts.first().map(|&i| cfg.insts[i].pc)).collect();
     // With LDS, a removed rendezvous can also order guest memory and larger slots
     // would cut into the guest LDS. Keep its existing exchange schedule.
     let masks = if (compute || matches!(entry, Entry::Mesh(_))) && split && !lone && std::env::var_os("XCL_X64_ALL_MASKS").is_none()
         && !cfg.insts.iter().any(real_lds_access) {
-        super::mask_exchange::plan(&cfg)
+        super::mask_exchange::plan_with_rfl(&cfg, &waterfall.rfl_per_lane)
     } else { Default::default() };
     let mut lw = Lw::new_with_slot(&cfg.insts, &leaders, o, &entry, masks.words, lone);
     if lw.mem_stats {
@@ -572,7 +573,8 @@ fn translate_on_this_thread(
     lw.whole_live.extend(masks.demand);
     lw.mask_batch_end = masks.batch_end;
     lw.uniform_reads = masks.uniform_reads;
-    lw.waterfall_ssamp = waterfall_ssamp;
+    lw.waterfall_ssamp = waterfall.ssamp_vgpr;
+    lw.waterfall_rfl_per_lane = waterfall.rfl_per_lane;
     // In non-kernel entries, constant data after the program is only reachable via `s_getpc_b64`
     // (which supplies `CODE_ADDRESS_HI`). Without `s_getpc_b64`, probing every loaded dword against
     // `xcl_rodata` is dead code (~15% IR bloat on large wave32 compute shaders).
@@ -1047,6 +1049,7 @@ impl Lw {
             spill: Default::default(),
             spill_vars: HashMap::new(),
             waterfall_ssamp: Default::default(),
+            waterfall_rfl_per_lane: Default::default(),
             pending_masks: Vec::new(),
             guard_override: None,
             mask_override: None,

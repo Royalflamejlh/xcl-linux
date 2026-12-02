@@ -2,7 +2,7 @@
 //! A half-local pair has the right bits in its own dword. Aligned moves and bitwise
 //! operations preserve that property, including at CFG joins. A scalar observer
 //! needs both words, so it forces the contributing ballots to exchange.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::cfg::{Cfg, Term};
 use crate::gpu::{rdna2::{self, Decoded, Variant}, recomp::x64_masks};
@@ -39,7 +39,7 @@ impl Uses {
     }
 }
 
-pub(super) fn uses(d: &Decoded) -> Uses {
+pub(super) fn uses(d: &Decoded, rfl_per_lane: &BTreeSet<u64>) -> Uses {
     let (mut read, regs) = x64_masks::uses(d);
     // A multiword SGPR destination can span NULL (125). write64 skips that
     // dword. Only a real SCC definition may kill demand for SCC here.
@@ -71,7 +71,7 @@ pub(super) fn uses(d: &Decoded) -> Uses {
         if o.input && o.field.and_then(field) == Some(253) { read |= SCC; }
     }
     if d.variant != Variant::Plain { read |= SCC | EXEC; }
-    if name == "V_READFIRSTLANE_B32" { read |= EXEC; }
+    if name == "V_READFIRSTLANE_B32" && !rfl_per_lane.contains(&d.pc) { read |= EXEC; }
     if name.starts_with("S_CBRANCH_VCC") { read |= VCC; }
     if name.starts_with("S_CBRANCH_EXEC") { read |= EXEC; }
     if name.starts_with("S_CBRANCH_SCC") || name.starts_with("S_CMOV")
@@ -136,8 +136,13 @@ pub(super) fn demand(cfg: &Cfg, info: &[Uses]) -> (Vec<u128>, Vec<u128>) {
     (entry, after)
 }
 
+#[cfg(test)]
 pub(super) fn plan(cfg: &Cfg) -> Plan {
-    let mut info: Vec<_> = cfg.insts.iter().map(uses).collect();
+    plan_with_rfl(cfg, &BTreeSet::new())
+}
+
+pub(super) fn plan_with_rfl(cfg: &Cfg, rfl_per_lane: &BTreeSet<u64>) -> Plan {
+    let mut info: Vec<_> = cfg.insts.iter().map(|d| uses(d, rfl_per_lane)).collect();
     let after = super::idioms::local_votes(cfg, &mut info);
     let mut p = Plan { uniform_reads: super::idioms::uniform_reads(cfg), ..Default::default() };
     for &b in &cfg.rpo {

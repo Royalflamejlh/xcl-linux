@@ -420,6 +420,7 @@ pub struct Lw {
     pub(super) spill: super::lane_spill::Plan,
     pub(super) spill_vars: HashMap<super::lane_spill::Slot, u32>,
     pub(super) waterfall_ssamp: std::collections::BTreeMap<u64, u64>,
+    pub(super) waterfall_rfl_per_lane: std::collections::BTreeSet<u64>,
     pub(super) pending_masks: Vec<(Dst, Value)>,
     /// pixel shaders: compares whose mask needs less than the per-quad form (`recomp::ps_masks`)
     pub ps_masks: std::collections::BTreeMap<u64, crate::gpu::recomp::ps_masks::Form>,

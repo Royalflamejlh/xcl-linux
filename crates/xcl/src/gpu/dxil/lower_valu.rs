@@ -1050,6 +1050,11 @@ impl Lw {
                 }
             }
             "v_readfirstlane_b32" => {
+                // Collapsed 1-dword bindless waterfall: SGPRs are already per-lane SSA values.
+                if self.waterfall_rfl_per_lane.contains(&self.pc) {
+                    self.write32(&dst, a);
+                    return Ok(());
+                }
                 let (el, eh) = self.exec_mask();
                 let t = if self.uniform_reads.contains(&d.pc) {
                     self.read_first_lane_uniform(a, el, eh)?
