@@ -94,7 +94,7 @@ impl Shader {
         if self.m.globals.iter().any(|g| !g.constant && !(split_tid.is_some() && matches!(g.name.as_str(), "xcl_xw" | "xcl_xs"))) {
             return None;
         }
-        if self.m.blocks.iter().map(Vec::len).sum::<usize>() <= limit { return None; }
+        if self.m.blocks.iter().map(|b| self.m.dispatch_block_cost(b)).sum::<usize>() <= limit { return None; }
         let mut prefix = Vec::new();
         if let Some(tid) = split_tid {
             let end = self.m.blocks[0].iter().position(|&i| Value::Inst(i) == tid)?;
@@ -295,9 +295,12 @@ impl Shader {
             Op::Call(f, args) if self.m.funcs[*f as usize].name.starts_with("dx.op.textureLoad") && uav_load(args, &self.m))) {
             self.features.remove(&Feature::TypedUavLoadAdditionalFormats);
         }
-        for def in &self.m.insts {
-            if let Op::Call(f, args) = &def.op {
-                if self.m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" {
+        for &i in self.m.blocks.iter().flatten() {
+            if let Op::Call(f, args) = &self.m.insts[i as usize].op {
+                let name = &self.m.funcs[*f as usize].name;
+                if name == super::SCALAR_HEAP_WORD {
+                    self.features.insert(Feature::ResourceHeapIndexing);
+                } else if name == "dx.op.createHandleFromHeap" {
                     self.features.insert(if self.m.const_u64(args[2]) == Some(0) {
                         Feature::ResourceHeapIndexing
                     } else { Feature::SamplerHeapIndexing });
@@ -601,9 +604,28 @@ impl Module {
         }
     }
 
+    // Budget for checked heap loads and format conversion that the driver may inline.
+    fn dispatch_block_cost(&self, block: &[u32]) -> usize {
+        let load = self.scalar_load_function(1);
+        let encode = self.format_function(super::FORMAT_ENCODER);
+        let carry = self.func_ids.get(super::CARRIED_READ_WINDOW).copied();
+        if carry.is_none() && load.is_none() && encode.is_none() { return block.len(); }
+        let mut cost = block.len();
+        for &i in block {
+            if let Op::Call(f, _) = self.insts[i as usize].op {
+                if Some(f) == load || Some(f) == encode || Some(f) == carry {
+                    if let Some(body) = &self.funcs[f as usize].helper_body {
+                        cost += body.instructions.len();
+                    }
+                }
+            }
+        }
+        cost
+    }
+
     pub(crate) fn dispatch_plan(&self, limit: usize) -> Option<Plan> {
         let (order, _) = self.block_layout();
-        let count = |b: usize| self.blocks[b].len();
+        let count = |b: usize| self.dispatch_block_cost(&self.blocks[b]);
         if limit == 0 || order.iter().copied().map(count).sum::<usize>() <= limit {
             return None;
         }
@@ -742,6 +764,24 @@ mod tests {
         },
         recomp::{runner, CsInterface},
     };
+
+    #[test]
+    fn piece_budget_counts_each_shared_scalar_load_body() {
+        let mut m = super::Module::new();
+        let word = m.i32();
+        let entry = m.current_block();
+        let helper = m.new_block();
+        m.set_block(helper);
+        let args: [_; 5] = std::array::from_fn(|_| m.phi(word));
+        let sum = m.bin(BinOp::Add, args[0], args[1]);
+        let result = m.bin(BinOp::And, sum, args[2]);
+        let f = m.finish_scalar_load_function(entry, 1, result);
+        let zero = m.i32c(0);
+        m.call(f, &[zero; 5]);
+        m.call(f, &[zero; 5]);
+        let block = m.block_insts(entry);
+        assert_eq!(m.dispatch_block_cost(block), block.len() + 4);
+    }
 
     #[test]
     fn optimized_piece_prunes_only_unreferenced_static_bindings() {

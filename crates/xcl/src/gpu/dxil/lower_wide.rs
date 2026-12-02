@@ -706,8 +706,8 @@ impl Lw {
 
     /// `f32_to_f16_rm(f, 0)`: binary32 → binary16, round to nearest even (software).
     pub fn f32_to_f16_rne(&mut self, f: Value) -> Value {
-        let z = self.c(0);
-        self.f32_to_f16_rm(f, z)
+        let bits = self.bits(f);
+        self.s.m.half_rne(bits)
     }
 
     /// `f32_to_f16_rm`: binary32 → binary16 under MODE[3:2] `rm` (0 RNE, 1 +inf, 2 -inf, 3 RTZ).

@@ -868,7 +868,7 @@ impl Lw {
 
     /// Each live lane contributes four predicate bits for its quad, including helper
     /// lanes. OR contributions into that quad's nibble of the hardware ballot word.
-    pub fn ballot_ps_quad(&mut self, q: Value) -> (Value, Value) {
+    pub fn ballot_ps_quad(&mut self, q: Value, mask: Option<Value>) -> (Value, Value) {
         use super::ops::WaveBit;
         let z = self.c(0);
         if self.s.m.const_u64(q) == Some(0) {
@@ -876,6 +876,7 @@ impl Lw {
         }
         let shift = self.andc(self.lane, 28);
         let bits = self.bin(BinOp::Shl, q, shift);
+        let bits = if let Some(mask) = mask { self.and(bits, mask) } else { bits };
         let upper = if self.wave64 {
             self.upper
         } else if let Some(upper) = self.gfx_half {
@@ -908,7 +909,7 @@ impl Lw {
         let q0 = self.or(own, qx);
         let q1 = self.or(qy, qd);
         let q = self.or(q0, q1);
-        let (lo, hi) = self.ballot_ps_quad(q);
+        let (lo, hi) = self.ballot_ps_quad(q, None);
         self.note_own_bit(lo, hi, cond);
         (lo, hi)
     }
@@ -1141,6 +1142,21 @@ mod ps_ballot_tests {
             // compare predicate (`quadOp`), avoiding AMD RDNA2/3/4 amdxc64 PSO crashes.
             assert!(dis.contains("dx.op.quadReadLaneAt.i32"), "wave64 {wave64}: PS VOPC must quad-read VGPR operands via quadReadLaneAt:\n{dis}");
             assert!(!dis.contains("dx.op.quadOp"), "wave64 {wave64}: PS VOPC must not emit quadOp on compare results (#134):\n{dis}");
+
+            let defs: std::collections::HashMap<_, _> =
+                dis.lines().filter_map(|line| line.trim().split_once(" = ")).collect();
+            let positioned_mask = |value: &str| {
+                defs.get(value).and_then(|op| op.strip_prefix("and i32 ")).is_some_and(|args| {
+                    args.split(", ").any(|v| defs.get(v).is_some_and(|op| op.starts_with("shl i32 ")))
+                })
+            };
+            let masked_vote = defs.values().filter_map(|op| op.strip_prefix("call i32 @dx.op.waveActiveBit.i32(i32 120, i32 ")).any(|args| {
+                let value = args.split(',').next().unwrap();
+                positioned_mask(value) || defs.get(value).and_then(|op| op.strip_prefix("select i1 ")).is_some_and(|sel| {
+                    sel.split(", i32 ").skip(1).any(positioned_mask)
+                })
+            });
+            assert!(masked_vote, "wave64 {wave64}: the wave vote must receive the positioned quad masked by EXEC");
 
             // Standalone VOPC with no DPP / readfirstlane (so `rla` is never called), whose
             // mask only `v_cndmask` reads: the lane's own bit (`recomp::ps_masks`), no quad ops.

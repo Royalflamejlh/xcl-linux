@@ -558,6 +558,7 @@ impl Shader {
     }
 
     pub(super) fn finish_optimized(mut self, numthreads: [u32; 3], wave_size: Option<u32>) -> Result<Vec<u8>, String> {
+        self.m.outline_compute_fmad();
         self.infer_type_features();
         let (flags, sfi0) = self.feature_flags();
 
@@ -642,6 +643,7 @@ impl Shader {
         for b in 0..self.m.block_count() {
             for &inst in self.m.block_insts(Block(b as u32)) {
                 let InstInfo::Call(name, args) = self.m.inst_info(inst) else { continue };
+                if name == super::module::FMAD_WORDS { return true; }
                 if name.starts_with("dx.op.tertiary.")
                     && args.first().and_then(|&v| self.m.const_u64(v)) == Some(46)
                 {

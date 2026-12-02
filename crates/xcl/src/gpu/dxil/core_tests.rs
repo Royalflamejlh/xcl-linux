@@ -860,6 +860,21 @@ fn gpu_direct_image_store_d16_sint_sign_extends() {
     assert!(t[4..].iter().all(|&v| v == 0), "only texel (0, 0) is written");
 }
 
+#[test]
+fn default_half_conversion_rounds_subnormal_units_with_one_add() {
+    let code = prog(&[
+        ("V_CVT_F16_F32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 256)], None),
+        ("V_CVT_F16_F32", "ENC_VOP1", &[("VDST", 11), ("SRC0", 257)], None),
+    ]);
+    let options = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let dxil = translate(&code, options).unwrap();
+    super::validate::validate(&dxil).unwrap();
+    let dis = super::validate::disassemble(&dxil).unwrap();
+    assert_eq!(dis.matches("call i32 @xcl.f16.rne(").count(), 2);
+    assert_eq!(dis.matches("define internal i32 @xcl.f16.rne(").count(), 1);
+    assert_eq!(dis.lines().filter(|line| line.contains(" = fadd float ") && line.ends_with(", 5.000000e-01")).count(), 1);
+    assert!(!dis.contains("legacyF32ToF16"));
+}
 /// Without a program-set `MODE[3:2]`, `v_cvt_f16_f32`, `v_mul_f16` and `v_pk_mul_f16`
 /// must round to nearest-even (matching RDNA2 and the HLSL path) rather than using
 /// `dx.op.legacyF32ToF16` (which rounds toward zero / flushes below the smallest f16 denormal).

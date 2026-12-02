@@ -142,12 +142,17 @@ impl Lw {
             return;
         }
         let base = self.uma_base();
-        let mut w = self.sub(hi, base);
-        if !write {
-            let z = self.cmpc(Pred::Eq, hi, 0);
-            let zero = self.c(0);
-            w = self.sel(z, zero, w);
-        }
+        let w = if write {
+            self.sub(hi, base)
+        } else {
+            let carried = if self.heap_flat { self.s.m.carried_read_window(hi, base) } else { None };
+            carried.unwrap_or_else(|| {
+                let distance = self.sub(hi, base);
+                let is_zero = self.cmpc(Pred::Eq, hi, 0);
+                let zero = self.c(0);
+                self.sel(is_zero, zero, distance)
+            })
+        };
         self.flat_read_high = (self.heap_flat && !write).then_some((w, hi));
         self.wr(VAR_WIN, w);
     }

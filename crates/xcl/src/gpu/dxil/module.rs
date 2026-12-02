@@ -71,6 +71,33 @@ struct FuncDecl {
     ty: Ty,
     attrs: FnAttrs,
     defined: bool,
+    helper_body: Option<Box<HelperBody>>,
+}
+
+pub(super) const FMAD_WORDS: &str = "xcl.fmad.words";
+pub(super) const FORMAT_ENCODER: &str = "xcl.fmt.encode";
+const CARRIED_READ_WINDOW: &str = "xcl.read.carry";
+pub(super) const RAW_HEAP_QUAD: &str = "xcl.raw.word4";
+const SCALAR_HEAP_WORD: &str = "xcl.sbuf.word";
+const SCALAR_HEAP_PAIR: &str = "xcl.sbuf.word2";
+const SCALAR_HEAP_QUAD: &str = "xcl.sbuf.word4";
+
+fn scalar_load_name(width: u32) -> &'static str {
+    match width {
+        1 => SCALAR_HEAP_WORD,
+        2 => SCALAR_HEAP_PAIR,
+        4 => SCALAR_HEAP_QUAD,
+        _ => unreachable!("unsupported shared load width"),
+    }
+}
+/// An internal function with instructions in block order and a final value return.
+/// Its SSA numbers count arguments first, then non-void instructions.
+#[derive(Clone)]
+struct HelperBody {
+    blocks: usize,
+    args: u32,
+    instructions: Vec<InstDef>,
+    result: Value,
 }
 
 /// Function attribute sets DXIL intrinsics use.
@@ -205,6 +232,8 @@ enum Op {
     Call(u32, Vec<Value>),
     Phi(Vec<(Value, Block)>),
     Load(Value, u32),
+    /// Load a private output slot immediately after the call that wrote it.
+    CallOutput { ptr: Value, call: Value },
     Store(Value, Value, u32),
     Gep(Value, Vec<Value>),
     AtomicRmw(RmwOp, Value, Value),
@@ -218,6 +247,7 @@ enum Op {
     Unreachable,
 }
 
+#[derive(Clone)]
 struct InstDef {
     op: Op,
     ty: Ty,
@@ -535,7 +565,7 @@ impl Module {
             return f;
         }
         let f = self.funcs.len() as u32;
-        self.funcs.push(FuncDecl { name: name.to_string(), ty, attrs, defined: false });
+        self.funcs.push(FuncDecl { name: name.to_string(), ty, attrs, defined: false, helper_body: None });
         self.func_ids.insert(name.to_string(), f);
         f
     }
@@ -584,6 +614,278 @@ impl Module {
         }
         self.funcs[f as usize].defined = true;
         f
+    }
+
+    pub(super) fn scalar_load_function(&self, width: u32) -> Option<u32> {
+        self.func_ids.get(scalar_load_name(width)).copied()
+    }
+
+    /// Move the newly lowered straight-line load into an internal function. Its
+    /// leading placeholders become arguments. All output stores follow the value definitions.
+    pub(super) fn finish_scalar_load_function(&mut self, caller: Block, width: u32, result: Value) -> u32 {
+        self.finish_heap_load(caller, scalar_load_name(width), 5, width, result)
+    }
+
+    pub(super) fn heap_quad_function(&self) -> Option<u32> {
+        self.func_ids.get(RAW_HEAP_QUAD).copied()
+    }
+
+    pub(super) fn finish_heap_load(&mut self, caller: Block, name: &str, inputs: usize, width: u32, result: Value) -> u32 {
+        let args = inputs + width as usize - 1;
+        let word = self.i32();
+        let mut params = [word; 8];
+        let attrs = if width == 1 {
+            FnAttrs::ReadOnly
+        } else {
+            params[inputs..args].fill(self.ptr(word, 0));
+            FnAttrs::NoUnwind
+        };
+        self.finish_word_helper(caller, name, &params[..args], attrs, result)
+    }
+
+    pub(super) fn format_function(&self, name: &str) -> Option<u32> {
+        self.func_ids.get(name).copied()
+    }
+
+    pub(super) fn finish_format_function(&mut self, caller: Block, name: &str, result: Value) -> u32 {
+        let word = self.i32();
+        self.finish_word_helper(caller, name, &[word; 3], FnAttrs::ReadNone, result)
+    }
+
+    fn finish_word_helper(&mut self, caller: Block, name: &str, params: &[Ty], attrs: FnAttrs, result: Value) -> u32 {
+        let word = self.i32();
+        let args = params.len();
+        let ids = self.blocks.pop().expect("helper block");
+        self.preserve_block_boundary.pop();
+        let base = ids[0];
+        debug_assert!(ids.iter().copied().eq(base..self.insts.len() as u32));
+        let mut instructions = self.insts.split_off(base as usize + args);
+        self.insts.truncate(base as usize);
+        self.def_block.truncate(base as usize);
+        let local = |v| match v {
+            Value::Inst(i) => Value::Inst(i.checked_sub(base).expect("operand from outside helper")),
+            v => v,
+        };
+        for inst in &mut instructions {
+            inst.op.map_operands(local);
+        }
+        self.set_block(caller);
+        let ty = self.func_ty(word, params);
+        let f = self.declare(name, ty, attrs);
+        self.funcs[f as usize].helper_body = Some(Box::new(HelperBody {
+            blocks: 1, args: args as u32, instructions, result: local(result),
+        }));
+        f
+    }
+
+    fn word_fmad_function(&mut self) -> u32 {
+        if let Some(&f) = self.func_ids.get(FMAD_WORDS) { return f; }
+        let word = self.i32();
+        let float = self.f32();
+        let op = self.i32c(super::ops::Tertiary::FMad as u32);
+        let sig = self.func_ty(float, &[word, float, float, float]);
+        let mad = self.declare("dx.op.tertiary.f32", sig, FnAttrs::ReadNone);
+        let ty = self.func_ty(word, &[word, word, word]);
+        let f = self.declare(FMAD_WORDS, ty, FnAttrs::ReadNone);
+        let mut instructions = Vec::with_capacity(5);
+        let mut emit = |ty, op| {
+            let result = Value::Inst(3 + instructions.len() as u32);
+            instructions.push(InstDef { op, ty });
+            result
+        };
+        let [x, y, z] = [0, 1, 2].map(|i| emit(float, Op::Cast(CastOp::BitCast, Value::Inst(i), float)));
+        let mad = emit(float, Op::Call(mad, vec![op, x, y, z]));
+        let result = emit(word, Op::Cast(CastOp::BitCast, mad, word));
+        self.funcs[f as usize].helper_body = Some(Box::new(HelperBody { blocks: 1, args: 3, instructions, result }));
+        f
+    }
+
+    pub(super) fn word_fmad(&mut self, a: Value, b: Value, c: Value) -> Value {
+        let word = self.i32();
+        let float = self.f32();
+        let f = self.word_fmad_function();
+        let words = [a, b, c].map(|v| {
+            if let Value::Inst(i) = v {
+                if let Op::Cast(CastOp::BitCast, bits, _) = self.insts[i as usize].op {
+                    if self.value_ty(bits) == word { return bits; }
+                }
+            }
+            self.bitcast(v, word)
+        });
+        let result = self.call(f, &words);
+        self.bitcast(result, float)
+    }
+
+    /// Dispatch planning sees the full operation costs. Once the pieces are fixed,
+    /// outline word-to-word sites whose floating-point result has no other user.
+    pub(super) fn outline_compute_fmad(&mut self) {
+        // Amortize the declaration and the five-instruction body.
+        const MIN_SITES: usize = 4;
+        let Some(&mad) = self.func_ids.get("dx.op.tertiary.f32") else { return };
+        let word = self.i32();
+        let mut sites = Vec::new();
+        for &id in self.blocks.iter().flatten() {
+            let Op::Cast(CastOp::BitCast, Value::Inst(call), ty) = self.insts[id as usize].op else { continue };
+            if ty != word { continue; }
+            let Op::Call(f, args) = &self.insts[call as usize].op else { continue };
+            if *f != mad { continue; }
+            let &[opcode, a, b, c] = args.as_slice() else { continue };
+            if self.const_u64(opcode) != Some(super::ops::Tertiary::FMad as u64) { continue; }
+            let inputs = [a, b, c].map(|arg| match arg {
+                Value::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(CastOp::BitCast, v, _) if self.value_ty(v) == word => Some(v),
+                    _ => None,
+                },
+                Value::Const(i) if matches!(self.consts[i as usize], ConstDef::Float(..) | ConstDef::Null(_)) => Some(arg),
+                _ => None,
+            });
+            if let [Some(x), Some(y), Some(z)] = inputs {
+                sites.push((id, call, [a, b, c], [x, y, z]));
+            }
+        }
+        if sites.len() < MIN_SITES { return; }
+        let mut uses = vec![0usize; self.insts.len()];
+        let mut count = |v| { if let Value::Inst(i) = v { uses[i as usize] += 1; } };
+        for &id in self.blocks.iter().flatten() {
+            self.insts[id as usize].op.for_each_operand(&mut count);
+        }
+        for md in &self.md {
+            if let MdDef::Val(_, v) = md { count(*v); }
+        }
+        sites.retain(|&(_, call, _, _)| uses[call as usize] == 1);
+        if sites.len() < MIN_SITES { return; }
+        let helper = self.word_fmad_function();
+        let mut remove = vec![false; self.insts.len()];
+        for (id, call, args, words) in sites {
+            let words = words.map(|v| match v {
+                Value::Const(i) => match self.consts[i as usize] {
+                    ConstDef::Float(_, bits) => self.i32c(bits as u32),
+                    ConstDef::Null(_) => self.i32c(0),
+                    _ => v,
+                },
+                _ => v,
+            });
+            self.insts[id as usize].op = Op::Call(helper, words.to_vec());
+            remove[call as usize] = true;
+            for arg in args {
+                if let Value::Inst(i) = arg {
+                    uses[i as usize] -= 1;
+                    remove[i as usize] = uses[i as usize] == 0;
+                }
+            }
+        }
+        for block in &mut self.blocks { block.retain(|&i| !remove[i as usize]); }
+    }
+
+    /// Fold the low-word carry and the flat read's high-zero remapping into one call.
+    pub(super) fn carried_read_window(&mut self, hi: Value, base: Value) -> Option<Value> {
+        let Value::Inst(sum) = hi else { return None };
+        let Op::Bin(BinOp::Add, a, b, 0) = self.insts[sum as usize].op else { return None };
+        let word = self.i32();
+        for (start, ext) in [(a, b), (b, a)] {
+            let Value::Inst(ext) = ext else { continue };
+            let Op::Cast(CastOp::ZExt, Value::Inst(carry), _) = self.insts[ext as usize].op else { continue };
+            let Op::Cmp(Pred::ULt, low, prior) = self.insts[carry as usize].op else { continue };
+            if self.value_ty(low) != word { continue; }
+            let f = if let Some(&f) = self.func_ids.get(CARRIED_READ_WINDOW) {
+                f
+            } else {
+                let caller = self.current_block();
+                let body = self.new_block();
+                self.set_block(body);
+                let [low, prior, start, base] = std::array::from_fn(|_| self.phi(word));
+                let carry = self.cmp(Pred::ULt, low, prior);
+                let carry = self.cast(CastOp::ZExt, carry, word);
+                let high = self.bin(BinOp::Add, start, carry);
+                let distance = self.bin(BinOp::Sub, high, base);
+                let zero = self.i32c(0);
+                let is_zero = self.cmp(Pred::Eq, high, zero);
+                let result = self.select(is_zero, zero, distance);
+                self.finish_word_helper(caller, CARRIED_READ_WINDOW, &[word; 4], FnAttrs::ReadNone, result)
+            };
+            return Some(self.call(f, &[low, prior, start, base]));
+        }
+        None
+    }
+
+    pub(super) fn legacy_product(&mut self, a: Value, b: Value) -> Value {
+        const NAME: &str = "xcl.mul.legacy";
+        let word = self.i32();
+        let float = self.f32();
+        let f = if let Some(&f) = self.func_ids.get(NAME) {
+            f
+        } else {
+            let bit = self.i1();
+            let zero = self.f32c(0);
+            let ty = self.func_ty(word, &[word, word]);
+            let f = self.declare(NAME, ty, FnAttrs::ReadNone);
+            let mut instructions = Vec::new();
+            let mut emit = |ty, op| {
+                let result = Value::Inst(2 + instructions.len() as u32);
+                instructions.push(InstDef { op, ty });
+                result
+            };
+            let x = emit(float, Op::Cast(CastOp::BitCast, Value::Inst(0), float));
+            let y = emit(float, Op::Cast(CastOp::BitCast, Value::Inst(1), float));
+            let x_zero = emit(bit, Op::Cmp(Pred::FOEq, x, zero));
+            let y_zero = emit(bit, Op::Cmp(Pred::FOEq, y, zero));
+            let either = emit(bit, Op::Bin(BinOp::Or, x_zero, y_zero, 0));
+            let product = emit(float, Op::Bin(BinOp::Mul, x, y, 0));
+            let selected = emit(float, Op::Select(either, zero, product));
+            let result = emit(word, Op::Cast(CastOp::BitCast, selected, word));
+            self.funcs[f as usize].helper_body = Some(Box::new(HelperBody { blocks: 1, args: 2, instructions, result }));
+            f
+        };
+        let a = self.bitcast(a, word);
+        let b = self.bitcast(b, word);
+        let result = self.call(f, &[a, b]);
+        self.bitcast(result, float)
+    }
+
+    pub(super) fn half_rne(&mut self, bits: Value) -> Value {
+        const NAME: &str = "xcl.f16.rne";
+        let function = if let Some(&id) = self.func_ids.get(NAME) {
+            id
+        } else {
+            let word = self.i32();
+            let float = self.f32();
+            let bit = self.i1();
+            let ty = self.func_ty(word, &[word]);
+            let id = self.declare(NAME, ty, FnAttrs::ReadNone);
+            let x = Value::Inst(0);
+            let mut instructions = Vec::new();
+            let mut emit = |ty, op| {
+                let result = Value::Inst(1 + instructions.len() as u32);
+                instructions.push(InstDef { op, ty });
+                result
+            };
+            let ax = emit(word, Op::Bin(BinOp::And, x, self.i32c(0x7fff_ffff), 0));
+            let sign = emit(word, Op::Bin(BinOp::LShr, x, self.i32c(16), 0));
+            let sign = emit(word, Op::Bin(BinOp::And, sign, self.i32c(0x8000), 0));
+            // Adding 0.5 rounds subnormal significands at binary16 spacing.
+            let magnitude = emit(float, Op::Cast(CastOp::BitCast, ax, float));
+            let biased = emit(float, Op::Bin(BinOp::Add, magnitude, self.f32c(0.5f32.to_bits()), 0));
+            let biased = emit(word, Op::Cast(CastOp::BitCast, biased, word));
+            let subnormal = emit(word, Op::Bin(BinOp::Add, biased, self.i32c(0u32.wrapping_sub(0x3f00_0000)), 0));
+            // Add half an ulp minus one, plus the retained low bit for ties.
+            let retained = emit(word, Op::Bin(BinOp::LShr, ax, self.i32c(13), 0));
+            let odd = emit(word, Op::Bin(BinOp::And, retained, self.i32c(1), 0));
+            let rounded = emit(word, Op::Bin(BinOp::Add, ax, self.i32c(0xc800_0fff), 0));
+            let rounded = emit(word, Op::Bin(BinOp::Add, rounded, odd, 0));
+            let normal = emit(word, Op::Bin(BinOp::LShr, rounded, self.i32c(13), 0));
+            let small = emit(bit, Op::Cmp(Pred::ULt, ax, self.i32c(0x3880_0000)));
+            let finite = emit(word, Op::Select(small, subnormal, normal));
+            let nan = emit(bit, Op::Cmp(Pred::UGt, ax, self.i32c(0x7f80_0000)));
+            let payload = emit(word, Op::Bin(BinOp::And, retained, self.i32c(0x01ff), 0));
+            let quiet_nan = emit(word, Op::Bin(BinOp::Or, payload, self.i32c(0x7e00), 0));
+            let overflow = emit(word, Op::Select(nan, quiet_nan, self.i32c(0x7c00)));
+            let large = emit(bit, Op::Cmp(Pred::UGe, ax, self.i32c(0x4780_0000)));
+            let magnitude = emit(word, Op::Select(large, overflow, finite));
+            let result = emit(word, Op::Bin(BinOp::Or, sign, magnitude, 0));
+            self.funcs[id as usize].helper_body = Some(Box::new(HelperBody { blocks: 1, args: 1, instructions, result }));
+            id
+        };
+        self.call(function, &[bits])
     }
 
     pub fn func_value(&self, f: u32) -> Value {
@@ -812,6 +1114,10 @@ impl Module {
         let (t, _) = self.pointee(pt);
         self.push(Op::Load(ptr, align), t)
     }
+    pub(super) fn scalar_call_output(&mut self, ptr: Value, call: Value) -> Value {
+        let word = self.i32();
+        self.push(Op::CallOutput { ptr, call }, word)
+    }
     pub fn store(&mut self, ptr: Value, v: Value, align: u32) {
         let t = self.void();
         self.push(Op::Store(ptr, v, align), t);
@@ -1036,7 +1342,13 @@ impl Module {
             }
             max_inst_id = max_inst_id.max(next);
         }
-        let max_blocks = order.len();
+        let mut max_blocks = order.len();
+        for (f, &used) in self.funcs.iter().zip(&fused) {
+            if let (true, Some(body)) = (used, &f.helper_body) {
+                max_blocks = max_blocks.max(body.blocks);
+                max_inst_id = max_inst_id.max(inst_base + u64::from(body.args) + body.instructions.len() as u64);
+            }
+        }
         let abs = |v: Value| -> u64 {
             match v {
                 Value::Global(g) => gmap[g as usize].expect("use of a dropped global"),
@@ -1114,7 +1426,9 @@ impl Module {
         for f in self.funcs.iter().enumerate().filter(|(i, _)| fused[*i]).map(|x| x.1) {
             // [type, cc, isproto, linkage, paramattr, align, section, visibility,
             //  gc, unnamed_addr, prologue, dllstorage, comdat, prefix, personality]
-            w.emit_abbrev(function, &function_ab, &[ty_id(f.ty), (!f.defined) as u64, LINKAGE_EXTERNAL, f.attrs.index()]);
+            let proto = !f.defined && f.helper_body.is_none();
+            let linkage = if f.helper_body.is_some() { LINKAGE_INTERNAL } else { LINKAGE_EXTERNAL };
+            w.emit_abbrev(function, &function_ab, &[ty_id(f.ty), proto as u64, linkage, f.attrs.index()]);
         }
 
         // Module-level constants.
@@ -1252,23 +1566,53 @@ impl Module {
         }
         w.end_block();
 
-        // The entry's body (abbrev width 4 -> 12 user abbreviations for hot DXIL opcodes).
+        // BLOCKINFO lets the entry and its helpers use one set of abbreviations.
         let val_rel_w = bit_width_u64(max_inst_id);
         let bb_w = bit_width(max_blocks);
+        let has_helpers = self.funcs.iter().zip(&fused).any(|(f, &used)| used && f.helper_body.is_some());
+        let shared = has_helpers.then(|| {
+            w.enter_block_with_width(BLOCK_BLOCKINFO, 4);
+            w.record(BLOCKINFO_CODE_SETBID, &[BLOCK_FUNCTION as u64]);
+            let ab = FuncAbbrevs::define(&mut w, ty_w, val_rel_w, bb_w);
+            w.end_block();
+            ab
+        });
         w.enter_block_with_width(BLOCK_FUNCTION, 4);
-        let ab = FuncAbbrevs::define(&mut w, ty_w, val_rel_w, bb_w);
+        let ab = shared.unwrap_or_else(|| FuncAbbrevs::define(&mut w, ty_w, val_rel_w, bb_w));
         w.record(FUNC_CODE_DECLAREBLOCKS, &[order.len() as u64]);
         let mut inst_id = inst_base;
         for &b in &order {
             for k in 0..self.blocks[b].len() {
                 let i = self.blocks[b][k] as usize;
-                self.write_inst(&mut w, &ab, i, inst_id, &abs, tmap, &pos, &mut operands);
+                self.write_inst(&mut w, &ab, &self.insts[i], inst_id, &abs, tmap, &pos, &mut operands);
                 if !self.is_void(self.insts[i].ty) {
                     inst_id += 1;
                 }
             }
         }
         w.end_block();
+
+        // The entry is declared when the Shader is created, before any helper.
+        for (f, used) in self.funcs.iter().zip(&fused) {
+            if let (true, Some(body)) = (used, &f.helper_body) {
+                let local_abs = |v| match v {
+                    Value::Inst(i) => inst_base + u64::from(i),
+                    v => abs(v),
+                };
+                w.enter_block_with_width(BLOCK_FUNCTION, 4);
+                let pos: Vec<_> = (0..body.blocks as u32).map(Some).collect();
+                w.record(FUNC_CODE_DECLAREBLOCKS, &[body.blocks as u64]);
+                let mut next = inst_base + u64::from(body.args);
+                for inst in &body.instructions {
+                    self.write_inst(&mut w, &ab, inst, next, &local_abs, tmap, &pos, &mut operands);
+                    if !self.is_void(inst.ty) {
+                        next += 1;
+                    }
+                }
+                w.record(FUNC_CODE_INST_RET, &[next - local_abs(body.result)]);
+                w.end_block();
+            }
+        }
 
         w.end_block(); // module
         w.finish()
@@ -1286,7 +1630,7 @@ impl Module {
         let mut work = Vec::new();
         let mark = |v: Value, g: &mut [bool], f: &mut [bool], c: &mut [bool], w: &mut Vec<Value>| match v {
             Value::Global(i) if !g[i as usize] => { g[i as usize] = true; w.push(v); }
-            Value::Func(i) => f[i as usize] = true,
+            Value::Func(i) if !f[i as usize] => { f[i as usize] = true; w.push(v); }
             Value::Const(i) if !c[i as usize] => { c[i as usize] = true; w.push(v); }
             _ => {}
         };
@@ -1311,6 +1655,15 @@ impl Module {
         }
         while let Some(v) = work.pop() {
             match v {
+                Value::Func(f) => if let Some(body) = &self.funcs[f as usize].helper_body {
+                    for inst in &body.instructions {
+                        if let Op::Call(callee, _) = &inst.op {
+                            mark(Value::Func(*callee), &mut gused, &mut fused, &mut cused, &mut work);
+                        }
+                        inst.op.for_each_operand(|v| mark(v, &mut gused, &mut fused, &mut cused, &mut work));
+                    }
+                    mark(body.result, &mut gused, &mut fused, &mut cused, &mut work);
+                },
                 Value::Global(g) => if let Some(init) = self.globals[g as usize].init {
                     mark(init, &mut gused, &mut fused, &mut cused, &mut work);
                 },
@@ -1359,26 +1712,33 @@ impl Module {
                 tused[t.0 as usize] = true;
             }
         }
-        let mark_inst = |inst: &InstDef, tused: &mut [bool]| match &inst.op {
+        let mark_inst = |inst: &InstDef, is_entry: bool, tused: &mut [bool]| match &inst.op {
             Op::Cast(_, _, t) => tused[t.0 as usize] = true,
-            Op::Phi(_) | Op::Load(..) => tused[inst.ty.0 as usize] = true,
-            Op::Gep(p, _) => {
+            Op::Phi(_) | Op::Load(..) | Op::CallOutput { .. } => tused[inst.ty.0 as usize] = true,
+            Op::Gep(p, _) if is_entry => {
                 let pt = self.value_ty(*p);
                 let (src, _) = self.pointee_of(pt).unwrap_or((pt, 0));
                 tused[src.0 as usize] = true;
             }
-            Op::Alloca(t, n, _) => {
+            Op::Alloca(t, n, _) if is_entry => {
                 tused[t.0 as usize] = true;
                 tused[self.value_ty(*n).0 as usize] = true;
             }
-            Op::Switch(v, _, _) => {
+            Op::Switch(v, _, _) if is_entry => {
                 tused[self.value_ty(*v).0 as usize] = true;
             }
             _ => {}
         };
         for &b in order {
             for &i in &self.blocks[b] {
-                mark_inst(&self.insts[i as usize], &mut tused);
+                mark_inst(&self.insts[i as usize], true, &mut tused);
+            }
+        }
+        for (f, &u) in self.funcs.iter().zip(fused) {
+            if let (true, Some(body)) = (u, &f.helper_body) {
+                for inst in &body.instructions {
+                    mark_inst(inst, false, &mut tused);
+                }
             }
         }
         for i in (0..self.types.len()).rev() {
@@ -1544,7 +1904,7 @@ impl Module {
         };
         for inst in &mut self.insts {
             match &mut inst.op {
-                Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b, _) | Op::AtomicRmw(_, a, b) => {
+                Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b, _) | Op::AtomicRmw(_, a, b) | Op::CallOutput { ptr: a, call: b } => {
                     r(a);
                     r(b)
                 }
@@ -1578,7 +1938,7 @@ impl Module {
         &self,
         w: &mut BitWriter,
         ab: &FuncAbbrevs,
-        i: usize,
+        inst: &InstDef,
         inst_id: u64,
         abs: &dyn Fn(Value) -> u64,
         tmap: &[Option<u64>],
@@ -1603,7 +1963,7 @@ impl Module {
             }
         };
         ops.clear();
-        match &self.insts[i].op {
+        match &inst.op {
             Op::Bin(op, a, b, flags) => {
                 if *flags == 0 {
                     w.emit_abbrev(ab.binop, ABBREV_BINOP, &[rel(*a), rel(*b), *op as u64]);
@@ -1623,7 +1983,7 @@ impl Module {
                 w.emit_abbrev(ab.call, &ab.call_ops, ops);
             }
             Op::Phi(inc) => {
-                ops.push(tid(self.insts[i].ty));
+                ops.push(tid(inst.ty));
                 // incoming edges from unreachable (unwritten) blocks are dropped
                 for &(v, b) in inc.iter().filter(|(_, b)| pos.get(b.0 as usize).copied().flatten().is_some()) {
                     ops.push(signed(inst_id as i64 - abs(v) as i64));
@@ -1631,12 +1991,13 @@ impl Module {
                 }
                 w.emit_abbrev(ab.phi, &ab.phi_ops, ops);
             }
+            Op::CallOutput { ptr, .. } => w.emit_abbrev(ab.load, &ab.load_ops, &[rel(*ptr), tid(inst.ty)]),
             Op::Load(p, align) => {
                 let a = if *align == 0 { 0 } else { align.trailing_zeros() as u64 + 1 };
                 if a == 3 {
-                    w.emit_abbrev(ab.load, &ab.load_ops, &[rel(*p), tid(self.insts[i].ty)]);
+                    w.emit_abbrev(ab.load, &ab.load_ops, &[rel(*p), tid(inst.ty)]);
                 } else {
-                    w.record(FUNC_CODE_INST_LOAD, &[rel(*p), tid(self.insts[i].ty), a, 0]);
+                    w.record(FUNC_CODE_INST_LOAD, &[rel(*p), tid(inst.ty), a, 0]);
                 }
             }
             Op::Store(p, v, align) => {
@@ -1702,6 +2063,8 @@ impl Module {
 }
 
 // LLVMBitCodes.h (3.7)
+const BLOCK_BLOCKINFO: u32 = 0;
+const BLOCKINFO_CODE_SETBID: u32 = 1;
 const BLOCK_MODULE: u32 = 8;
 const BLOCK_PARAMATTR: u32 = 9;
 const BLOCK_PARAMATTR_GROUP: u32 = 10;
@@ -1895,6 +2258,7 @@ impl Module {
             Op::Call(f, args) => InstInfo::Call(&self.funcs[*f as usize].name, args),
             Op::Phi(list) => InstInfo::Phi(list),
             Op::Load(p, _) => InstInfo::Load(*p),
+            Op::CallOutput { ptr, call } => InstInfo::Other(vec![*ptr, *call]),
             Op::Store(p, v, _) => InstInfo::Store(*p, *v),
             Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) => InstInfo::Other(vec![*a, *b]),
             Op::Cast(_, v, _) | Op::Extract(v, _) => InstInfo::Other(vec![*v]),
@@ -1975,7 +2339,9 @@ impl Module {
             match &d.op {
                 Op::Call(f, args) => {
                     let name = self.funcs[*f as usize].name.as_str();
-                    if name == "dx.op.createHandleFromHeap" && args.len() >= 3 {
+                    if matches!(name, SCALAR_HEAP_WORD | SCALAR_HEAP_PAIR | SCALAR_HEAP_QUAD | RAW_HEAP_QUAD) {
+                        has_res_heap = true;
+                    } else if name == "dx.op.createHandleFromHeap" && args.len() >= 3 {
                         if self.const_u64(args[2]) == Some(0) {
                             has_res_heap = true;
                         } else {
@@ -2379,6 +2745,125 @@ mod tests {
             .map(|r| String::from_utf8(r.iter().map(|&x| x as u8).collect()).unwrap())
             .collect();
         assert_eq!(md_names, ["dx.entryPoints"]);
+    }
+
+    #[test]
+    fn helper_and_entry_inherit_function_abbreviations() {
+        let mut m = Module::new();
+        m.define_entry("main");
+        let a = m.f32c(1.5f32.to_bits());
+        m.legacy_product(a, a);
+        m.ret();
+        let bc = m.try_to_bitcode(shader::TRIPLE, shader::DATALAYOUT).unwrap();
+        let root = super::super::bitreader_tests::parse(&bc);
+        let module = root.find(BLOCK_MODULE).unwrap();
+        let info = module.find(BLOCK_BLOCKINFO).unwrap();
+        assert_eq!(info.records_with(BLOCKINFO_CODE_SETBID), [&[BLOCK_FUNCTION as u64][..]]);
+        let functions: Vec<_> = module.blocks.iter().filter(|b| b.id == BLOCK_FUNCTION).collect();
+        assert_eq!(functions.len(), 2);
+        assert_eq!(functions[0].records_with(FUNC_CODE_INST_CALL).len(), 1);
+        assert_eq!(functions[1].records_with(FUNC_CODE_INST_CMP2).len(), 2);
+    }
+
+    #[test]
+    fn compute_fmad_outlines_word_results_and_keeps_float_consumers() {
+        use super::super::ops::Tertiary;
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let uav = s.raw_uav(0, 0);
+        let zero = s.m.i32c(0);
+        let values = s.raw_load(uav, zero, 3);
+        let word = s.m.i32();
+        let float = s.m.f32();
+        let a = s.m.bitcast(values[0], float);
+        let b = s.m.bitcast(values[1], float);
+        for i in 0..5 {
+            let c = s.m.f32c((i as f32 + 1.5).to_bits());
+            let result = s.tertiary(Tertiary::FMad, a, b, c);
+            let bits = s.m.bitcast(result, word);
+            let addr = s.m.i32c(4 * i);
+            s.raw_store(uav, addr, &[bits]);
+            if i == 4 {
+                let another = s.tertiary(Tertiary::FMad, result, b, c);
+                let bits = s.m.bitcast(another, word);
+                let addr = s.m.i32c(20);
+                s.raw_store(uav, addr, &[bits]);
+            }
+        }
+        let blob = s.try_finish([1, 1, 1], None).unwrap();
+        validate::validate(&blob).unwrap();
+        let dis = validate::disassemble(&blob).unwrap();
+        assert_eq!(dis.matches("call i32 @xcl.fmad.words(").count(), 4);
+        // Two entry calls retain float operands. The outlined function owns the third.
+        assert_eq!(dis.matches("call float @dx.op.tertiary.f32(i32 46").count(), 3);
+    }
+
+    #[test]
+    fn fmad_words_preserve_the_accumulator_and_intrinsic_opcode() {
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let uav = s.raw_uav(0, 0);
+        let zero = s.m.i32c(0);
+        let values = s.raw_load(uav, zero, 7);
+        let float = s.m.f32();
+        let [a, b, c] = [values[0], values[1], values[2]].map(|v| s.m.bitcast(v, float));
+        let first = s.m.word_fmad(a, b, c);
+        let second = s.m.word_fmad(b, c, first);
+        let word = s.m.i32();
+        let bits = s.m.bitcast(second, word);
+        s.raw_store(uav, zero, &[bits]);
+        let dxil = s.try_finish([1, 1, 1], None).unwrap();
+        validate::validate(&dxil).unwrap();
+        let dis = validate::disassemble(&dxil).unwrap();
+        assert_eq!(dis.matches("call i32 @xcl.fmad.words(").count(), 2);
+        let (_, body) = dis.split_once("define internal i32 @xcl.fmad.words(").unwrap();
+        assert!(body.contains("bitcast i32 %2 to float"));
+        assert_eq!(body.matches("call float @dx.op.tertiary.f32(i32 46, float %4, float %5, float %6)").count(), 1);
+    }
+
+    #[test]
+    fn carried_window_preserves_the_high_zero_read_alias() {
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let mem = s.raw_uav(0, 0);
+        let zero = s.m.i32c(0);
+        let v = s.raw_load(mem, zero, 15);
+        let word = s.m.i32();
+        assert!(s.m.carried_read_window(v[2], v[3]).is_none());
+        let carry = s.m.cmp(Pred::ULt, v[0], v[1]);
+        let carry = s.m.cast(CastOp::ZExt, carry, word);
+        let high = s.m.bin(BinOp::Add, v[2], carry);
+        let win = s.m.carried_read_window(high, v[3]).unwrap();
+        s.raw_store(mem, zero, &[win]);
+        let dxil = s.try_finish([1, 1, 1], None).unwrap();
+        validate::validate(&dxil).unwrap();
+        let dis = validate::disassemble(&dxil).unwrap();
+        let (_, body) = dis.split_once("define internal i32 @xcl.read.carry(").unwrap();
+        assert!(body.contains("icmp ult i32 %0, %1"));
+        assert!(body.contains("add i32 %2, %6"));
+        assert!(body.contains("sub i32 %7, %3"));
+        assert!(body.contains("icmp eq i32 %7, 0"));
+        assert!(body.contains("select i1 %9, i32 0, i32 %8"));
+    }
+
+    #[test]
+    fn legacy_products_share_one_zero_preserving_function() {
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let uav = s.raw_uav(0, 0);
+        let offset = s.m.i32c(0);
+        let values = s.raw_load(uav, offset, 7);
+        let float = s.m.f32();
+        let i32 = s.m.i32();
+        let [a, b, c] = [values[0], values[1], values[2]].map(|v| s.m.cast(CastOp::BitCast, v, float));
+        let ab = s.m.legacy_product(a, b);
+        let abc = s.m.legacy_product(ab, c);
+        let result = s.m.cast(CastOp::BitCast, abc, i32);
+        s.raw_store(uav, offset, &[result]);
+        let dxil = s.try_finish([1, 1, 1], None).unwrap();
+        validate::validate(&dxil).unwrap();
+        let dis = validate::disassemble(&dxil).unwrap();
+        assert_eq!(dis.matches("call i32 @xcl.mul.legacy(").count(), 2);
+        assert_eq!(dis.matches("define internal i32 @xcl.mul.legacy(").count(), 1);
+        assert_eq!(dis.matches("fcmp oeq float").count(), 2);
+        assert_eq!(dis.matches("fmul float").count(), 1);
+        assert!(dis.contains("select i1") && dis.contains("float 0.000000e+00"));
     }
 
     #[test]

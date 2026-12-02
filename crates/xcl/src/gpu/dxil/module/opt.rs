@@ -16,7 +16,7 @@ impl Op {
     /// Calls `f` on every value operand.
     pub(super) fn for_each_operand(&self, mut f: impl FnMut(Value)) {
         match self {
-            Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b, _) | Op::AtomicRmw(_, a, b) => {
+            Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b, _) | Op::AtomicRmw(_, a, b) | Op::CallOutput { ptr: a, call: b } => {
                 f(*a);
                 f(*b)
             }
@@ -43,7 +43,7 @@ impl Op {
     /// Rewrites every value operand through `f`.
     pub(super) fn map_operands(&mut self, mut f: impl FnMut(Value) -> Value) {
         match self {
-            Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b, _) | Op::AtomicRmw(_, a, b) => {
+            Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) | Op::Store(a, b, _) | Op::AtomicRmw(_, a, b) | Op::CallOutput { ptr: a, call: b } => {
                 *a = f(*a);
                 *b = f(*b)
             }
@@ -520,12 +520,13 @@ impl Module {
             return false;
         }
         match op {
-            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) | Op::Phi(_) | Op::Load(..) | Op::Alloca(..) => true,
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) | Op::Phi(_) | Op::Load(..) | Op::CallOutput { .. } | Op::Alloca(..) => true,
             // only calls whose presence sets no shader flag (the flags are collected while
             // building and must match the code: no wave ops, f64 math, typed / raw loads)
             Op::Call(f, _) => {
                 let d = &self.funcs[*f as usize];
-                matches!(d.attrs, FnAttrs::ReadNone | FnAttrs::ReadOnly)
+                (d.helper_body.is_some() && (d.attrs == FnAttrs::ReadNone || matches!(d.name.as_str(), super::SCALAR_HEAP_PAIR | super::SCALAR_HEAP_QUAD | super::RAW_HEAP_QUAD)))
+                    || matches!(d.attrs, FnAttrs::ReadNone | FnAttrs::ReadOnly)
                     && !d.name.ends_with(".f64")
                     && ["dx.op.unary.", "dx.op.binary.", "dx.op.tertiary.", "dx.op.loadInput.", "dx.op.annotateHandle", "dx.op.createHandleFromBinding", "dx.op.cbufferLoadLegacy.", "dx.op.legacyF16ToF32", "dx.op.rawBufferLoad."]
                         .iter()
@@ -1469,7 +1470,7 @@ impl Module {
             }
             // A raw load sets RawAndStructuredBuffers while the module is built:
             // when every raw load is dead, keep one so the shader flags stay valid.
-            let flagged = |m: &Module, i: u32| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad."));
+            let flagged = |m: &Module, i: u32| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") || matches!(m.funcs[*f as usize].name.as_str(), super::SCALAR_HEAP_PAIR | super::SCALAR_HEAP_QUAD | super::RAW_HEAP_QUAD));
             let reachable: Vec<u32> = order.iter().flat_map(|&b| self.blocks[b as usize].iter().copied()).filter(|&i| repl[i as usize].is_none()).collect();
             if !reachable.iter().any(|&i| live[i as usize] && flagged(self, i)) {
                 if let Some(&i) = reachable.iter().find(|&&i| flagged(self, i)) {
@@ -1554,6 +1555,9 @@ impl Module {
             Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
             Op::Call(f, args) => {
                 let d = &self.funcs[*f as usize];
+                if d.helper_body.is_some() && d.attrs == FnAttrs::ReadNone {
+                    return true;
+                }
                 d.attrs == FnAttrs::ReadNone
                     && d.name.starts_with("dx.op.")
                     && args.first().and_then(|&a| self.const_u64(a)).is_some_and(|id| matches!(id, 6..=56 | 101 | 102 | 124..=132))

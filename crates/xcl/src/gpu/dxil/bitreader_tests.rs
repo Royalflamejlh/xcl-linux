@@ -49,6 +49,7 @@ impl Block {
 struct Reader<'a> {
     b: &'a [u8],
     pos: usize, // bit position
+    inherited: std::collections::HashMap<u32, Vec<Vec<AbOp>>>,
 }
 
 impl Reader<'_> {
@@ -78,7 +79,8 @@ impl Reader<'_> {
     }
     fn block(&mut self, id: u32, width: u32, end_bit: Option<usize>) -> Block {
         let mut blk = Block { id, ..Default::default() };
-        let mut abbrevs: Vec<Vec<AbOp>> = Vec::new();
+        let mut abbrevs = self.inherited.get(&id).cloned().unwrap_or_default();
+        let mut target = None;
         loop {
             if end_bit.is_none() && self.pos + width as usize > self.b.len() * 8 {
                 return blk;
@@ -131,12 +133,17 @@ impl Reader<'_> {
                             }
                         }
                     }
-                    abbrevs.push(ops);
+                    if id == 0 {
+                        self.inherited.entry(target.expect("BLOCKINFO SETBID")).or_default().push(ops);
+                    } else {
+                        abbrevs.push(ops);
+                    }
                 }
                 3 => {
                     let code = self.vbr(6) as u32;
                     let n = self.vbr(6);
-                    let ops = (0..n).map(|_| self.vbr(6)).collect();
+                    let ops: Vec<_> = (0..n).map(|_| self.vbr(6)).collect();
+                    if id == 0 && code == 1 { target = Some(ops[0] as u32); }
                     blk.records.push((code, ops));
                 }
                 a => {
@@ -179,7 +186,7 @@ impl Reader<'_> {
 /// root is a pseudo block with id `u32::MAX`.
 pub(super) fn parse(bc: &[u8]) -> Block {
     assert_eq!(&bc[..4], b"BC\xC0\xDE");
-    let mut r = Reader { b: &bc[4..], pos: 0 };
+    let mut r = Reader { b: &bc[4..], pos: 0, inherited: Default::default() };
     r.block(u32::MAX, 2, None)
 }
 
