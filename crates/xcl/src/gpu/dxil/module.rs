@@ -856,52 +856,6 @@ impl Module {
         self.bitcast(result, float)
     }
 
-    pub(super) fn half_rne(&mut self, bits: Value) -> Value {
-        const NAME: &str = "xcl.f16.rne";
-        let function = if let Some(&id) = self.func_ids.get(NAME) {
-            id
-        } else {
-            let word = self.i32();
-            let float = self.f32();
-            let bit = self.i1();
-            let ty = self.func_ty(word, &[word]);
-            let id = self.declare(NAME, ty, FnAttrs::ReadNone);
-            let x = Value::Inst(0);
-            let mut instructions = Vec::new();
-            let mut emit = |ty, op| {
-                let result = Value::Inst(1 + instructions.len() as u32);
-                instructions.push(InstDef { op, ty });
-                result
-            };
-            let ax = emit(word, Op::Bin(BinOp::And, x, self.i32c(0x7fff_ffff), 0));
-            let sign = emit(word, Op::Bin(BinOp::LShr, x, self.i32c(16), 0));
-            let sign = emit(word, Op::Bin(BinOp::And, sign, self.i32c(0x8000), 0));
-            // Adding 0.5 rounds subnormal significands at binary16 spacing.
-            let magnitude = emit(float, Op::Cast(CastOp::BitCast, ax, float));
-            let biased = emit(float, Op::Bin(BinOp::Add, magnitude, self.f32c(0.5f32.to_bits()), 0));
-            let biased = emit(word, Op::Cast(CastOp::BitCast, biased, word));
-            let subnormal = emit(word, Op::Bin(BinOp::Add, biased, self.i32c(0u32.wrapping_sub(0x3f00_0000)), 0));
-            // Add half an ulp minus one, plus the retained low bit for ties.
-            let retained = emit(word, Op::Bin(BinOp::LShr, ax, self.i32c(13), 0));
-            let odd = emit(word, Op::Bin(BinOp::And, retained, self.i32c(1), 0));
-            let rounded = emit(word, Op::Bin(BinOp::Add, ax, self.i32c(0xc800_0fff), 0));
-            let rounded = emit(word, Op::Bin(BinOp::Add, rounded, odd, 0));
-            let normal = emit(word, Op::Bin(BinOp::LShr, rounded, self.i32c(13), 0));
-            let small = emit(bit, Op::Cmp(Pred::ULt, ax, self.i32c(0x3880_0000)));
-            let finite = emit(word, Op::Select(small, subnormal, normal));
-            let nan = emit(bit, Op::Cmp(Pred::UGt, ax, self.i32c(0x7f80_0000)));
-            let payload = emit(word, Op::Bin(BinOp::And, retained, self.i32c(0x01ff), 0));
-            let quiet_nan = emit(word, Op::Bin(BinOp::Or, payload, self.i32c(0x7e00), 0));
-            let overflow = emit(word, Op::Select(nan, quiet_nan, self.i32c(0x7c00)));
-            let large = emit(bit, Op::Cmp(Pred::UGe, ax, self.i32c(0x4780_0000)));
-            let magnitude = emit(word, Op::Select(large, overflow, finite));
-            let result = emit(word, Op::Bin(BinOp::Or, sign, magnitude, 0));
-            self.funcs[id as usize].helper_body = Some(Box::new(HelperBody { blocks: 1, args: 1, instructions, result }));
-            id
-        };
-        self.call(function, &[bits])
-    }
-
     /// Participating lanes fence their exchange stores, elect one lane to signal and
     /// poll the partner, broadcast its result and fence before loading the peer slots.
     /// Failure stays latched in the sign bit. Otherwise a missing partner returns zero and a successful exchange returns one

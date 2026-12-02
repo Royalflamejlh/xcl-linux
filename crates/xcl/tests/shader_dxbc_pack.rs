@@ -144,8 +144,8 @@ fn signature_ranges() {
     let sig = |p: &[u8]| guarded("signature", p, || signature(&container(&[(b"ISG1", p)]), "ISG1"));
     for n in 0..p.len() {
         let s = sig(&p[..n]);
-        // the last element is read up to its rw mask (+25); the names after it may be cut
-        assert_eq!(s.is_some(), n >= 8 + 2 * 32 + 26, "cut to {n}");
+        // the element table must fit whole; the names after it may be cut
+        assert_eq!(s.is_some(), n >= 8 + 3 * 32, "cut to {n}");
     }
     let mut q = p.clone();
     put32(&mut q, 8 + 4, 0xFFFF_FFF0);

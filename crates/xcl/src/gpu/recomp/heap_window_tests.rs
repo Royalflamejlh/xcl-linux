@@ -273,7 +273,7 @@ fn gpu_smem_flat_descriptor_windows_and_limits() {
             (u32::MAX - 11, uma, u32::MAX - 3, 64, 0), // second load carries twice
             (u32::MAX - 7, uma, u32::MAX - 3, 64, 0), // vector straddles 4 GiB
             (64, uma + 4, 0, 64, 0),              // outside the heap
-            (64, CODE_ADDRESS_HI, 0, 5, 0),        // code constants still obey lim
+            (64, CODE_ADDRESS_HI, 0, 5, 0),        // a V# not built from s_getpc_b64 reads memory, not code constants (#2229)
         ] {
             let mut st = super::runner::KernelState::default();
             st.sgpr[4] = off;
@@ -292,7 +292,6 @@ fn gpu_smem_flat_descriptor_windows_and_limits() {
                     let Some(a) = ((ea as u32) & !3).checked_add(i * 4) else { continue };
                     let in_range = off.wrapping_add(imm + i * 4) < limit;
                     let expected = if !in_range { 0 }
-                        else if high == CODE_ADDRESS_HI && !data.is_empty() && (64..80).contains(&a) { table[0].1[((a - 64) / 4) as usize] }
                         else if w < 4 && a < 256 { word(w, a) } else { 0 };
                     assert_eq!(out.sgpr[dst + i as usize], expected, "hi {hi:#x}, lo {lo:#x}, off {off:#x}, imm {imm}, i {i}");
                 }

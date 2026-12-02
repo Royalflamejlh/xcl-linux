@@ -45,11 +45,12 @@ unsafe fn run(dev: &ID3D12Device, queue: &ID3D12CommandQueue, list: &ID3D12Graph
 }
 
 /// The object's vtable pointer now points at a copy of its first `slots` entries, as an object
-/// XCL adopted has.
+/// XCL adopted has; the entry before the table comes along (an adopted table's original, which
+/// XCL's own methods read when an earlier test in the process had the object adopted).
 unsafe fn replace_vtable(obj: *mut c_void, slots: usize) {
     let vt = *(obj as *const *const usize);
-    let copy: &'static mut [usize] = Box::leak(std::slice::from_raw_parts(vt, slots).to_vec().into_boxed_slice());
-    *(obj as *mut *const usize) = copy.as_ptr();
+    let copy: &'static mut [usize] = Box::leak(std::slice::from_raw_parts(vt.sub(1), slots + 1).to_vec().into_boxed_slice());
+    *(obj as *mut *const usize) = copy.as_ptr().add(1);
 }
 
 #[test]

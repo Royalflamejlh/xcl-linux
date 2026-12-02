@@ -261,8 +261,9 @@ mod tests {
     use super::*;
     use crate::gpu::uma::WINDOW;
 
-    /// With 16 windows an address is in its sparse, coherent or view window; below the base,
-    /// past a coherent window's committed bytes and past the last window it is in none.
+    /// With 16 windows an address is in its sparse, coherent or view window (the GPU views', then
+    /// the overflow graphics reservations' up to the last); below the base, past a coherent
+    /// window's committed bytes and past the last window it is in none.
     #[test]
     fn an_address_is_placed_in_its_window_or_none() {
         let u = Uma::for_runtime_windows(16 << 20, 512 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
@@ -273,7 +274,7 @@ mod tests {
         assert_eq!(place(&u, b + 4 * WINDOW + (512 << 20)), None, "past the committed bytes");
         assert_eq!(place(&u, b + 5 * WINDOW + 0x1000), Some((5, "view")));
         assert_eq!(place(&u, b + 10 * WINDOW + WINDOW - 1), Some((10, "view")));
-        assert_eq!(place(&u, b + 11 * WINDOW), None, "the empty windows after the views");
+        assert_eq!(place(&u, b + 11 * WINDOW), Some((11, "view")), "the windows after the GPU views");
         assert_eq!(place(&u, b - 1), None, "below the base");
         assert_eq!(place(&u, b + MAX_HEAP_WINDOWS * WINDOW), None, "past the last window");
     }
@@ -298,11 +299,11 @@ mod tests {
         add(&u, b + 0x1000, Traffic::Up, 0x3000);
         add(&u, b + 5 * WINDOW + 0x10, Traffic::Back, 0x400);
         add(&u, b + 5 * WINDOW + 0x10, Traffic::Filled, 1);
-        add(&u, b + 11 * WINDOW, Traffic::Written, 1);
+        add(&u, b + MAX_HEAP_WINDOWS * WINDOW, Traffic::Written, 1);
         add(&u, b - 0x1000, Traffic::Written, 1);
         given_in(&u, Path::RootView, (b + 5 * WINDOW) as u64, 64);
         given_in(&u, Path::RootView, (b + 4 * WINDOW + (16 << 20)) as u64, 64);
-        given_in(&u, Path::MeshStage, (b + 11 * WINDOW) as u64, 64);
+        given_in(&u, Path::MeshStage, (b + MAX_HEAP_WINDOWS * WINDOW) as u64, 64);
         let now = totals();
         assert_eq!(delta(&now.counts[0], &before.counts[0]), [0x3000, 0, 0, 0]);
         assert_eq!(delta(&now.counts[5], &before.counts[5]), [0, 0, 0x400, 1]);

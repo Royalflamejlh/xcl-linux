@@ -3040,8 +3040,8 @@ impl Em {
             if let Some(o) = &offset {
                 // the mip the sample below reads: the given LOD, else that of the given gradients or
                 // the pixel's own (none outside PS), plus the bias. A comparison sample is
-                // SampleCmpLevelZero outside PS, and SampleCmp, which takes neither gradients nor a
-                // bias in SM 6.6, in a PS: its offset moves by the mip that one reads.
+                // SampleCmpLevelZero outside PS, and in a PS SampleCmp on the pixel's own footprint,
+                // scaled by its bias (#349): its offset moves by the mip that one reads.
                 let level = if has_lz || base.starts_with("gather4") || (has_c && !ps) {
                     "0u".to_string()
                 } else if let Some(l) = &lod {
@@ -3064,9 +3064,9 @@ impl Em {
                     // the LOD before any clamp, so that the bias sees a magnified (negative) one;
                     // CalculateLevelOfDetail takes no comparison sampler: the screen derivatives
                     let screen = |op: &str| (0..[1, 2, 3, 3, 1, 2][dim as usize]).map(|k| format!("{op}({})", coords_unmoved[k])).collect::<Vec<_>>();
-                    // the gradients and the bias that the sample below takes (SampleCmp neither)
+                    // the gradients and the bias that the sample below takes (SampleCmp no gradients)
                     let lod_grads = if has_c { None } else { grads.as_ref() };
-                    let lod_bias = if has_c { None } else { bias.as_ref() };
+                    let lod_bias = bias.as_ref();
                     let l = match lod_grads {
                         Some((dx, dy)) => grad_lod(dx, dy),
                         None if ps && has_c => grad_lod(&screen("ddx"), &screen("ddy")),

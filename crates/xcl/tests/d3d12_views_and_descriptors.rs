@@ -558,7 +558,7 @@ fn console_heap_cbv_srv_uav_and_sampler_write_expected_abi_descriptors() {
             ..bvh_in
         };
         title_create_srv(hook_srv, raw_dev, null_mut(), &bvh_in, vslot(5));
-        let want_bvh = desc::bvh_words(uma_va, true);
+        let want_bvh = desc::as_srv_words(uma_va);
         assert_eq!(
             console_heap::words_at(rel32(uma, vslot(5))).unwrap(),
             [want_bvh[0], want_bvh[1], want_bvh[2], want_bvh[3], 0, 0, 0, 0]
@@ -579,7 +579,7 @@ fn console_heap_cbv_srv_uav_and_sampler_write_expected_abi_descriptors() {
             desc::xcl_image_for_view(slot7.index, fmt_r32f, ImageType::D2, 16, 16, 1, 1)
         );
 
-        // Null resource SRV zeroes the slot.
+        // Null resource SRV: a 1x1 T# of the slot's own (null) PC view, not window 0's descriptor.
         let null_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -587,7 +587,11 @@ fn console_heap_cbv_srv_uav_and_sampler_write_expected_abi_descriptors() {
             ..Default::default()
         };
         title_create_srv(hook_srv, raw_dev, null_mut(), &null_srv, vslot(6));
-        assert_eq!(console_heap::words_at(rel32(uma, vslot(6))).unwrap(), [0; 8]);
+        let slot6 = console_heap::slot(vslot(6)).unwrap();
+        assert_eq!(
+            console_heap::words_at(rel32(uma, vslot(6))).unwrap(),
+            desc::xcl_image_for_view(slot6.index, fmt_rgba8, ImageType::D2, 1, 1, 1, 1)
+        );
 
         // 3) UAV (slot 19): buffer V#, Texture2D mip-scaled T# + GPU clear, and depth null-UAV fallback.
         let (uav_heap, uav_cpu, _) = console_heap_pair(raw_dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32, 4, true);
@@ -645,7 +649,7 @@ fn console_heap_cbv_srv_uav_and_sampler_write_expected_abi_descriptors() {
         title_create_uav(hook_uav, raw_dev, depth.as_raw(), null_mut(), &depth_uav_desc, uslot(2));
         dev.GetDeviceRemovedReason().expect("depth UAV must not remove device");
 
-        // 4) Samplers (slot 22): S# word 3 [11:0] = sampler slot index.
+        // 4) Samplers (slot 22): S# word 3 [11:0] = the sampler's PC heap index.
         let smp_desc = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
             AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
@@ -658,8 +662,8 @@ fn console_heap_cbv_srv_uav_and_sampler_write_expected_abi_descriptors() {
         };
         title_create_sampler(hook_smp, raw_dev, &smp_desc, sslot(0));
         title_create_sampler(hook_smp, raw_dev, &smp_desc, sslot(1));
-        assert_eq!(console_heap::words_at(rel32(uma, sslot(0))).unwrap()[..4], [0, 0, 0, 0]);
-        assert_eq!(console_heap::words_at(rel32(uma, sslot(1))).unwrap()[..4], [0, 0, 0, 1]);
+        assert_eq!(console_heap::words_at(rel32(uma, sslot(0))).unwrap()[..4], [0, 0, 0, console_heap::slot(sslot(0)).unwrap().index]);
+        assert_eq!(console_heap::words_at(rel32(uma, sslot(1))).unwrap()[..4], [0, 0, 0, console_heap::slot(sslot(1)).unwrap().index]);
 
         drop(uav_heap);
         drop(view_heap);
@@ -771,7 +775,7 @@ fn console_copy_descriptors_renumbers_images_and_samplers_and_keeps_buffers() {
         assert_eq!(dst5[0], dst5_slot.index);
         assert_eq!(dst5[1..], src_t0[1..]);
 
-        // Sampler CopyDescriptorsSimple and CopyDescriptors: S# word 3 [11:0] renumbered to destination slot.
+        // Sampler CopyDescriptorsSimple and CopyDescriptors: S# word 3 [11:0] renumbered to the destination's PC heap index.
         let smp_desc = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
             AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
@@ -784,8 +788,9 @@ fn console_copy_descriptors_renumbers_images_and_samplers_and_keeps_buffers() {
         title_create_sampler(hook_smp, raw_dev, &smp_desc, s_src(0));
         title_create_sampler(hook_smp, raw_dev, &smp_desc, s_src(1));
         title_copy_simple(hook_copy_s, raw_dev, 2, s_dst(1), s_src(0), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32);
-        assert_eq!(console_heap::words_at(rel32(uma, s_dst(1))).unwrap()[..4], [0, 0, 0, 1]);
-        assert_eq!(console_heap::words_at(rel32(uma, s_dst(2))).unwrap()[..4], [0, 0, 0, 2]);
+        assert_ne!(console_heap::slot(s_dst(1)).unwrap().index, console_heap::slot(s_src(0)).unwrap().index);
+        assert_eq!(console_heap::words_at(rel32(uma, s_dst(1))).unwrap()[..4], [0, 0, 0, console_heap::slot(s_dst(1)).unwrap().index]);
+        assert_eq!(console_heap::words_at(rel32(uma, s_dst(2))).unwrap()[..4], [0, 0, 0, console_heap::slot(s_dst(2)).unwrap().index]);
         title_copy_ranges(
             hook_copy_r,
             raw_dev,
@@ -797,7 +802,7 @@ fn console_copy_descriptors_renumbers_images_and_samplers_and_keeps_buffers() {
             std::ptr::null(),
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32,
         );
-        assert_eq!(console_heap::words_at(rel32(uma, s_dst(3))).unwrap()[..4], [0, 0, 0, 3]);
+        assert_eq!(console_heap::words_at(rel32(uma, s_dst(3))).unwrap()[..4], [0, 0, 0, console_heap::slot(s_dst(3)).unwrap().index]);
 
         // Mixed console/PC copy must not crash or overwrite the destination console descriptor.
         let pc_non_sv = pc_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);

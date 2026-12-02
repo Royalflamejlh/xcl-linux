@@ -545,7 +545,7 @@ fn derived_pipeline_state_patches_render_state_on_gpu_and_validates_errors() {
         assert_eq!(title_call6(derive_x, raw_dev, base_raw as usize, 65, 0, &iid_pso as *const _ as usize, &mut out as *mut _ as usize), E_INVALIDARG);
         assert!(out.is_null());
         assert_eq!(title_call6(derive_x, raw_dev, base_raw as usize, 1, 0, &iid_pso as *const _ as usize, &mut out as *mut _ as usize), E_INVALIDARG);
-        let bad_part = patch_bytes(4, &0u32);
+        let bad_part = patch_bytes(8, &0u32);
         assert_eq!(title_call6(derive_x, raw_dev, base_raw as usize, 1, bad_part.as_ptr() as usize, &iid_pso as *const _ as usize, &mut out as *mut _ as usize), E_FAIL);
 
         // Stream-output base is intentionally excluded from BASES -> E_FAIL on derive

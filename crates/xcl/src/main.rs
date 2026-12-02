@@ -83,8 +83,8 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
-        // `xcl <command> --help`: the usage, not a file of that name
-        Some(_) if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) => {
+        // `xcl <command> --help`: the usage, not a file of that name (pso-precompile has its own)
+        Some(c) if c != "pso-precompile" && matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) => {
             print!("{HELP}");
             0
         }

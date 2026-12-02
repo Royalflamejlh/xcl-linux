@@ -204,7 +204,7 @@ fn direct_dxil_bvh_triangle_pair_and_bvh64_parity() {
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
 
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 1 << 24]);
     let mut state = 0x9E37_79B9u32;
     let mut next_f = |lo: f32, hi: f32| {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);

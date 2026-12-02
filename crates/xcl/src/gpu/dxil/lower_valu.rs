@@ -513,7 +513,11 @@ impl Lw {
                 let (neg, abs) = (fv("NEG"), fv("NEG_HI"));
                 let mut srcs = Vec::new();
                 for i in 0..3 {
-                    let raw = u.get(i).map(|s| s.w()).unwrap_or(z);
+                    let raw = match ins.get(i) {
+                        // OP_SEL_HI picks binary16 for the operand, inline float constants included
+                        Some(o) if hi2 >> i & 1 == 1 => self.read(d, o, true).ok_or_else(|| format!("{}: op", rdna2::format(d)))?,
+                        _ => u.get(i).map(|s| s.w()).unwrap_or(z),
+                    };
                     let mut s = if hi2 >> i & 1 == 1 {
                         let h = if sel >> i & 1 == 1 { self.lshrc(raw, 16) } else { self.andc(raw, 0xFFFF) };
                         self.s.f16_to_f32(h)
@@ -982,7 +986,17 @@ impl Lw {
                 let y = self.imax(y, lo);
                 let y = self.imin(y, hi);
                 let y = self.shlc(y, 8);
-                self.or(x, y)
+                let h = self.or(x, y);
+                if m.opsel >> 3 & 1 == 1 {
+                    let l = self.andc(cur, 0xFFFF);
+                    let hh = self.shlc(h, 16);
+                    self.or(l, hh)
+                } else if d.variant == Variant::Sdwa {
+                    h
+                } else {
+                    let hi = self.andc(cur, 0xFFFF_0000);
+                    self.or(hi, h)
+                }
             }
             "v_cvt_pk_u8_f32" => {
                 let x = fs!(0);
@@ -1308,7 +1322,8 @@ impl Lw {
             self.write64(&dst, lo, hi);
             return Ok(());
         }
-        let half = |s: &mut Self, i: u64, v: Value| if m.opsel >> i & 1 == 1 { s.lshrc(v, 16) } else { s.andc(v, 0xFFFF) };
+        // RDNA2's 16-bit compares read the low halves whatever op_sel says (#1293); class keeps it
+        let half = |s: &mut Self, i: u64, v: Value| if opn == "class" && m.opsel >> i & 1 == 1 { s.lshrc(v, 16) } else { s.andc(v, 0xFFFF) };
         let ty = match ty {
             "f16" => {
                 if opn == "class" {

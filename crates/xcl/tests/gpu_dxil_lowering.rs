@@ -421,7 +421,7 @@ fn direct_dxil_mesh_two_passes() {
 }
 
 #[test]
-fn direct_dxil_rejects_heap_windows_and_reports_unsupported_op() {
+fn direct_dxil_takes_heap_windows_and_reports_unsupported_op() {
     let nop = prog(&[("S_NOP", "ENC_SOPP", &[("SIMM16", 0)], None)]);
     let heap_opt = KernelOptions { wave64: true, split: false, mem_windows: 1 | HEAP_WINDOWS, sampler_base: 0 };
     let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
@@ -435,7 +435,7 @@ fn direct_dxil_rejects_heap_windows_and_reports_unsupported_op() {
         ("pixel", translate_pixel(&nop, heap_opt, &ps).err()),
         ("mesh", translate_mesh(&nop, heap_opt, &ms).err()),
     ] {
-        assert!(err.unwrap_or_else(|| panic!("{kind}: expected refusal")).contains("heap memory windows"), "{kind}");
+        assert_eq!(err, None, "{kind}");
     }
     let getreg = prog(&[("S_GETREG_B32", "ENC_SOPK", &[("SDST", 0), ("SIMM16", 0)], None)]);
     let err = translate_full(&getreg, KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 }).err().expect("S_GETREG_B32 refused");
