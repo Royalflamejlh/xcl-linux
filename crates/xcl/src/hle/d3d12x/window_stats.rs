@@ -12,9 +12,10 @@ use std::time::Duration;
 use super::view_want::{Path, NAMES, PATHS};
 use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS, WINDOW};
 
+static SECONDS: OnceLock<Option<u64>> = OnceLock::new();
+
 fn seconds() -> Option<u64> {
-    static N: OnceLock<Option<u64>> = OnceLock::new();
-    *N.get_or_init(|| {
+    *SECONDS.get_or_init(|| {
         let n = every(&std::env::var("XCL_WINDOW_STATS").ok()?)?;
         crate::xlog_info!("D3D12.X: XCL_WINDOW_STATS={n} - each memory window's traffic, and the addresses given outside every window, every {n} s");
         Some(n)
@@ -126,6 +127,23 @@ fn in_run(u: &Uma, k: usize, what: &str, last: usize) -> bool {
     end >= k && (k..=end).all(|j| kind(u, j) == Some(what) && (j == end || u.window(j).1 == WINDOW))
 }
 
+/// What the counters know of the window of `va`, for a crash report (empty: nothing counted).
+/// It reads the switch without waiting on its first read.
+pub fn crash_part(va: usize) -> String {
+    let Some(k) = crate::gpu::uma::existing().and_then(|u| u.window_of(va)).filter(|_| SECONDS.get().is_some_and(Option::is_some)) else { return String::new() };
+    totals_part(std::array::from_fn(|i| COUNTS[k][i].load(Ordering::Relaxed)))
+}
+
+fn totals_part(t: [u64; TRAFFIC]) -> String {
+    format!(
+        "; its window so far {} KB up, {} pages written, {} KB read back, {} tiles filled",
+        t[Traffic::Up as usize] >> 10,
+        t[Traffic::Written as usize],
+        t[Traffic::Back as usize] >> 10,
+        t[Traffic::Filled as usize]
+    )
+}
+
 /// What the title has at `va`, an address in no window.
 fn region(va: usize) -> &'static str {
     if crate::hle::kernelx::mirrors::source(va).is_some() {
@@ -144,7 +162,7 @@ fn outside_address(path: Path, va: u64, len: u64, region: &str) -> String {
 }
 
 /// Window `k` of `u`: its kind, or None when the layout has no window there.
-fn kind(u: &Uma, k: usize) -> Option<&'static str> {
+pub fn kind(u: &Uma, k: usize) -> Option<&'static str> {
     match () {
         _ if u.is_sparse_window(k) => Some("sparse"),
         _ if u.is_committed_window(k) => Some("coherent"),
@@ -327,5 +345,6 @@ mod tests {
             "D3D12.X: XCL_WINDOW_STATS: mesh stage views at 0x7f1234000000 (65536 bytes) lies in no memory window: a GPU view of the title's memory"
         );
         assert_eq!(delta(&[5, 0, 0, 0], &[2, 0, 0, 0]), [3, 0, 0, 0]);
+        assert_eq!(totals_part(t), "; its window so far 3072 KB up, 1200 pages written, 64 KB read back, 52 tiles filled");
     }
 }
