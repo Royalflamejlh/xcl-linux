@@ -23,8 +23,6 @@ const TRANSLATOR_SOURCES: &[&str] = &[
     "src/gpu/xbox.rs",
 ];
 
-const LEGACY_TRANSLATOR_SOURCE_ID: &str = "35a3ab2f5e487481";
-
 /// The per-lane form's sources (`XCL_PER_LANE`): part of only its own cache entries' identity,
 /// so editing them does not invalidate the HLSL path's.
 const PER_LANE_SOURCES: &[&str] = &[
@@ -59,7 +57,6 @@ use source_hash::{add, add_source};
 // mapping from a journal recipe to driver descriptors or blob acceptance. Shader
 // translator/toolchain, driver, adapter, settings and per-file stamps are keyed separately.
 const NATIVE_PREPARATION_ABI: &[u8] = b"xcl-native-preparation-v2";
-const LEGACY_PIPELINE_LAYOUT_ID: &str = "8aeabcb8e2578671";
 const PREPARATION_LAYOUT_SOURCES: &[&str] = &[
     "src/hle/d3d12x/real/two_pass_identity.rs", // driver-blob identities for both mesh passes
     "src/hle/d3d12x/gfx_records.rs",  // normalized recipe fields and reconstruction
@@ -117,7 +114,6 @@ fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let layout = preparation_layout_id(root);
     println!("cargo:rustc-env=XCL_PIPELINE_LAYOUT_ID={layout:016x}");
-    println!("cargo:rustc-env=XCL_LEGACY_PIPELINE_LAYOUT_ID={LEGACY_PIPELINE_LAYOUT_ID}");
     println!("cargo:rustc-env=XCL_NATIVE_PREPARATION_ID={:016x}", preparation_source_id(layout));
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     add(&mut h, b"xcl-translator-source-v1\0");
@@ -131,7 +127,6 @@ fn main() {
         add(&mut h, &[0]);
     }
     println!("cargo:rustc-env=XCL_TRANSLATOR_SOURCE_ID={h:016x}");
-    println!("cargo:rustc-env=XCL_LEGACY_TRANSLATOR_SOURCE_ID={LEGACY_TRANSLATOR_SOURCE_ID}");
     let mut p = 0xcbf2_9ce4_8422_2325u64;
     for relative in PER_LANE_SOURCES {
         println!("cargo:rerun-if-changed={relative}");

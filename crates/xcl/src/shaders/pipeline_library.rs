@@ -23,29 +23,72 @@ static BUILD: std::sync::Mutex<Option<Builder>> = std::sync::Mutex::new(None);
 struct Active {
     graphics: Option<NativeLibrary>,
     compute: Option<NativeLibrary>,
+    runtime: Option<Runtime>,
     names: [std::sync::Mutex<()>; 64],
+    /// Names whose pipeline a library handed out in this process (`with_name`).
+    handed: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// `runtime.plib`: every pipeline the title built while it ran, kept for its next runs. It is
+/// written again while new ones are added (`flush_runtime`), and serves what no prepared library
+/// has: pipelines no recorded recipe described, and those whose translation changed since the
+/// last preparation. Loads share `gate`; storing more and serializing take it alone.
+struct Runtime {
+    library: NativeLibrary,
+    path: std::path::PathBuf,
+    known: std::sync::Mutex<std::collections::HashSet<String>>,
+    gate: std::sync::RwLock<()>,
+    added: std::sync::atomic::AtomicUsize,
+    /// Bytes last read or written: a larger library is written less often (`flush_every`).
+    size: std::sync::atomic::AtomicU64,
 }
 
 static ACTIVE: std::sync::OnceLock<Active> = std::sync::OnceLock::new();
 static STARTUP_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// `XCL_RUNTIME_LIBRARY_MB` (4096): a larger `runtime.plib` is started again, empty.
+fn runtime_cap() -> u64 {
+    std::env::var("XCL_RUNTIME_LIBRARY_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20
+}
+
+fn open_runtime(device: &ID3D12Device, path: std::path::PathBuf, bytes: Option<std::sync::Arc<[u8]>>) -> Option<Runtime> {
+    let bytes = bytes.filter(|b| {
+        let keep = b.len() as u64 <= runtime_cap();
+        if !keep { crate::xlog_info!("Pipeline library: {} is over XCL_RUNTIME_LIBRARY_MB; starting it again", path.display()); }
+        keep
+    });
+    let size = bytes.as_ref().map_or(0, |b| b.len() as u64);
+    let library = match bytes.map(|b| NativeLibrary::open_shared(device, b)) {
+        Some(Ok(library)) => library,
+        Some(Err(e)) => {
+            // (one of another driver: D3D12 opens a library only with the driver that made it)
+            crate::xlog_info!("Pipeline library: {} not reusable ({e}); starting it again", path.display());
+            NativeLibrary::empty(device).ok()?
+        }
+        None => NativeLibrary::empty(device).ok()?,
+    };
+    Some(Runtime { library, path, known: Default::default(), gate: Default::default(), added: Default::default(), size: size.into() })
+}
+
 fn open_ready(
     device: &ID3D12Device,
     ready: super::warm_library::Ready,
-) -> std::result::Result<Active, String> {
+) -> std::result::Result<Option<Active>, String> {
     let driver = crate::hle::d3d12x::real::preparation_driver_identity(device)
         .ok_or("Pipeline library: runtime driver identity is unavailable")?;
     if driver != ready.driver { return Err("Pipeline library: runtime adapter or driver differs from the prepared cache".into()) }
-    if !NativeLibrary::supported(device) { return Err("Pipeline library: runtime device does not support pipeline libraries".into()) }
+    if !NativeLibrary::supported(device) {
+        crate::xlog_info!("Pipeline library: the device does not support pipeline libraries");
+        return Ok(None);
+    }
     let open = |bytes| NativeLibrary::open_shared(device, bytes);
     let graphics = ready.graphics.map(open).transpose()
         .map_err(|e| format!("Pipeline library: runtime graphics activation failed ({e})"))?;
     let compute = ready.compute.map(open).transpose()
         .map_err(|e| format!("Pipeline library: runtime compute activation failed ({e})"))?;
-    if let Some((path, bytes)) = ready.migration {
-        write_atomic(&path, &bytes).map_err(|e| format!("Pipeline library: writing migrated receipt: {e}"))?;
-    }
-    Ok(Active { graphics, compute, names: std::array::from_fn(|_| std::sync::Mutex::new(())) })
+    let runtime = open_runtime(device, ready.runtime_path, ready.runtime);
+    let names = std::array::from_fn(|_| std::sync::Mutex::new(()));
+    Ok(Some(Active { graphics, compute, runtime, names, handed: Default::default() }))
 }
 
 fn activation_failure(reason: String, strict: bool) -> Option<String> {
@@ -53,9 +96,23 @@ fn activation_failure(reason: String, strict: bool) -> Option<String> {
 }
 
 pub(crate) fn activate(device: &ID3D12Device) {
-    let Some(ready) = super::warm_library::take_ready() else { return };
+    let ready = super::warm_library::take_ready().or_else(|| {
+        // (no preparation ran: the runtime library still keeps what the title builds)
+        let root = &crate::state::boot()?.game_root;
+        let path = super::warm_library::directory(root, super::warm_library::runtime_windows()).join(super::warm_library::RUNTIME);
+        Some(super::warm_library::Ready {
+            graphics: None,
+            compute: None,
+            runtime: std::fs::read(&path).ok().filter(|b| !b.is_empty()).map(Into::into),
+            runtime_path: path,
+            driver: crate::hle::d3d12x::real::preparation_driver_identity(device)?,
+        })
+    });
+    start_counting();
+    let Some(ready) = ready else { return };
     match open_ready(device, ready) {
-        Ok(active) => {
+        Ok(None) => {}
+        Ok(Some(active)) => {
             if ACTIVE.set(active).is_ok() {
                 crate::xlog_info!("Pipeline library: activated prepared PSOs for lazy runtime loading");
             }
@@ -79,11 +136,140 @@ pub(crate) fn startup_error() -> Option<&'static str> {
     STARTUP_ERROR.get().map(String::as_str)
 }
 
-fn with_name<T>(name: &str, f: impl FnOnce(&Active) -> Option<windows::core::Result<T>>) -> Option<T> {
+/// The title's pipelines are counted from here on (`pipeline_stats`), and every 30 s the
+/// runtime library is written when it grew, and the counts are logged when they changed.
+fn start_counting() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        super::pipeline_stats::arm();
+        let _ = std::thread::Builder::new().name("xcl-pipeline-library".into()).spawn(|| {
+            let mut since = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                since += 1;
+                if since >= flush_every() {
+                    flush_runtime();
+                    since = 0;
+                }
+                if let Some(line) = super::pipeline_stats::summary() { crate::xlog_info!("{line}"); }
+            }
+        });
+    });
+}
+
+/// In 30 s periods: once more for each 256 MB of `runtime.plib`, which is serialized whole each time.
+fn flush_every() -> u64 {
+    let size = ACTIVE.get().and_then(|a| a.runtime.as_ref()).map_or(0, |r| r.size.load(std::sync::atomic::Ordering::Relaxed));
+    1 + (size >> 28)
+}
+
+/// Writes `runtime.plib` again when pipelines were added to it since it was last written.
+pub(crate) fn flush_runtime() {
+    use std::sync::atomic::Ordering;
+    let Some(runtime) = ACTIVE.get().and_then(|a| a.runtime.as_ref()) else { return };
+    if runtime.added.load(Ordering::Acquire) == 0 { return }
+    let (bytes, added) = {
+        let _alone = runtime.gate.write().unwrap();
+        (runtime.library.serialize(), runtime.added.swap(0, Ordering::AcqRel))
+    };
+    let written = bytes.map_err(|e| e.to_string())
+        .and_then(|b| write_atomic(&runtime.path, &b).map(|_| b.len()).map_err(|e| e.to_string()));
+    match written {
+        Ok(n) => {
+            runtime.size.store(n as u64, Ordering::Relaxed);
+            crate::xlog_info!("Pipeline library: kept {added} more pipelines built at runtime ({n} bytes in {})", runtime.path.display());
+        }
+        Err(e) => {
+            runtime.added.fetch_add(added, Ordering::AcqRel);
+            crate::xlog_warn!("Pipeline library: writing {}: {e}", runtime.path.display());
+        }
+    }
+}
+
+fn with_name<T>(
+    name: &str,
+    kind: super::pipeline_stats::Kind,
+    f: impl Fn(&NativeLibrary) -> windows::core::Result<T>,
+    prepared: impl FnOnce(&Active) -> Option<&NativeLibrary>,
+) -> Option<T> {
+    use super::pipeline_stats::{library, Source};
     let active = ACTIVE.get()?;
     let slot = crate::gpu::shader::fnv64(name.as_bytes()) as usize % active.names.len();
     let _same_name = active.names[slot].lock().unwrap();
-    f(active)?.ok()
+    // A library loads a name as the same object each time, and XCL keys what it knows of a
+    // pipeline by its object (a dispatch chain by its first piece: a second chain with that piece
+    // replaced the first, and the replaced one's release deadlocked on the chain table). So a
+    // name's object is handed out once; the caller builds the next one from its driver blob.
+    if active.handed.lock().unwrap().contains(name) { return None }
+    let found = if let Some(found) = prepared(active).and_then(|library| f(library).ok()) {
+        library(kind, Source::Prepared);
+        found
+    } else {
+        let runtime = active.runtime.as_ref()?;
+        let found = {
+            let _shared = runtime.gate.read().unwrap();
+            f(&runtime.library).ok()?
+        };
+        library(kind, Source::Runtime);
+        found
+    };
+    active.handed.lock().unwrap().insert(name.into());
+    if let Some(runtime) = &active.runtime { runtime.known.lock().unwrap().insert(name.into()); }
+    Some(found)
+}
+
+/// A pipeline built at runtime, kept in `runtime.plib` (one found in a library is not kept again).
+fn store_runtime(name: &str, pipeline: &ID3D12PipelineState) {
+    use std::sync::atomic::Ordering;
+    let Some(active) = ACTIVE.get() else { return };
+    let Some(runtime) = active.runtime.as_ref() else { return };
+    if name.is_empty() || !runtime.known.lock().unwrap().insert(name.into()) { return }
+    // (a load may give back the very object stored: this one is out already)
+    active.handed.lock().unwrap().insert(name.into());
+    let _alone = runtime.gate.write().unwrap();
+    match runtime.library.store(name, pipeline) {
+        Ok(()) => { runtime.added.fetch_add(1, Ordering::AcqRel); }
+        // (E_INVALIDARG: an earlier run kept it already)
+        Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {}
+        Err(e) => crate::xlog_warn!("Pipeline library: keeping {name}: {e}"),
+    }
+}
+
+/// One build of a pipeline at a time while the title runs (`one_build`).
+static BUILDING: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+static BUILT: std::sync::Condvar = std::sync::Condvar::new();
+
+/// While held, no other thread builds the pipeline of this name.
+pub(crate) struct OneBuild(Option<String>);
+
+impl Drop for OneBuild {
+    fn drop(&mut self) {
+        let Some(name) = self.0.take() else { return };
+        if let Some(building) = BUILDING.lock().unwrap().as_mut() { building.remove(&name); }
+        BUILT.notify_all();
+    }
+}
+
+/// Up to `XCL_ONE_BUILD_WAIT_S` (60) for another thread's build of this name to end: that one is
+/// then in the runtime library, so the driver builds it once. Several threads of a title asked
+/// for one mesh pipeline at once and each built it, 4 - 6 s apiece. Only with a runtime library.
+pub(crate) fn one_build(name: &str) -> OneBuild {
+    if name.is_empty() || ACTIVE.get().is_none_or(|a| a.runtime.is_none()) { return OneBuild(None) }
+    static WAIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    let wait = *WAIT.get_or_init(|| std::time::Duration::from_secs(
+        std::env::var("XCL_ONE_BUILD_WAIT_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60)));
+    let until = std::time::Instant::now() + wait;
+    let mut building = BUILDING.lock().unwrap();
+    while building.as_ref().is_some_and(|b| b.contains(name)) {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            crate::xlog_info!("Pipeline library: still waiting for another build of {name} after {} s; building it here too", wait.as_secs());
+            return OneBuild(None);
+        }
+        building = BUILT.wait_timeout(building, left).unwrap().0;
+    }
+    building.get_or_insert_with(Default::default).insert(name.to_owned());
+    OneBuild(Some(name.to_owned()))
 }
 
 fn from_previous<T>(name: &str, f: impl FnOnce(&NativeLibrary) -> windows::core::Result<T>) -> Option<T> {
@@ -98,18 +284,18 @@ fn from_previous<T>(name: &str, f: impl FnOnce(&NativeLibrary) -> windows::core:
 }
 
 pub(crate) fn load_compute(name: &str, desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC) -> Option<ID3D12PipelineState> {
-    traced("compute", name, from_previous(name, |library| library.load_compute(name, desc))
-        .or_else(|| with_name(name, |active| active.compute.as_ref().map(|library| library.load_compute(name, desc)))))
+    traced("compute", name, from_previous(name, |library| library.load_compute(name, desc)).or_else(|| with_name(name,
+        super::pipeline_stats::Kind::Compute, |library| library.load_compute(name, desc), |active| active.compute.as_ref())))
 }
 
 pub(crate) fn load_graphics(name: &str, desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Option<ID3D12PipelineState> {
-    traced("graphics", name, from_previous(name, |library| library.load_graphics(name, desc))
-        .or_else(|| with_name(name, |active| active.graphics.as_ref().map(|library| library.load_graphics(name, desc)))))
+    traced("graphics", name, from_previous(name, |library| library.load_graphics(name, desc)).or_else(|| with_name(name,
+        super::pipeline_stats::Kind::Graphics, |library| library.load_graphics(name, desc), |active| active.graphics.as_ref())))
 }
 
 pub(crate) fn load_stream(name: &str, desc: &D3D12_PIPELINE_STATE_STREAM_DESC) -> Option<ID3D12PipelineState> {
-    traced("graphics", name, from_previous(name, |library| library.load_stream(name, desc))
-        .or_else(|| with_name(name, |active| active.graphics.as_ref().map(|library| library.load_stream(name, desc)))))
+    traced("graphics", name, from_previous(name, |library| library.load_stream(name, desc)).or_else(|| with_name(name,
+        super::pipeline_stats::Kind::Stream, |library| library.load_stream(name, desc), |active| active.graphics.as_ref())))
 }
 
 /// `found`, with a line for it under `XCL_PSO_TRACE=1`.
@@ -138,9 +324,14 @@ pub(crate) fn begin(device: &ID3D12Device, previous: Option<&std::path::Path>) -
     Ok(true)
 }
 
+/// Keeps a pipeline in the library being prepared, or (while the title runs) in `runtime.plib`.
 pub(crate) fn store(name: String, pipeline: &ID3D12PipelineState) -> std::result::Result<(), String> {
     let mut active = BUILD.lock().unwrap();
-    let Some(builder) = active.as_mut() else { return Ok(()) };
+    let Some(builder) = active.as_mut() else {
+        drop(active);
+        store_runtime(&name, pipeline);
+        return Ok(())
+    };
     if !builder.names.insert(name.clone()) { return Ok(()) }
     if let Err(e) = builder.library.store(&name, pipeline) {
         builder.names.remove(&name);
@@ -340,7 +531,8 @@ void main() { output.Store(0, 42); }
             graphics: Some(vec![0x5a; 256].into()),
             compute: None,
             driver: crate::hle::d3d12x::real::preparation_driver_identity(&pipelines.dev).unwrap(),
-            migration: None,
+            runtime: None,
+            runtime_path: std::path::PathBuf::new(),
         };
         let error = match open_ready(&pipelines.dev, ready) {
             Ok(_) => panic!("corrupt pipeline-library bytes were accepted"),
@@ -392,6 +584,41 @@ void main() { output.Store(0, 42); }
             serialize_time.as_micros(),
             open_time.as_micros()
         );
+        drop_desc(desc);
+    }
+
+    #[test]
+    fn a_reopened_library_takes_more_pipelines_and_keeps_its_own() {
+        // what the runtime library does each run: open last run's, add, write all of it again
+        let Some((pipelines, dxil, root)) = fixture() else { return };
+        let desc = compute_desc(&dxil, &root);
+        let pso = unsafe { pipelines.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }
+            .expect("compute pipeline");
+        let first = NativeLibrary::empty(&pipelines.dev).expect("empty pipeline library");
+        first.store("earlier-run", &pso).expect("store");
+        let reopened = NativeLibrary::open(&pipelines.dev, first.serialize().expect("serialize")).expect("reopen");
+        reopened.store("this-run", &pso).expect("store into a reopened library");
+        let again = reopened.store("earlier-run", &pso).expect_err("a name kept by an earlier run");
+        assert_eq!(again.code(), windows::Win32::Foundation::E_INVALIDARG, "store_runtime takes this code as kept already");
+        let next = NativeLibrary::open(&pipelines.dev, reopened.serialize().expect("serialize")).expect("reopen");
+        assert!(next.load_compute("earlier-run", &desc).is_ok());
+        assert!(next.load_compute("this-run", &desc).is_ok());
+        assert!(next.load_compute("never-stored", &desc).is_err());
+        drop_desc(desc);
+    }
+
+    /// Why `with_name` hands a name's object out once.
+    #[test]
+    fn a_library_loads_a_name_as_one_object() {
+        let Some((pipelines, dxil, root)) = fixture() else { return };
+        let desc = compute_desc(&dxil, &root);
+        let pso = unsafe { pipelines.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }.unwrap();
+        let first = NativeLibrary::empty(&pipelines.dev).unwrap();
+        first.store("x", &pso).unwrap();
+        let lib = NativeLibrary::open(&pipelines.dev, first.serialize().unwrap()).unwrap();
+        let a = lib.load_compute("x", &desc).unwrap();
+        let b = lib.load_compute("x", &desc).unwrap();
+        assert_eq!(a.as_raw(), b.as_raw());
         drop_desc(desc);
     }
 

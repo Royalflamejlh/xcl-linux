@@ -290,10 +290,6 @@ fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_w
 /// `XCL_TRANSLATED_CACHE=0` turns it off.
 pub(crate) fn translation_cache_identity() -> u64 { translated::identity() }
 
-pub(crate) fn legacy_translation_cache_identity() -> u64 {
-    translated::identity_from_source(env!("XCL_LEGACY_TRANSLATOR_SOURCE_ID"))
-}
-
 mod translated {
     use super::{Compiled, Stage};
     use std::path::{Path, PathBuf};

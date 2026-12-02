@@ -381,13 +381,28 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
   Once earlier runs have used at least 1,000 shaders (`XCL_PREPARE_USED_MIN`), only those are
   prepared and the title translates the rest as it asks for them; a shorter list, such as one
   left by a run that ended in the menus, prepares every record. `XCL_PREPARE_ALL=1` always
-  prepares every record. `XCL_PREPARE_CACHE_ONLY=1` instead stops launch if the complete native cache cannot be reused.
-  `XCL_PREPARE_CACHE_ONLY=1` instead stops launch if the complete native cache cannot be reused.
+  prepares every record.
+  Prepared pipelines live in native pipeline libraries under `<game>\.xcl\pipeline-libraries\<windows>\`
+  (`4`, `8`, `16-heap`, …: one folder per `XCL_UMA_WINDOWS` / `XCL_HEAP_WINDOWS` layout, so layouts
+  coexist). A library entry is named after the exact translated shaders and state it was built
+  from, so nothing is thrown away when the translator, a setting or the staged corpus changes:
+  the next launch builds only the pipelines whose names are missing and imports the rest. Only a
+  new driver makes the libraries unusable. `runtime.plib` there keeps every pipeline the title
+  built while it ran (written every 30 s while it grows), so the next run loads it instead;
+  `XCL_RUNTIME_LIBRARY_MB` (4096) starts it again when it grows past that. Do not rename, move or
+  delete these folders to get a clean run.
+  `XCL_PREPARE_CACHE_ONLY=1` instead stops launch when the libraries are absent or were prepared
+  from another corpus, translation or setting; launch once without it to build what changed.
+  Every 30 s the log has a `Pipelines:` line with where the title's pipelines came from (prepared
+  library, runtime library, driver blob, built in the driver); a refused driver blob is logged with
+  its HRESULT. `XCL_PIPELINE_MEASURE=1` adds `measurement: valid` or `invalid (N built)` to it and
+  logs the first build: a run that built pipelines in the driver is not a measurement. One thread
+  builds a given pipeline while others asking for it wait for it (`XCL_ONE_BUILD_WAIT_S`, 60).
+  `xcl cache status <game>` reports the libraries' state without preparing pipelines.
   `XCL_PREPARE_TITLE_PSO_CACHE=1` (off by default) also builds the graphics pipelines the title's
   own pipeline cache in `shaders.rpf` describes, before any run has recorded them; a pipeline that
   fails is then logged and does not stop launch. `xcl shaders <shaders.rpf> --title-pso-cache`
   prints what that cache holds, in counts.
-  `xcl cache status <game>` reports the saved and current identities without preparing pipelines.
   `xcl cache forms` lists each compute entry in this build's translated cache (`XCL_DXIL_CACHE`; run it
   with the run's `XCL_DIRECT_DXIL`) by its file name (program, sampler base, windows, split) with the form its
   translation took (wave64 split in halves, folded, lone halves, lane loop, per lane, HLSL), its sizes and

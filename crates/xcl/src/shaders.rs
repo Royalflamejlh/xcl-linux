@@ -17,6 +17,7 @@ use crate::hle::d3d12x::pso_async::WORKER_STACK;
 use crate::hle::d3d12x::gfx_records;
 pub(crate) mod pso_corpus;
 pub(crate) mod pipeline_library;
+pub(crate) mod pipeline_stats;
 mod milestone;
 mod title_pso_cache;
 mod warm_blobs;
@@ -25,7 +26,6 @@ mod warm_library;
 pub(crate) mod warm_replay;
 
 pub(crate) fn warm_settings_key() -> u64 { warm_settings(std::env::vars_os()) }
-pub(crate) fn legacy_warm_settings_key() -> u64 { legacy_warm_settings(std::env::vars_os()) }
 
 // Driver and cache directory are keyed separately. Worker PIDs, title paths, scheduling
 // and observation settings do not affect the recipe the driver validates.
@@ -38,10 +38,10 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "XCL_DIRECT_SPLIT_INSTRUCTIONS" | "XCL_DXIL_LOOP_GUARD" | "XCL_DXIL_LOOP_SHARE" |
         "XCL_DXIL_NO_OPT" | "XCL_EXCHANGE_COUNTS" | "XCL_HEAP_FLAT" |
         "XCL_HEAP_WINDOWS" | "XCL_LDS_TOP" | "XCL_LINK_MEM" | "XCL_MEM_ACCESSORS" |
-        "XCL_MW" | "XCL_NATIVE_WAVE32" | "XCL_PAGE_ALIAS" | "XCL_PER_LANE" | "XCL_PIXEL" | "XCL_PS_SKIP_RUN_THROUGH" |
-        "XCL_RECOMP_DXIL" | "XCL_RECOMP_NO_STRUCTURED" | "XCL_SAFE_BARRIER" |
+        "XCL_MW" | "XCL_NATIVE_WAVE32" | "XCL_PAGE_ALIAS" | "XCL_PER_LANE" | "XCL_PER_LANE_MAX_INSTS" | "XCL_PIXEL" | "XCL_PS_SKIP_RUN_THROUGH" |
+        "XCL_RDNA_FLOAT" | "XCL_RECOMP_DXIL" | "XCL_RECOMP_NO_STRUCTURED" | "XCL_SAFE_BARRIER" |
         "XCL_SHADER_MEM_STATS" |
-        "XCL_SPILL_FORWARD" | "XCL_SPLIT_WAVE64" | "XCL_WAVE64_FOLD" | "XCL_WAVE64_IDIOMS" |
+        "XCL_SPILL_FORWARD" | "XCL_SPLIT_WAVE64" | "XCL_WATERFALL_COLLAPSE" | "XCL_WAVE64_FOLD" | "XCL_WAVE64_IDIOMS" |
         "XCL_WAVE64_LANE_LOOP" | "XCL_WAVE64_SPIN" | "XCL_WAVE64_SPIN_LOG2" | "XCL_WT" | "XCL_X64_ALL_MASKS" |
         "XCL_XC" | "XCL_XS" | "XCL_XW" | "XCL_X_FAIL" | "XCL_X_LDS_ORDER" |
         "XCL_X_LDS_TOP" | "XCL_X_SLOT" | "XCL_X_SPIN" | "XCL_X_THREADS" | "XCL_X_WAVES")
@@ -65,40 +65,6 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
     shader::fnv64(&bytes)
 }
 
-fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> u64 {
-    let mut settings = Vec::new();
-    for (name, value) in vars {
-        let name = name.to_string_lossy().to_ascii_uppercase();
-        if !name.starts_with("XCL_") { continue; }
-        if matches!(name.as_str(),
-            "XCL_HOST" | "XCL_DATA_ROOT" | "XCL_ADAPTER" | "XCL_DXIL_CACHE" | "XCL_UMA_MB" |
-            "XCL_PRECOMPILE_PARENT" | "XCL_PREPARATION_PARENT" | "XCL_PREPARATION_MENU" |
-            "XCL_PRECOMPILE_SLICE" | "XCL_PRECOMPILE_COVERAGE_MAP" | "XCL_PRECOMPILE_COVERAGE_DIR" |
-            "XCL_DXC_THREADS" | "XCL_PIPELINE_THREADS" | "XCL_PREPARE_WORKERS" | "XCL_PIPELINE_LIBRARY_OUT" | "XCL_PREPARE" |
-            "XCL_HUGE_PSO_CONCURRENCY" | "XCL_PSO_AHEAD" | "XCL_PSO_PRELOAD" |
-            "XCL_COMPILE_BUDGET_MB" | "XCL_COMPILE_BYTES_PER_DXIL_BYTE" | "XCL_COMPILE_BUDGET_WORKERS" |
-            "XCL_COMPILE_BUDGET_SHARED" | "XCL_COMPILE_SCHED" |
-            "XCL_PREPARE_HISTORY_PRESENT" | "XCL_PREPARE_HISTORY_SECONDS" |
-            "XCL_PREPARE_GRAPHICS" | "XCL_PREPARE_TITLE_PSO_CACHE" | "XCL_PREPARE_ALL_LIVE" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
-            "XCL_PRESS_AFTER_POLL" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
-            "XCL_FRAME_DUMP_FULL" | "XCL_GPU_CULPRIT" | "XCL_DSTORAGE_LATE_PAGE_MS" | "XCL_DISPATCH_TILE_AXIS" |
-            // how long binds wait and how many huge builds run at once, which builds keep a file,
-            // the sync watchdogs, dumps, DRED, the network, thread dumps, placement retirement
-            // and its log
-            "XCL_PSO_WAIT_MS" | "XCL_GFX_PSO_WAIT_MS" |
-            "XCL_HUGE_PSO_WANTED_CONCURRENCY" | "XCL_PSO_DISK_CACHE_MIN_MS" | "XCL_PREPARE_CACHE_ONLY" |
-            "XCL_GPU_WAIT_TIMEOUT_MS" | "XCL_WAIT_TIMEOUT_MS" | "XCL_DUMP_TARGETS" | "XCL_DUMP_AFTER_S" |
-            "XCL_THREAD_DUMP_AT" | "XCL_NETWORK" | "XCL_DRED" | "XCL_PLACE_RETIRE" | "XCL_PLACE_CHECK")
-            // logging only: the trace family
-            || name.starts_with("XCL_TRACE_") {
-            continue;
-        }
-        settings.push((name, value));
-    }
-    settings.sort();
-    warm_blobs::digest(&settings)
-}
-
 #[cfg(test)]
 #[test]
 fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
@@ -111,6 +77,10 @@ fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
     ]);
     assert_eq!(offline, worker);
     assert_ne!(offline, key(&[("xcl_direct_dxil", "all")]));
+    // (each changes the DXIL the direct translator emits)
+    for name in ["XCL_RDNA_FLOAT", "XCL_WATERFALL_COLLAPSE", "XCL_PER_LANE_MAX_INSTS"] {
+        assert_ne!(offline, key(&[("XCL_DIRECT_DXIL", "1"), (name, "0")]), "{name}");
+    }
 }
 
 #[cfg(test)]
@@ -3864,18 +3834,21 @@ fn prepare_for_launch_with(
 ) -> Result<LaunchPreparationStatus, String> {
     let cache_only = std::env::var("XCL_PREPARE_CACHE_ONLY").is_ok_and(|v| v.trim() == "1");
     let summary = pso_corpus::summary(root)?;
+    // (kept for the runtime whatever its state: every pipeline whose name did not change is in it)
+    let library = warm_library::reuse(root, summary.as_ref(), &progress.adapter);
     if let Some(corpus) = &summary {
-        if warm_library::reuse(corpus, &progress.adapter, cache_only) {
+        if library == warm_library::Library::Current {
             let (graphics, compute) = corpus.counts();
             let total = graphics.checked_add(compute).ok_or("Pipeline corpus count overflow")?;
             progress.begin_corpus(total);
             progress.complete_corpus(total)?;
-            crate::xlog_info!("Pipeline preparation: reused the complete native pipeline libraries ({total} recipes)");
+            crate::xlog_info!("Pipeline preparation: the native pipeline libraries are current ({total} recipes)");
             return Ok(LaunchPreparationStatus::Prepared);
         }
-        cache_only_miss(true, cache_only)?;
+        cache_only_miss(Some(&library), cache_only)?;
+        crate::xlog_info!("Pipeline preparation: building what is not in the native pipeline libraries ({library:?})");
     } else {
-        cache_only_miss(false, cache_only)?;
+        cache_only_miss(None, cache_only)?;
     }
     let corpus = pso_corpus::discover(root)?;
     let cutoff = std::env::var("XCL_PREPARE_HISTORY_PRESENT").ok();
@@ -3883,8 +3856,7 @@ fn prepare_for_launch_with(
     if let Some(options) = milestone::launch_options(cutoff.as_deref(), seconds.as_deref())? {
         let inputs = title_inputs(root)?;
         if inputs.is_empty() { return Err("No shader records are available for history preparation".into()) }
-        let mut windows = crate::gpu::uma::configured_runtime_windows() as u32;
-        if windows > 1 && recomp::pso::heap_windows() { windows |= recomp::HEAP_WINDOWS; }
+        let windows = warm_library::runtime_windows();
         let manifest = crate::gpu::recomp::dxc::cache_dir().join("pso-manifest.txt");
         let selected = milestone::launch_selection(&manifest, &options)?;
         if progress.cancel.load(Ordering::Relaxed) {
@@ -3916,32 +3888,40 @@ fn prepare_for_launch_with(
     Ok(LaunchPreparationStatus::Prepared)
 }
 
-fn cache_only_miss(corpus_exists: bool, cache_only: bool) -> Result<(), String> {
+/// `XCL_PREPARE_CACHE_ONLY=1` (measured runs): the title starts only on libraries prepared
+/// from the current corpus, translation and settings, so it has nothing to build while it runs.
+fn cache_only_miss(library: Option<&warm_library::Library>, cache_only: bool) -> Result<(), String> {
     if !cache_only { return Ok(()) }
-    Err(if corpus_exists {
-        "XCL_PREPARE_CACHE_ONLY=1: the prepared native pipeline cache is not reusable"
-    } else {
-        "XCL_PREPARE_CACHE_ONLY=1: no complete prepared pipeline corpus exists"
-    }.into())
+    Err(match library {
+        None => "XCL_PREPARE_CACHE_ONLY=1: no complete prepared pipeline corpus exists".into(),
+        Some(warm_library::Library::Stale(why)) => format!(
+            "XCL_PREPARE_CACHE_ONLY=1: the native pipeline libraries are stale ({why}); launch once without it to build only what changed"),
+        Some(warm_library::Library::Absent(why)) => format!(
+            "XCL_PREPARE_CACHE_ONLY=1: no native pipeline libraries for this driver and memory layout ({why}); launch once without it to build them"),
+        Some(warm_library::Library::Current) => return Ok(()),
+    })
 }
 
 #[cfg(test)]
 #[test]
-fn cache_only_refuses_missing_and_incompatible_preparation() {
-    assert!(cache_only_miss(false, false).is_ok());
-    assert!(cache_only_miss(true, false).is_ok());
-    assert!(cache_only_miss(false, true).unwrap_err().contains("no complete prepared pipeline corpus"));
-    assert!(cache_only_miss(true, true).unwrap_err().contains("not reusable"));
+fn cache_only_refuses_missing_and_stale_preparation() {
+    use warm_library::Library;
+    assert!(cache_only_miss(None, false).is_ok());
+    assert!(cache_only_miss(Some(&Library::Stale("translation changed".into())), false).is_ok());
+    assert!(cache_only_miss(Some(&Library::Current), true).is_ok());
+    assert!(cache_only_miss(None, true).unwrap_err().contains("no complete prepared pipeline corpus"));
+    assert!(cache_only_miss(Some(&Library::Stale("translation changed".into())), true).unwrap_err().contains("stale (translation changed)"));
+    assert!(cache_only_miss(Some(&Library::Absent("no prepared libraries".into())), true).unwrap_err().contains("no native pipeline libraries"));
 }
 
 pub fn cache_status(path: &Path) -> i32 {
     let root = if path.is_file() { path.parent().unwrap_or(path) } else { path };
     let corpus = match pso_corpus::summary(root) {
-        Ok(Some(corpus)) => corpus,
-        Ok(None) => { eprintln!("xcl cache status: no prepared pipeline corpus under {}", root.display()); return 1; }
+        Ok(corpus) => corpus,
         Err(e) => { eprintln!("xcl cache status: {e}"); return 1; }
     };
-    match warm_library::status(&corpus, "auto") {
+    if corpus.is_none() { println!("pipeline corpus: none under {}", root.display()); }
+    match warm_library::status(root, corpus.as_ref(), "auto") {
         Ok(lines) => { for line in lines { println!("{line}"); } 0 }
         Err(e) => { eprintln!("xcl cache status: {e}"); 1 }
     }

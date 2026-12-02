@@ -289,6 +289,8 @@ pub fn host_main(boot_path: &Path) -> i32 {
             extra_own.push(dir);
         }
     }
+    // (`<game>\.xcl`, the pipeline libraries, is XCL's too: not into the title's overlay)
+    extra_own.push(boot.game_root.join(".xcl"));
     crate::vfs::init(build_vfs(&boot, &crate::gpu::recomp::dxc::cache_dir(), &extra_own));
     let _ = std::fs::create_dir_all(boot.data_dir.join("temp"));
 
