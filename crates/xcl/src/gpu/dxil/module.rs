@@ -857,7 +857,8 @@ impl Module {
     }
 
     /// Participating lanes fence their exchange stores, elect one lane to signal and
-    /// poll the partner, broadcast its result and fence before loading the peer slots.
+    /// poll the partner, all of them going round the polling loop with it, and fence
+    /// before loading the peer slots.
     /// Failure stays latched in the sign bit. Otherwise a missing partner returns zero and a successful exchange returns one
     /// (with `kernel::exchange_counts`, one more than the polls it took). A half that has left
     /// the program sets bit 30 of its counter (`Lw::spin_exchange_exit`): its partner stops waiting.
@@ -886,7 +887,16 @@ impl Module {
             let read_op = self.i32c(118);
             let yes = self.i1c(true);
             let [own, other, epoch, partners, prior] = [0, 1, 2, 3, 4].map(Value::Inst);
-            let [outer, participating_lanes, entry, poll, threshold, budget, timeout, raced, success, exit, end] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(Block);
+            // Every participating lane runs the polling loop and takes each branch together: the
+            // values that decide one are read from the first lane (`waveReadLaneFirst`), and only
+            // the arrival add, the counter load and the timeout CAS are that lane's alone. A form
+            // in which the other lanes skip straight to the end counts on them waiting there for
+            // the polling lane before they load the peer's slots; NVIDIA's compiler does not keep
+            // that once the loop is written into the caller. The loop is a plain while loop (one
+            // back edge, one exit; the outcome is selected, not branched to): dxil-spirv's
+            // structurizer leaves a loop with several exits and selections inside spinning.
+            let [outer, participating_lanes, signal, signalled, poll, load, loaded, cas, after, exit, end] =
+                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(Block);
             let zero = self.i32c(0);
             let one = self.i32c(1);
             let fail = self.i32c(0x8000_0000);
@@ -912,56 +922,74 @@ impl Module {
             emit(void, Op::Call(fence, fence_args.clone()));
             let lanes = emit(word, Op::Call(count, vec![count_op, yes]));
             let first = emit(bit, Op::Call(first, vec![first_op]));
-            emit(void, Op::CondBr(first, entry, exit));
+            emit(void, Op::CondBr(first, signal, signalled));
 
+            // One lane signals the arrival of all.
+            let added = emit(word, Op::AtomicRmw(RmwOp::Add, own, lanes));
+            emit(void, Op::Br(signalled));
+            let old = emit(word, Op::Phi(vec![(added, signal), (zero, participating_lanes)]));
+            let old = emit(word, Op::Call(read, vec![read_op, old]));
             // Either counter reaching bit 30 or 31 (left, failed or overflowed) invalidates the exchange.
-            let old = emit(word, Op::AtomicRmw(RmwOp::Add, own, lanes));
-            let after = emit(word, Op::Bin(BinOp::Add, old, lanes, 0));
-            let bounds = emit(word, Op::Bin(BinOp::Or, old, after, 0));
+            let after_add = emit(word, Op::Bin(BinOp::Add, old, lanes, 0));
+            let bounds = emit(word, Op::Bin(BinOp::Or, old, after_add, 0));
             let bounds = emit(word, Op::Bin(BinOp::Or, bounds, need, 0));
             let high = emit(word, Op::Bin(BinOp::And, bounds, ended, 0));
             let bad = emit(bit, Op::Cmp(Pred::Ne, high, zero));
             emit(void, Op::CondBr(bad, exit, poll));
 
+            // Each pass: one lane loads the peer's counter, all read it.
             let n = emit(word, Op::Phi(Vec::new()));
-            let c = emit(word, Op::AtomicRmw(RmwOp::Add, other, zero));
+            emit(void, Op::CondBr(first, load, loaded));
+            let polled = emit(word, Op::AtomicRmw(RmwOp::Add, other, zero));
+            emit(void, Op::Br(loaded));
+            let seen = emit(word, Op::Phi(vec![(polled, load), (zero, poll)]));
+            let c = emit(word, Op::Call(read, vec![read_op, seen]));
             let failed = emit(bit, Op::Cmp(Pred::SLt, c, zero));
-            emit(void, Op::CondBr(failed, exit, threshold));
-
             let arrived = emit(word, Op::Bin(BinOp::And, c, count_mask, 0));
             let done = emit(bit, Op::Cmp(Pred::UGe, arrived, need));
-            emit(void, Op::CondBr(done, success, budget));
-
             let n1 = emit(word, Op::Bin(BinOp::Add, n, one, 0));
             let spent = emit(bit, Op::Cmp(Pred::UGe, n1, limit));
             let left = emit(word, Op::Bin(BinOp::And, c, exited, 0));
             let left = emit(bit, Op::Cmp(Pred::Ne, left, zero));
             let out = emit(bit, Op::Bin(BinOp::Or, spent, left, 0));
-            emit(void, Op::CondBr(out, timeout, poll));
-
-            // At timeout, publish failure only if the peer has not advanced.
-            let marked = emit(word, Op::Bin(BinOp::Or, c, fail, 0));
-            let exchanged = emit(pair, Op::CmpXchg(other, c, marked));
-            let actual = emit(word, Op::Extract(exchanged, 0));
+            // Past the budget, publish failure only if the peer has not advanced (one lane's CAS).
+            let settled = emit(bit, Op::Bin(BinOp::Or, failed, done, 0));
+            let open = emit(bit, Op::Bin(BinOp::Xor, settled, yes, 0));
+            let timed_out = emit(bit, Op::Bin(BinOp::And, out, open, 0));
+            let mark = emit(bit, Op::Bin(BinOp::And, timed_out, first, 0));
+            let failure = emit(word, Op::Bin(BinOp::Or, c, fail, 0));
+            emit(void, Op::CondBr(mark, cas, after));
+            let exchanged = emit(pair, Op::CmpXchg(other, c, failure));
+            let swapped = emit(word, Op::Extract(exchanged, 0));
+            emit(void, Op::Br(after));
+            let actual = emit(word, Op::Phi(vec![(swapped, cas), (zero, loaded)]));
+            let actual = emit(word, Op::Call(read, vec![read_op, actual]));
             let marked_partner = emit(bit, Op::Cmp(Pred::Eq, actual, c));
             let already_failed = emit(bit, Op::Cmp(Pred::SLt, actual, zero));
-            let failed = emit(bit, Op::Bin(BinOp::Or, marked_partner, already_failed, 0));
-            emit(void, Op::CondBr(failed, exit, raced));
+            let lost = emit(bit, Op::Bin(BinOp::Or, marked_partner, already_failed, 0));
+            let raced = emit(word, Op::Bin(BinOp::And, actual, count_mask, 0));
+            let raced_done = emit(bit, Op::Cmp(Pred::UGe, raced, need));
+            let timeout_fail = emit(bit, Op::Bin(BinOp::And, timed_out, lost, 0));
+            let won = emit(bit, Op::Bin(BinOp::Xor, lost, yes, 0));
+            let timeout_ok = emit(bit, Op::Bin(BinOp::And, timed_out, won, 0));
+            let timeout_ok = emit(bit, Op::Bin(BinOp::And, timeout_ok, raced_done, 0));
+            let fails = emit(bit, Op::Bin(BinOp::Or, failed, timeout_fail, 0));
+            // (a failed counter is negative, so also `>= need` unsigned: failure goes first)
+            let intact = emit(bit, Op::Bin(BinOp::Xor, failed, yes, 0));
+            let met = emit(bit, Op::Bin(BinOp::And, done, intact, 0));
+            let succeeds = emit(bit, Op::Bin(BinOp::Or, met, timeout_ok, 0));
+            let stop = emit(bit, Op::Bin(BinOp::Or, fails, succeeds, 0));
+            let met = if counted { n1 } else { one };
+            let outcome = emit(word, Op::Select(succeeds, met, fail));
+            emit(void, Op::CondBr(stop, exit, poll));
 
-            let arrived = emit(word, Op::Bin(BinOp::And, actual, count_mask, 0));
-            let done = emit(bit, Op::Cmp(Pred::UGe, arrived, need));
-            emit(void, Op::CondBr(done, success, poll));
-
-            let met = if counted { emit(word, Op::Bin(BinOp::Add, n, one, 0)) } else { one };
-            emit(void, Op::Br(exit));
-            let result = emit(word, Op::Phi(vec![(one, participating_lanes), (fail, entry), (fail, poll), (fail, timeout), (met, success)]));
-            let result = emit(word, Op::Call(read, vec![read_op, result]));
+            let result = emit(word, Op::Phi(vec![(fail, signalled), (outcome, after)]));
             emit(void, Op::Call(fence, fence_args));
             emit(void, Op::Br(end));
             let result = emit(word, Op::Phi(vec![(skipped, outer), (result, exit)]));
-            // Close the polling phi now that its two backedges have SSA numbers.
+            // Close the polling phi now that its back edge has an SSA number.
             let poll_count = instructions.iter_mut().find(|i| matches!(&i.op, Op::Phi(v) if v.is_empty())).unwrap();
-            poll_count.op = Op::Phi(vec![(zero, entry), (n1, budget), (n1, raced)]);
+            poll_count.op = Op::Phi(vec![(zero, signalled), (n1, after)]);
             self.funcs[f as usize].helper_body = Some(Box::new(HelperBody { args: 5, blocks: 11, instructions, result }));
             f
         };
@@ -1027,6 +1055,105 @@ impl Module {
         count.op = Op::Phi(vec![(zero, entry), (n1, retry)]);
         self.funcs[f as usize].helper_body = Some(Box::new(HelperBody { args: 2, blocks: 7, instructions, result }));
         self.call(f, &[alive, state])
+    }
+
+    /// Copies the body of every helper (`xcl.spin.wait`, `xcl.barrier.arrive`) into its
+    /// callers, so the written module has one function, as DXC writes a shader. Consumers of
+    /// DXIL other than DXC's validator need not take calls to internal functions in a non-library
+    /// shader: vkd3d-proton's dxil-spirv aborts the process on one (a compute PSO under Wine).
+    /// Runs on the finished module, after optimisation and dispatch-chain planning, which count
+    /// on a rendezvous being one indivisible call.
+    pub(super) fn inline_helpers(&mut self) {
+        loop {
+            let site = self.blocks.iter().enumerate().find_map(|(b, list)| {
+                list.iter().position(|&i| matches!(&self.insts[i as usize].op,
+                    Op::Call(f, _) if self.funcs[*f as usize].helper_body.is_some())).map(|k| (b, k))
+            });
+            let Some((b, k)) = site else { break };
+            self.inline_call(b, k);
+        }
+        for f in &mut self.funcs {
+            f.helper_body = None;
+        }
+    }
+
+    /// Inlines the helper call at `self.blocks[b][k]`: the block is cut there, the helper's
+    /// blocks follow it, and the rest of the block goes on after the helper's last block.
+    fn inline_call(&mut self, b: usize, k: usize) {
+        let call = self.blocks[b][k];
+        let Op::Call(f, args) = self.insts[call as usize].op.clone() else { unreachable!() };
+        let body = (**self.funcs[f as usize].helper_body.as_ref().unwrap()).clone();
+        let base = self.blocks.len() as u32;
+        let tail = Block(base + body.blocks as u32);
+        for _ in 0..=body.blocks {
+            self.new_block();
+        }
+        // the helper's numbering (arguments, then non-void instructions in order) -> values here
+        let mut local: Vec<Value> = args.clone();
+        let first = self.insts.len() as u32;
+        for (n, inst) in body.instructions.iter().enumerate() {
+            if !self.is_void(inst.ty) {
+                local.push(Value::Inst(first + n as u32));
+            }
+        }
+        let map = |v: Value| match v {
+            Value::Inst(i) => local[i as usize],
+            v => v,
+        };
+        let block = |t: Block| Block(base + t.0);
+        let mut cur = base;
+        for inst in &body.instructions {
+            let mut op = inst.op.clone();
+            op.map_operands(map);
+            match &mut op {
+                Op::Br(t) => *t = block(*t),
+                Op::CondBr(_, t, e) => {
+                    *t = block(*t);
+                    *e = block(*e);
+                }
+                Op::Switch(_, d, cases) => {
+                    *d = block(*d);
+                    cases.iter_mut().for_each(|c| c.1 = block(c.1));
+                }
+                Op::Phi(inc) => inc.iter_mut().for_each(|p| p.1 = block(p.1)),
+                _ => {}
+            }
+            let terminates = matches!(op, Op::Br(_) | Op::CondBr(..) | Op::Switch(..) | Op::Ret | Op::Unreachable);
+            let id = self.insts.len() as u32;
+            self.insts.push(InstDef { op, ty: inst.ty });
+            self.def_block.push(Block(cur));
+            self.blocks[cur as usize].push(id);
+            if terminates {
+                cur += 1;
+            }
+        }
+        // the helper's last block returns its result: here it goes on in `tail`
+        debug_assert_eq!(cur, base + body.blocks as u32 - 1);
+        let id = self.insts.len() as u32;
+        let void = self.void();
+        self.insts.push(InstDef { op: Op::Br(tail), ty: void });
+        self.def_block.push(Block(cur));
+        self.blocks[cur as usize].push(id);
+
+        // the rest of the cut block, with its terminator, moves to `tail`
+        let rest = self.blocks[b].split_off(k + 1);
+        self.blocks[b].pop();
+        for &i in &rest {
+            self.def_block[i as usize] = tail;
+        }
+        self.blocks[tail.0 as usize] = rest;
+        let id = self.insts.len() as u32;
+        self.insts.push(InstDef { op: Op::Br(Block(base)), ty: void });
+        self.def_block.push(Block(b as u32));
+        self.blocks[b].push(id);
+        // phis of the old block's successors now come from `tail`
+        for s in self.successors(tail.0 as usize) {
+            for &i in &self.blocks[s.0 as usize] {
+                let Op::Phi(inc) = &mut self.insts[i as usize].op else { break };
+                inc.iter_mut().filter(|p| p.1 == Block(b as u32)).for_each(|p| p.1 = tail);
+            }
+        }
+        self.replace_uses(&HashMap::from([(Value::Inst(call), map(body.result))]));
     }
 
     pub fn func_value(&self, f: u32) -> Value {
@@ -1366,6 +1493,7 @@ impl Module {
         if let Some(e) = self.error() {
             return Err(e);
         }
+        self.inline_helpers();
         let b = self.write_bitcode(triple, datalayout);
         match self.error() {
             Some(e) => Err(e),

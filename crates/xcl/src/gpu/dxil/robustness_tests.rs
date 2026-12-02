@@ -116,8 +116,10 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
         let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
         assert!(dis.contains("@xcl_bar = external addrspace(3) global [2 x i32]"), "expected safe barrier storage: {dis}");
         assert!(dis.contains("cmpxchg"), "expected safe barrier cmpxchg: {dis}");
-        assert_eq!(dis.matches("call i32 @xcl.barrier.arrive(").count(), 2);
-        assert_eq!(dis.matches("cmpxchg ").count(), 2, "both barriers share one retry loop");
+        // each barrier carries its own copy of the arrival loop (release and timeout CAS):
+        // the written module has no function but the entry
+        assert!(!dis.contains("@xcl.barrier.arrive") && !dis.contains("define internal"), "helper left as a function: {dis}");
+        assert_eq!(dis.matches("cmpxchg ").count(), 4, "two inlined arrival loops");
     }
     // one hardware wave has nobody to wait for: no safe-barrier counters needed
     let one64 = kernel::translate_compute(&code, o(true, false), &cs([64, 1, 1])).expect("one 64-lane wave");
