@@ -1943,8 +1943,9 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const 
         | mem::PAGE_EXECUTE_READ
         | mem::PAGE_EXECUTE_READWRITE
         | mem::PAGE_EXECUTE_WRITECOPY;
-    let protect = (*mbi).Protect;
-    let cpu = (*mbi).State == mem::MEM_COMMIT && (protect & mem::PAGE_GUARD) == 0 && (protect & READABLE) != 0;
+    let m = mbi.read_unaligned();
+    let protect = m.Protect;
+    let cpu = m.State == mem::MEM_COMMIT && (protect & mem::PAGE_GUARD) == 0 && (protect & READABLE) != 0;
     let gpu = xmem_gpu_visible(address);
     write_xmem_flags(info, (cpu as u32) | ((gpu as u32) << 1));
     1
