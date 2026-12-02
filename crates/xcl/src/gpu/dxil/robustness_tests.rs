@@ -105,7 +105,7 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
     if !crate::gpu::recomp::emit::safe_barrier_wanted() {
         return;
     }
-    let code = prog(&[("S_BARRIER", "ENC_SOPP", &[], None)]);
+    let code = prog(&[("S_BARRIER", "ENC_SOPP", &[], None), ("S_BARRIER", "ENC_SOPP", &[], None)]);
     let o = |wave64, split| KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
     let cs = |threads| CsInterface { threads, user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 };
     // 16 x 16 threads: 8 hardware waves in the split form, 4 native 64-lane ones, 8 of a
@@ -116,6 +116,8 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
         let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
         assert!(dis.contains("@xcl_bar = external addrspace(3) global [2 x i32]"), "expected safe barrier storage: {dis}");
         assert!(dis.contains("cmpxchg"), "expected safe barrier cmpxchg: {dis}");
+        assert_eq!(dis.matches("call i32 @xcl.barrier.arrive(").count(), 2);
+        assert_eq!(dis.matches("cmpxchg ").count(), 2, "both barriers share one retry loop");
     }
     // one hardware wave has nobody to wait for: no safe-barrier counters needed
     let one64 = kernel::translate_compute(&code, o(true, false), &cs([64, 1, 1])).expect("one 64-lane wave");

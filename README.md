@@ -370,6 +370,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   Pipelines used by an earlier run are dequeued for preload before never-used speculative
   pipelines resume building ahead; demanded pipelines still overtake either kind.
 - Direct compute dispatches can split large programs into pipelines built in parallel.
+  With guest LDS, single-wave groups can use any thread-group dimensions for native wave32
+  and wave64 emulated on wave32.
   `XCL_DIRECT_SPLIT_INSTRUCTIONS` sets the target instructions per piece (default 12500,
   zero disables splitting). Loops stay in one piece. A strongly connected component over the
   target gets its own piece, up to four times the target. Larger components and indirect

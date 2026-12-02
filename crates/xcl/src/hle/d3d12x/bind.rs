@@ -2577,6 +2577,10 @@ unsafe fn defer_dispatch_mesh(this: *mut c_void, tp: &Arc<super::real::TwoPassPs
     let record_bytes = tp.record.record_dwords() as u64 * 4;
     let region = batch_region_bytes((groups as u64).saturating_mul(record_bytes));
     let ty = super::list_x::tracked_list_type(this);
+    // (a deferred compute pass is one plain dispatch, not a chain's)
+    if super::real::dispatch_chain::is_chain(tp.compute) {
+        return false;
+    }
     if groups == 0 || defer_check(true, ty, super::capture::on(), 1, region, batch_records_bytes()).is_err() {
         return false;
     }
@@ -2597,6 +2601,9 @@ unsafe fn defer_dispatch_mesh(this: *mut c_void, tp: &Arc<super::real::TwoPassPs
 /// DispatchMesh signature `msig`, its command at UMA address `src`, its count at `count`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::real::TwoPassPso>, pso: usize, raw_pso: usize, sig: usize, msig: DispatchMeshSig, max: u32, src: usize, count: Option<usize>) -> bool {
+    if super::real::dispatch_chain::is_chain(tp.compute) {
+        return false;
+    }
     let record_bytes = tp.record.record_dwords() as u64 * 4;
     let fb_dev = super::real::list_device(this);
     let (fb_va, fb_slot, hint) = match fb_dev.as_ref().and_then(|d| prepare_indirect_feedback(d, pso)) {
@@ -3506,7 +3513,9 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
                 } else {
                     bind_two_pass_stage(this, list, pso, &tp, va, compute)?;
                 }
-                if compute {
+                if compute && super::real::dispatch_chain::is_chain(tp.compute) {
+                    super::real::dispatch_chain::dispatch(list, pso, tp.compute, with(this, |s| s.allocator), [count, 1, 1])?;
+                } else if compute {
                     list.Dispatch(count, 1, 1);
                 } else {
                     pc_dm(this, count * tp.mesh_groups_per_record, 1, 1);
@@ -3714,6 +3723,12 @@ unsafe fn execute_indirect_snapshot(
                 if max == 0 || args == 0 {
                     return Ok(());
                 }
+                // (a compute pass cut into a chain runs its whole form: the group counts are the GPU's)
+                let whole = match super::real::dispatch_chain::whole_ready(tp.compute)? {
+                    super::real::dispatch_chain::Whole::Plain => None,
+                    super::real::dispatch_chain::Whole::Ready(w) => Some(w),
+                    super::real::dispatch_chain::Whole::Late => return Err("the whole form of its compute pass is still being built".into()),
+                };
                 let commands = max as usize * msig.byte_stride as usize;
                 let src = match commands_at {
                     Some((p, n)) if commands <= n => p,
@@ -3749,6 +3764,9 @@ unsafe fn execute_indirect_snapshot(
                 let plan = two_pass_plan(max, records, with(this, |s| s.record_open));
                 let passes = run_two_pass_plan(this, list, &plan, &res_buf, res_va, region, |k, compute, va| {
                     bind_two_pass_stage(this, list, pso, &tp, va, compute)?;
+                    if let Some(w) = whole.as_ref().filter(|_| compute) {
+                        super::real::bind_pipeline_exact(this, pso, w.as_raw() as usize);
+                    }
                     let (s, first) = if compute { (msig.companion_dispatch, at) } else { (sig, at + commands as u64) };
                     pc(this, s, 1, scaled.as_raw() as usize, first + k as u64 * msig.byte_stride as u64, 0, 0);
                     Ok(())

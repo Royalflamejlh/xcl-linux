@@ -9,6 +9,25 @@ use std::collections::{BTreeSet, HashMap};
 const ALL_SGPRS_MASK: u128 = (1u128 << 106) - 1;
 const SCC_LIVE_BIT: u128 = 1u128 << VAR_SCC;
 
+/// What the lazy form of the split wave64 (`mask_exchange`) asks of the address `pc`.
+fn meet_key(lw: &Lw, pc: u64, key: &mut Vec<u64>) {
+    use super::mask_exchange::{How, Item};
+    for it in lw.meet_before.get(&pc).into_iter().flatten() {
+        key.push(match *it {
+            Item::Pair(r) => 1 << 32 | r as u64,
+            Item::Lane { slot, dst, exec } => 2 << 32 | (slot as u64) << 16 | (dst as u64) << 8 | exec as u64,
+            Item::Reduce { slot, dst, op } => 6 << 32 | (slot as u64) << 16 | (dst as u64) << 8 | op as u64,
+        });
+    }
+    key.push(lw.lane_waits.get(&pc).map_or(0, |&(slot, exec)| 3 << 32 | (slot as u64) << 8 | exec as u64));
+    key.push(match lw.how.get(&pc) {
+        None => 0,
+        Some(How::OwnFirst) => 4 << 32,
+        Some(How::LaneBit(n)) => 5 << 32 | *n as u64,
+        Some(How::Folded) => 7 << 32,
+    });
+}
+
 fn is_pure_nop(name: &str) -> bool {
     matches!(
         name,
@@ -554,6 +573,7 @@ pub fn plan(cfg: &Cfg, lw: &Lw) -> Option<Plan> {
                 key.push(sampler.is_some() as u64);
                 key.extend(sampler.into_iter().flatten().map(|&w| w as u64));
                 key.push(match lw.mask_batch_end.get(&d.pc) { None => 0, Some(false) => 1, Some(true) => 2 });
+                key.push(lw.uniform_reads.contains(&d.pc) as u64);
                 // what `Lw::write_mask` asks of this address, for any register a mask can go to
                 if let Some(&l) = lw.whole_live.get(&d.pc) {
                     let sdwa = ext_encoding(d).and_then(|e| crate::gpu::rdna2::field_value(e, &d.words, "SDST"));
@@ -561,6 +581,7 @@ pub fn plan(cfg: &Cfg, lw: &Lw) -> Option<Plan> {
                     key.extend(to.filter(|&r| r <= 126).map(|r| (l >> r) as u64 & 3));
                 }
                 key.push(lw.ps_masks.get(&d.pc).map_or(0, |&f| f as u64 + 1));
+                meet_key(lw, d.pc, &mut key);
                 if d.inst.name == "S_GETPC_B64" {
                     key.push(if param_pc { d.pc.wrapping_sub(blk.pc) } else { d.pc });
                 }
@@ -570,6 +591,9 @@ pub fn plan(cfg: &Cfg, lw: &Lw) -> Option<Plan> {
                 Term::Jump(t) => ("jump", (t as u32, t as u32)),
                 Term::Cond(i, t, f) => {
                     falls &= f == n + 1;
+                    key.push(lw.local_branch.contains(&cfg.insts[i].pc) as u64);
+                    key.push(lw.own_scc.get(&cfg.insts[i].pc).map_or(0, |&m| m as u64 + 1));
+                    meet_key(lw, cfg.insts[i].pc, &mut key);
                     (cfg.insts[i].inst.name, (t as u32, f as u32))
                 }
             };

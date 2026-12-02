@@ -77,6 +77,15 @@ SGPRs of both halves and the tests fail if they ever differ.
   for groups of one console wave in the HLSL path only (the direct translator always spins for
   compute and mesh).
 
+For direct compute dispatches split across pipelines, a group of full console waves can
+carry the exchange state through scratch. A signal and its bounded wait stay in one piece.
+All threads meet at the piece exit and copy the arrival counters and both banks of slots.
+The next piece assigns logical thread IDs again, restores the shared words and synchronises
+before following each lane's continuation. Each console wave keeps its own exchange count,
+including when other waves skip the piece. The guest LDS, with the exchange words at its top,
+is copied the same way. A group of several console waves is then cut only before a block that
+every thread reaches once without returning, so guest barriers pair as in the whole program.
+
 A console wave whose upper half does not exist (group of 32 or 96 threads) exchanges with
 nobody: the missing lanes count as inactive (ballot bits 0), exactly as on the console. The
 GS phase of ES+GS runs in the lower half only (≤ 21 primitives), likewise without a partner.
@@ -151,6 +160,61 @@ choice, so their exchange counts stay in step. Geometry mode (ES → GS through 
 has no liveness pass: its masks are exchanged as before, except those two kinds (no
 destination, 0 in every lane), which are the same in both halves either way.
 `XCL_X64_ALL_MASKS=1` exchanges every mask (for comparison).
+
+### Idioms
+
+Sequences around a whole-wave value that are exact without its exchange (`gpu/dxil/idioms.rs`,
+the direct translator's compute and mesh programs without LDS; `XCL_WAVE64_IDIOMS=0` turns them
+off, and is part of the translated cache's identity and the warm pipeline library's settings).
+
+**A local vote.** `s_cbranch_execz` forward over lane work: the `if` of a shader
+(`v_cmp`, `s_and_saveexec_b64`, `s_cbranch_execz`, the body, `s_or_b64 exec, exec, saved`). A
+half with no lane in EXEC loses nothing by skipping the body whatever the other half does, so
+the branch reads each half's own word and the compare stays in its half; the halves may take
+different sides. It holds when, between the branch and its target,
+- every instruction is per-lane work under EXEC, scalar arithmetic or a plain scalar load: no
+  `v_readlane` / `v_readfirstlane` / `v_writelane`, no `ds_*`, no coherent scalar load, no
+  `s_barrier`, nothing indirect or relative, and no mask that is itself exchanged (the halves
+  would meet out of step);
+- branches go forward and stay inside, and none comes in from outside;
+- EXEC stays within the EXEC at the branch on every path (`s_and_saveexec_b64`, `s_and_b64`,
+  `s_andn2_b64`, `s_or_b64` / `s_xor_b64` / `s_mov_b64` of pairs known to be within it, compares);
+- no SGPR written there, SCC included, is read after the target, and EXEC is not read whole
+  at the target if it was written.
+
+**The saved EXEC's return.** At the target of such a vote, `s_or_b64 exec, exec, s` with `s`
+the EXEC that `s_and_saveexec_b64` saved right before the branch gives `s`: EXEC there is
+within it. A whole read of EXEC after the `if` then asks for `s` and not for the compare.
+
+**A uniform first lane.** `v_readfirstlane` of a value every lane of EXEC holds: the compiler's
+scalar arithmetic that has no scalar instruction (float conversion, reciprocal, a 0 / 1 from a
+scalar condition), done in a VGPR and read back. When both halves have a running lane in EXEC
+each reads its own first one, the same value; when one has none the halves exchange as before
+(EXEC is still read whole, so both know). A value is known to be in every lane of EXEC when,
+in its block and after the last write of EXEC, it came from plain VALU instructions whose
+operands (an accumulator's or a 16-bit result's destination included) are scalars or such
+values again, and whose lane masks (`v_cndmask_b32`'s, a carry in, `v_div_fmas_f32`'s VCC)
+have one bit for all of EXEC's lanes (`s_cselect_b64` of EXEC and constants, bitwise 64-bit
+operations and compares of such operands). Not a lane's rank or index (`v_mbcnt`), a
+cross-lane read, a carry out, an SDWA / DPP form, nor a memory load: another wave may write
+that memory between the halves' loads.
+
+**A scalar constant.** `s_movk_i32`, `s_cmovk_i32`, `s_addk_i32`, `s_mulk_i32` and `s_cmpk_*`
+read and write the registers they name, and `s_waitcnt_*cnt` and `s_version` none; the mask
+demand took every SOPK instruction for one that may read any register, so a compare before any
+of them was exchanged.
+
+On a retail pack's 9 442 distinct wave64 compute and mesh programs without LDS
+(`retail_wave64_compute_exchange_census`, ignored, `XCL_SAMPLE_RPF`): 157 393 exchanged compares
+without the idioms, 114 214 with the votes, 90 743 with the constants too; 38 702 of 57 884
+`v_readfirstlane` are uniform. Of the compares still exchanged, 66 037 are read by an
+`s_cbranch_execz` whose side is more than lane work (an export count, another lane's value, a
+scalar read later) or holds such a vote.
+
+The decision is made with the mask demand (`mask_exchange.rs`): the votes are assumed local,
+and one whose side turns out to exchange a compare, or to be followed by a whole read of the
+EXEC it wrote, is taken back until nothing changes. `Kernel::exchange_sites` counts the places
+where the halves meet in a translation.
 
 ## Cost
 

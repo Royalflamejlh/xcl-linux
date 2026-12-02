@@ -71,6 +71,20 @@ struct FuncDecl {
     ty: Ty,
     attrs: FnAttrs,
     defined: bool,
+    helper_body: Option<Box<HelperBody>>,
+}
+
+const BARRIER_ARRIVE: &str = "xcl.barrier.arrive";
+const SPIN_WAIT: &str = "xcl.spin.wait";
+
+/// An internal function with instructions in block order and a final value return.
+/// Its SSA numbers count arguments first, then non-void instructions.
+#[derive(Clone)]
+struct HelperBody {
+    blocks: usize,
+    args: u32,
+    instructions: Vec<InstDef>,
+    result: Value,
 }
 
 /// Function attribute sets DXIL intrinsics use.
@@ -218,6 +232,7 @@ enum Op {
     Unreachable,
 }
 
+#[derive(Clone)]
 struct InstDef {
     op: Op,
     ty: Ty,
@@ -271,6 +286,7 @@ pub struct Module {
     def_block: Vec<Block>,
     blocks: Vec<Vec<u32>>,
     preserve_block_boundary: Vec<bool>,
+    pub(super) has_spin_exchange: bool,
     cur: Block,
     insert_before_term: bool,
     md: Vec<MdDef>,
@@ -302,6 +318,7 @@ impl Module {
             blocks: vec![Vec::new()],
             preserve_block_boundary: vec![false],
             flat_reads: Vec::new(),
+            has_spin_exchange: false,
             cur: Block(0),
             insert_before_term: false,
             md: Vec::new(),
@@ -499,7 +516,7 @@ impl Module {
             return f;
         }
         let f = self.funcs.len() as u32;
-        self.funcs.push(FuncDecl { name: name.to_string(), ty, attrs, defined: false });
+        self.funcs.push(FuncDecl { name: name.to_string(), ty, attrs, defined: false, helper_body: None });
         self.func_ids.insert(name.to_string(), f);
         f
     }
@@ -515,6 +532,166 @@ impl Module {
         }
         self.funcs[f as usize].defined = true;
         f
+    }
+
+    /// Participating lanes fence their exchange stores, elect one lane to signal and
+    /// poll the partner, broadcast its result and fence before loading the peer slots.
+    /// Failure stays latched in the sign bit. Otherwise a missing partner returns zero and a successful exchange returns one.
+    pub(super) fn spin_wait(&mut self, own: Value, other: Value, epoch: Value, partners: Value, prior: Value) -> Value {
+        let f = if let Some(&f) = self.func_ids.get(SPIN_WAIT) {
+            f
+        } else {
+            let ptr = self.type_of(own);
+            let word = self.i32();
+            let bit = self.i1();
+            let void = self.void();
+            let pair = self.ty(TypeDef::Struct(None, vec![word, bit]));
+            let ty = self.func_ty(word, &[ptr, ptr, word, word, word]);
+            let f = self.declare(SPIN_WAIT, ty, FnAttrs::NoDuplicate);
+            let barrier_ty = self.func_ty(void, &[word, word]);
+            let fence = self.declare("dx.op.barrier", barrier_ty, FnAttrs::NoDuplicate);
+            let first_ty = self.func_ty(bit, &[word]);
+            let first = self.declare("dx.op.waveIsFirstLane", first_ty, FnAttrs::NoUnwind);
+            let ballot_ty = self.func_ty(word, &[word, bit]);
+            let count = self.declare("dx.op.waveAllOp", ballot_ty, FnAttrs::NoUnwind);
+            let read_ty = self.func_ty(word, &[word, word]);
+            let read = self.declare("dx.op.waveReadLaneFirst.i32", read_ty, FnAttrs::NoUnwind);
+            let fence_args = vec![self.i32c(80), self.i32c(super::ops::barrier::TGSM_FENCE)];
+            let first_op = self.i32c(110);
+            let count_op = self.i32c(135);
+            let read_op = self.i32c(118);
+            let yes = self.i1c(true);
+            let [own, other, epoch, partners, prior] = [0, 1, 2, 3, 4].map(Value::Inst);
+            let [outer, participating_lanes, entry, poll, threshold, budget, timeout, raced, success, exit, end] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(Block);
+            let zero = self.i32c(0);
+            let one = self.i32c(1);
+            let fail = self.i32c(0x8000_0000);
+            let limit = self.i32c(1 << 20);
+            let mut instructions = Vec::new();
+            let mut next = 5;
+            let mut emit = |ty, op| {
+                let value = Value::Inst(next);
+                if ty != void { next += 1; }
+                instructions.push(InstDef { ty, op });
+                value
+            };
+            let alive = emit(bit, Op::Cmp(Pred::SGe, prior, zero));
+            let present = emit(bit, Op::Cmp(Pred::Ne, partners, zero));
+            let participating = emit(bit, Op::Bin(BinOp::And, alive, present, 0));
+            let skipped = emit(word, Op::Select(alive, zero, prior));
+            emit(void, Op::CondBr(participating, participating_lanes, end));
+            let need = emit(word, Op::Bin(BinOp::Mul, epoch, partners, 0));
+            emit(void, Op::Call(fence, fence_args.clone()));
+            let lanes = emit(word, Op::Call(count, vec![count_op, yes]));
+            let first = emit(bit, Op::Call(first, vec![first_op]));
+            emit(void, Op::CondBr(first, entry, exit));
+
+            // Either counter reaching its high bit invalidates the exchange.
+            let old = emit(word, Op::AtomicRmw(RmwOp::Add, own, lanes));
+            let after = emit(word, Op::Bin(BinOp::Add, old, lanes, 0));
+            let bounds = emit(word, Op::Bin(BinOp::Or, old, after, 0));
+            let bounds = emit(word, Op::Bin(BinOp::Or, bounds, need, 0));
+            let bad = emit(bit, Op::Cmp(Pred::SLt, bounds, zero));
+            emit(void, Op::CondBr(bad, exit, poll));
+
+            let n = emit(word, Op::Phi(Vec::new()));
+            let c = emit(word, Op::AtomicRmw(RmwOp::Add, other, zero));
+            let failed = emit(bit, Op::Cmp(Pred::SLt, c, zero));
+            emit(void, Op::CondBr(failed, exit, threshold));
+
+            let done = emit(bit, Op::Cmp(Pred::UGe, c, need));
+            emit(void, Op::CondBr(done, success, budget));
+
+            let n1 = emit(word, Op::Bin(BinOp::Add, n, one, 0));
+            let out = emit(bit, Op::Cmp(Pred::UGe, n1, limit));
+            emit(void, Op::CondBr(out, timeout, poll));
+
+            // At timeout, publish failure only if the peer has not advanced.
+            let marked = emit(word, Op::Bin(BinOp::Or, c, fail, 0));
+            let exchanged = emit(pair, Op::CmpXchg(other, c, marked));
+            let actual = emit(word, Op::Extract(exchanged, 0));
+            let marked_partner = emit(bit, Op::Cmp(Pred::Eq, actual, c));
+            let already_failed = emit(bit, Op::Cmp(Pred::SLt, actual, zero));
+            let failed = emit(bit, Op::Bin(BinOp::Or, marked_partner, already_failed, 0));
+            emit(void, Op::CondBr(failed, exit, raced));
+
+            let done = emit(bit, Op::Cmp(Pred::UGe, actual, need));
+            emit(void, Op::CondBr(done, success, poll));
+
+            emit(void, Op::Br(exit));
+            let result = emit(word, Op::Phi(vec![(one, participating_lanes), (fail, entry), (fail, poll), (fail, timeout), (one, success)]));
+            let result = emit(word, Op::Call(read, vec![read_op, result]));
+            emit(void, Op::Call(fence, fence_args));
+            emit(void, Op::Br(end));
+            let result = emit(word, Op::Phi(vec![(skipped, outer), (result, exit)]));
+            // Close the polling phi now that its two backedges have SSA numbers.
+            let poll_count = instructions.iter_mut().find(|i| matches!(&i.op, Op::Phi(v) if v.is_empty())).unwrap();
+            poll_count.op = Op::Phi(vec![(zero, entry), (n1, budget), (n1, raced)]);
+            self.funcs[f as usize].helper_body = Some(Box::new(HelperBody { args: 5, blocks: 11, instructions, result }));
+            f
+        };
+        self.call(f, &[own, other, epoch, partners, prior])
+    }
+
+    /// Signal one hardware wave's arrival and wait for its barrier generation to advance.
+    pub(super) fn barrier_arrive(&mut self, alive: Value, state: Value) -> Value {
+        if let Some(&f) = self.func_ids.get(BARRIER_ARRIVE) { return self.call(f, &[alive, state]); }
+        let word = self.i32();
+        let ptr = self.ptr(word, 3);
+        let bit = self.i1();
+        let void = self.void();
+        let pair = self.ty(TypeDef::Struct(None, vec![word, bit]));
+        let ty = self.func_ty(word, &[ptr, ptr]);
+        let f = self.declare(BARRIER_ARRIVE, ty, FnAttrs::NoDuplicate);
+        let [zero, one, shift, arrived_mask, generation_step, limit, neg1] =
+            [0, 1, 12, 0xfff, 0x1000, 1 << 20, u32::MAX].map(|v| self.i32c(v));
+        let [entry, poll, check, release, retry, timeout, done] = [0, 1, 2, 3, 4, 5, 6].map(Block);
+        let mut instructions = Vec::new();
+        let mut next = 2;
+        let mut emit = |ty, op| {
+            let value = Value::Inst(next);
+            if ty != void { next += 1; }
+            instructions.push(InstDef { ty, op });
+            value
+        };
+        let alive_ptr = Value::Inst(0);
+        let state_ptr = Value::Inst(1);
+        let old = emit(word, Op::AtomicRmw(RmwOp::Add, state_ptr, one));
+        let gen = emit(word, Op::Bin(BinOp::LShr, old, shift, 0));
+        let base = emit(word, Op::Bin(BinOp::Shl, gen, shift, 0));
+        let new_state = emit(word, Op::Bin(BinOp::Add, base, generation_step, 0));
+        emit(void, Op::Br(poll));
+
+        let n = emit(word, Op::Phi(Vec::new()));
+        let state_now = emit(word, Op::AtomicRmw(RmwOp::Add, state_ptr, zero));
+        let now_gen = emit(word, Op::Bin(BinOp::LShr, state_now, shift, 0));
+        let advanced = emit(bit, Op::Cmp(Pred::Ne, now_gen, gen));
+        emit(void, Op::CondBr(advanced, done, check));
+
+        let remaining = emit(word, Op::AtomicRmw(RmwOp::Add, alive_ptr, zero));
+        let none = emit(bit, Op::Cmp(Pred::SLe, remaining, zero));
+        let arrived = emit(word, Op::Bin(BinOp::And, state_now, arrived_mask, 0));
+        let ready = emit(bit, Op::Cmp(Pred::UGe, arrived, remaining));
+        let release_now = emit(bit, Op::Bin(BinOp::Or, none, ready, 0));
+        emit(void, Op::CondBr(release_now, release, retry));
+
+        let cas = emit(pair, Op::CmpXchg(state_ptr, state_now, new_state));
+        let actual = emit(word, Op::Extract(cas, 0));
+        let won = emit(bit, Op::Cmp(Pred::Eq, actual, state_now));
+        emit(void, Op::CondBr(won, done, retry));
+
+        let exhausted = emit(bit, Op::Cmp(Pred::UGe, n, limit));
+        let n1 = emit(word, Op::Bin(BinOp::Add, n, one, 0));
+        emit(void, Op::CondBr(exhausted, timeout, poll));
+
+        emit(word, Op::AtomicRmw(RmwOp::Add, alive_ptr, neg1));
+        emit(pair, Op::CmpXchg(state_ptr, state_now, new_state));
+        emit(void, Op::Br(done));
+        let result = emit(word, Op::Phi(vec![(one, poll), (one, release), (zero, timeout)]));
+        let count = instructions.iter_mut().find(|i| matches!(&i.op, Op::Phi(v) if v.is_empty())).unwrap();
+        count.op = Op::Phi(vec![(zero, entry), (n1, retry)]);
+        self.funcs[f as usize].helper_body = Some(Box::new(HelperBody { args: 2, blocks: 7, instructions, result }));
+        self.call(f, &[alive, state])
     }
 
     pub fn func_value(&self, f: u32) -> Value {
@@ -995,9 +1172,11 @@ impl Module {
         for f in self.funcs.iter().enumerate().filter(|(i, _)| fused[*i]).map(|x| x.1) {
             // [type, cc, isproto, linkage, paramattr, align, section, visibility,
             //  gc, unnamed_addr, prologue, dllstorage, comdat, prefix, personality]
+            let proto = !f.defined && f.helper_body.is_none();
+            let linkage = if f.helper_body.is_some() { LINKAGE_INTERNAL } else { LINKAGE_EXTERNAL };
             w.record(
                 MODULE_CODE_FUNCTION,
-                &[f.ty.0 as u64, 0, (!f.defined) as u64, LINKAGE_EXTERNAL, f.attrs.index(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                &[f.ty.0 as u64, 0, proto as u64, linkage, f.attrs.index(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             );
         }
 
@@ -1087,13 +1266,34 @@ impl Module {
         for &b in &order {
             for k in 0..self.blocks[b].len() {
                 let i = self.blocks[b][k] as usize;
-                self.write_inst(&mut w, &ab, i, inst_id, &abs, &pos, &mut operands);
+                self.write_inst(&mut w, &ab, &self.insts[i], inst_id, &abs, &pos, &mut operands);
                 if !self.is_void(self.insts[i].ty) {
                     inst_id += 1;
                 }
             }
         }
         w.end_block();
+
+        // The entry is declared when the Shader is created, before any helper.
+        for (f, used) in self.funcs.iter().zip(&fused) {
+            if let (true, Some(body)) = (used, &f.helper_body) {
+                let local_abs = |v| match v {
+                    Value::Inst(i) => inst_base + u64::from(i),
+                    v => abs(v),
+                };
+                w.enter_block_with_width(BLOCK_FUNCTION, 4);
+                let ab = FuncAbbrevs::define(&mut w);
+                let pos: Vec<_> = (0..body.blocks as u32).map(Some).collect();
+                w.record(FUNC_CODE_DECLAREBLOCKS, &[body.blocks as u64]);
+                let mut next = inst_base + u64::from(body.args);
+                for inst in &body.instructions {
+                    self.write_inst(&mut w, &ab, inst, next, &local_abs, &pos, &mut operands);
+                    if !self.is_void(inst.ty) { next += 1; }
+                }
+                w.record(FUNC_CODE_INST_RET, &[next - local_abs(body.result)]);
+                w.end_block();
+            }
+        }
 
         w.end_block(); // module
         w.finish()
@@ -1111,7 +1311,7 @@ impl Module {
         let mut work = Vec::new();
         let mark = |v: Value, g: &mut [bool], f: &mut [bool], c: &mut [bool], w: &mut Vec<Value>| match v {
             Value::Global(i) if !g[i as usize] => { g[i as usize] = true; w.push(v); }
-            Value::Func(i) => f[i as usize] = true,
+            Value::Func(i) if !f[i as usize] => { f[i as usize] = true; w.push(v); }
             Value::Const(i) if !c[i as usize] => { c[i as usize] = true; w.push(v); }
             _ => {}
         };
@@ -1136,6 +1336,15 @@ impl Module {
         }
         while let Some(v) = work.pop() {
             match v {
+                Value::Func(f) => if let Some(body) = &self.funcs[f as usize].helper_body {
+                    for inst in &body.instructions {
+                        if let Op::Call(callee, _) = &inst.op {
+                            mark(Value::Func(*callee), &mut gused, &mut fused, &mut cused, &mut work);
+                        }
+                        inst.op.for_each_operand(|v| mark(v, &mut gused, &mut fused, &mut cused, &mut work));
+                    }
+                    mark(body.result, &mut gused, &mut fused, &mut cused, &mut work);
+                },
                 Value::Global(g) => if let Some(init) = self.globals[g as usize].init {
                     mark(init, &mut gused, &mut fused, &mut cused, &mut work);
                 },
@@ -1287,7 +1496,7 @@ impl Module {
         &self,
         w: &mut BitWriter,
         ab: &FuncAbbrevs,
-        i: usize,
+        inst: &InstDef,
         inst_id: u64,
         abs: &dyn Fn(Value) -> u64,
         pos: &[Option<u32>],
@@ -1310,7 +1519,7 @@ impl Module {
             }
         };
         ops.clear();
-        match &self.insts[i].op {
+        match &inst.op {
             Op::Bin(op, a, b, flags) => {
                 if *flags == 0 {
                     w.emit_abbrev(ab.binop, ABBREV_BINOP, &[rel(*a), rel(*b), *op as u64]);
@@ -1330,7 +1539,7 @@ impl Module {
                 w.emit_abbrev(ab.call, ABBREV_CALL, ops);
             }
             Op::Phi(inc) => {
-                ops.push(self.insts[i].ty.0 as u64);
+                ops.push(inst.ty.0 as u64);
                 // incoming edges from unreachable (unwritten) blocks are dropped
                 for &(v, b) in inc.iter().filter(|(_, b)| pos.get(b.0 as usize).copied().flatten().is_some()) {
                     ops.push(signed(inst_id as i64 - abs(v) as i64));
@@ -1341,9 +1550,9 @@ impl Module {
             Op::Load(p, align) => {
                 let a = if *align == 0 { 0 } else { align.trailing_zeros() as u64 + 1 };
                 if a == 3 {
-                    w.emit_abbrev(ab.load, ABBREV_LOAD, &[rel(*p), self.insts[i].ty.0 as u64]);
+                    w.emit_abbrev(ab.load, ABBREV_LOAD, &[rel(*p), inst.ty.0 as u64]);
                 } else {
-                    w.record(FUNC_CODE_INST_LOAD, &[rel(*p), self.insts[i].ty.0 as u64, a, 0]);
+                    w.record(FUNC_CODE_INST_LOAD, &[rel(*p), inst.ty.0 as u64, a, 0]);
                 }
             }
             Op::Store(p, v, align) => {

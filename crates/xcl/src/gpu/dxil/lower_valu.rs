@@ -1053,14 +1053,39 @@ impl Lw {
                 }
             }
             "v_readfirstlane_b32" => {
+                // every lane has the value: this half's own first lane (`mask_exchange::How`)
+                if self.how.get(&self.pc) == Some(&super::mask_exchange::How::OwnFirst) {
+                    let (l, _) = self.own_first();
+                    let t = self.s.wave_read_lane_at(a, l);
+                    self.write32(&dst, t);
+                    return Ok(());
+                }
+                if let Some(&(slot, exec)) = self.lane_waits.get(&self.pc) {
+                    let l = if exec {
+                        None
+                    } else {
+                        let (el, eh) = self.exec_mask();
+                        Some(self.first_lane(el, eh))
+                    };
+                    self.keep_lane(slot, a, l);
+                    return Ok(());
+                }
                 let (el, eh) = self.exec_mask();
-                let l = self.first_lane(el, eh);
-                let t = self.read_lane_uniform(a, l);
+                let t = if self.uniform_reads.contains(&d.pc) {
+                    self.read_first_lane_uniform(a, el, eh)?
+                } else {
+                    let l = self.first_lane(el, eh);
+                    self.read_lane_uniform(a, l)
+                };
                 self.write32(&dst, t);
                 return Ok(());
             }
             "v_readlane_b32" => {
                 let l = self.andc(b, wmask);
+                if let Some(&(slot, _)) = self.lane_waits.get(&self.pc) {
+                    self.keep_lane(slot, a, Some(l));
+                    return Ok(());
+                }
                 let t = self.read_lane_uniform(a, l);
                 self.write32(&dst, t);
                 return Ok(());
@@ -1253,6 +1278,21 @@ impl Lw {
             return err(d, "VOPC");
         }
         let (mut ua, mut ub) = (u[0].w(), u[1].w());
+        // a scalar compared with the lane's number: its lane, when EXEC has it
+        // (`mask_exchange::How`)
+        if let Some(&super::mask_exchange::How::LaneBit(n)) = self.how.get(&d.pc) {
+            let s = if n == 0 { ua } else { ub };
+            let dst = self.vopc_dst(d, cmpx, outs);
+            let (el, eh) = (self.sreg(126), self.sreg(127));
+            let (k, one, z) = (self.andc(s, 31), self.c(1), self.c(0));
+            let bit = self.shl(one, k);
+            let h = self.lshrc(s, 5);
+            let (lower, upper) = (self.cmpc(Pred::Eq, h, 0), self.cmpc(Pred::Eq, h, 1));
+            let (lo, hi) = (self.sel(lower, bit, z), self.sel(upper, bit, z));
+            let (lo, hi) = (self.and(lo, el), self.and(hi, eh));
+            self.write64(&dst, lo, hi);
+            return Ok(());
+        }
         let half = |s: &mut Self, i: u64, v: Value| if m.opsel >> i & 1 == 1 { s.lshrc(v, 16) } else { s.andc(v, 0xFFFF) };
         let ty = match ty {
             "f16" => {
@@ -1519,6 +1559,16 @@ impl Lw {
 
     pub fn vopc_write(&mut self, d: &Decoded, cmpx: bool, outs: &[&Operand], cond: Value) -> LResult<()> {
         let dst = self.vopc_dst(d, cmpx, outs);
+        // split form: scalars compared, so every lane of both halves has `cond` and the
+        // mask is EXEC or 0 (`mask_exchange::uniform_compare`)
+        if self.split && self.guard_override.is_none() && self.mask_override.is_none() && !self.local_masks
+            && super::idioms::enabled() && matches!(dst, Dst::S(_)) && super::mask_exchange::uniform_compare(d) {
+            let (el, eh) = (self.sreg(126), self.sreg(127));
+            let z = self.c(0);
+            let (lo, hi) = (self.sel(cond, el, z), self.sel(cond, eh, z));
+            self.write64(&dst, lo, hi);
+            return Ok(());
+        }
         self.write_mask(&dst, cond);
         Ok(())
     }

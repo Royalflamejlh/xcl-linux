@@ -21,8 +21,11 @@ fn prog(list: &[(&str, &str, &[(&str, u64)], Option<u32>)]) -> Vec<u8> {
 #[test]
 fn a_single_split_wave_of_a_compute_group_exchanges_without_a_group_barrier() {
     use crate::gpu::recomp::CsInterface;
-    // v1 = lane 32's v0: the lower half needs the upper half's value
-    let code = prog(&[("V_READLANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256), ("SRC1", 160)], None)]);
+    // s1 = lane 32's v0, and a read of it: the lower half needs the upper half's value
+    let code = prog(&[
+        ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256), ("SRC1", 160)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 1)], None),
+    ]);
     let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
     let dis = |threads: u32, code: &[u8]| {
         let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
@@ -81,6 +84,7 @@ fn a_single_split_wave_of_a_compute_group_exchanges_without_a_group_barrier() {
         ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 138), ("VSRC1", 0)], None),
         ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)], None),
         ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256), ("SRC1", 160)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 1)], None),
     ]);
     let d = dis(64, &with_lds).unwrap();
     assert_eq!(syncs(&d), 1, "a group barrier at the exchange (LDS):
@@ -155,10 +159,39 @@ fn split_lds_reads_meet_after_writes() {
         let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
         let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
         let d = super::validate::disassemble(&super::kernel::translate_compute(&prog(list), o, &cs).unwrap_or_else(|e| panic!("{threads} threads: {e}")).dxil).unwrap();
-        d.matches("atomicrmw").count()
+        let total = d.matches("atomicrmw").count();
+        let calls = d.matches("call i32 @xcl.spin.wait(").count();
+        if calls == 0 { return total; }
+        let mut exchanges = d.lines().filter_map(|l| l.split_once("call i32 @xcl.spin.wait("))
+            .map(|(_, args)| args.split_once(", ").unwrap())
+            .map(|(own, rest)| (own, rest.split_once(", ").unwrap().0));
+        let counters = exchanges.next().unwrap();
+        assert!(exchanges.all(|args| args == counters), "every exchange uses the same arrival counters");
+        let body = d.split_once("define internal i32 @xcl.spin.wait(").unwrap().1.split_once("\n}").unwrap().0;
+        assert_eq!(body.matches("atomicrmw add ").count(), 2);
+        assert_eq!(body.matches("cmpxchg ").count(), 1);
+        // The no-partner edge skips both fences. Participating lanes reconverge
+        // at the broadcast after the leader finishes polling.
+        let bypass = body.lines().find(|l| l.trim_start().starts_with("br i1 ")).unwrap();
+        let exit = bypass.rsplit_once("label %").unwrap().1.trim();
+        let (sync, joined) = body.split_once(&format!("<label>:{exit} ")).unwrap();
+        let skipped = sync.lines().find(|l| l.contains(" = select i1 ") && l.ends_with(", i32 0, i32 %4")).unwrap();
+        let skipped = skipped.trim().split_once(" = ").unwrap().0;
+        assert!(joined.lines().nth(1).unwrap().contains(&format!("phi i32 [ {skipped},")));
+        let (before, after) = sync.split_once("call i32 @dx.op.waveReadLaneFirst.i32(").unwrap();
+        assert_eq!(before.matches("call void @dx.op.barrier(i32 80, i32 8)").count(), 1);
+        assert_eq!(after.matches("call void @dx.op.barrier(i32 80, i32 8)").count(), 1);
+        let elected = before.lines().find(|l| l.contains(" = call i1 @dx.op.waveIsFirstLane(")).unwrap();
+        let predicate = elected.trim().split_once(" = ").unwrap().0;
+        let branch = before.lines().find(|l| l.trim_start().starts_with(&format!("br i1 {predicate},"))).unwrap();
+        let done = branch.rsplit_once("label %").unwrap().1.trim();
+        let (_, broadcast) = before.split_once(&format!("<label>:{done} ")).unwrap();
+        assert!(broadcast.lines().nth(1).unwrap().contains("phi i32 [ 1,"));
+        total - 2 + 2 * calls
     };
     for threads in [64, 128] {
         assert_eq!(atomics(threads, &[write, read]), atomics(threads, &[write]) + 2, "{threads} threads");
+        assert_eq!(atomics(threads, &[write, read, write]), atomics(threads, &[write]) + 4, "{threads} threads");
     }
     assert_eq!(atomics(32, &[write, read]), atomics(32, &[write]), "32 threads: no partner half");
 }
