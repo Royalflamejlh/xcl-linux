@@ -441,7 +441,21 @@ pub fn translate(
     rodata: &[(u32, Vec<u32>)],
     ps_inputs: Option<&[SigElement]>,
 ) -> Result<Kernel, String> {
-    translate_with_stats(code, o, ms, rodata, ps_inputs).map(|(k, _)| k)
+    translate_with_packing(code, o, ms, rodata, ps_inputs, true)
+}
+
+/// [`translate`] with explicit control over console-register PS input packing (`pack_ps_inputs`).
+/// Pass `true` when paired with Direct-DXIL `Entry::PixelPacked` (or unlinked), and `false`
+/// when paired with an unpacked (e.g. HLSL fallback) pixel shader.
+pub fn translate_with_packing(
+    code: &[u8],
+    o: KernelOptions,
+    ms: &MsInterface,
+    rodata: &[(u32, Vec<u32>)],
+    ps_inputs: Option<&[SigElement]>,
+    pack_ps_inputs: bool,
+) -> Result<Kernel, String> {
+    translate_with_stats_packing(code, o, ms, rodata, ps_inputs, pack_ps_inputs).map(|(k, _)| k)
 }
 
 /// [`translate`] plus static barrier-agreement counts for tests and census diagnostics.
@@ -451,6 +465,17 @@ pub fn translate_with_stats(
     ms: &MsInterface,
     rodata: &[(u32, Vec<u32>)],
     ps_inputs: Option<&[SigElement]>,
+) -> Result<(Kernel, BarrierStats), String> {
+    translate_with_stats_packing(code, o, ms, rodata, ps_inputs, true)
+}
+
+fn translate_with_stats_packing(
+    code: &[u8],
+    o: KernelOptions,
+    ms: &MsInterface,
+    rodata: &[(u32, Vec<u32>)],
+    ps_inputs: Option<&[SigElement]>,
+    pack_ps_inputs: bool,
 ) -> Result<(Kernel, BarrierStats), String> {
     if !o.wave64 {
         return Err("native MS requires wave64".into());
@@ -465,7 +490,7 @@ pub fn translate_with_stats(
     std::thread::Builder::new()
         .name("xcl-dxil-native-ms".into())
         .stack_size(256 << 20)
-        .spawn(move || translate_on_this_thread(&code, o, &ms, rodata, ps_inputs.as_deref()))
+        .spawn(move || translate_on_this_thread(&code, o, &ms, rodata, ps_inputs.as_deref(), pack_ps_inputs))
         .map_err(|e| format!("translator thread: {e}"))?
         .join()
         .map_err(|e| {
@@ -484,6 +509,7 @@ fn translate_on_this_thread(
     ms: &MsInterface,
     rodata: Vec<(u32, Vec<u32>)>,
     ps_inputs: Option<&[SigElement]>,
+    pack_ps_inputs: bool,
 ) -> Result<(Kernel, BarrierStats), String> {
     // 1. Decode and screen raw instruction stream (before CFG/waterfall transforms).
     let mut off = 0usize;
@@ -549,12 +575,29 @@ fn translate_on_this_thread(
             }
         }
         Some(ins) => {
-            for e in ranked(ins, false) {
+            let user_ins = ranked(ins, false);
+            let use_packed = pack_ps_inputs && super::lower_gfx::ps_needs_packed_isg1(ins);
+            let layout = use_packed.then(|| super::lower_gfx::packed_user_layout(&user_ins));
+            for (idx, e) in user_ins.iter().enumerate() {
+                let (desc, start_chan, cols) = if let Some(ref lay) = layout {
+                    let p = lay[idx];
+                    (
+                        GSig::user(&e.name, e.index, gct(e.component_type), p.cols).at(p.reg, p.start_chan),
+                        p.start_chan,
+                        p.cols,
+                    )
+                } else {
+                    (GSig::user(&e.name, e.index, gct(e.component_type), 4), 0u8, 4u8)
+                };
                 let matched = ms_slots
                     .iter()
                     .position(|o| o.system_value == 0 && o.name.eq_ignore_ascii_case(&e.name) && o.index == e.index)
-                    .map_or([None; 4], |k| alloc_stage(k, 4));
-                out_descs.push((GSig::user(&e.name, e.index, gct(e.component_type), 4), 4, matched));
+                    .map_or([None; 4], |k| {
+                        let mut s = alloc_stage(k, start_chan + cols);
+                        s.rotate_left(start_chan as usize);
+                        s
+                    });
+                out_descs.push((desc, cols, matched));
             }
             for (k, o) in ms_slots.iter().enumerate() {
                 if matches!(o.system_value, 2 | 3) {
@@ -1299,6 +1342,219 @@ mod tests {
         let extra = enc("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None);
         assert!(translate(&[extra, code.clone()].concat(), default_opts(), &ms, &[], None).err().unwrap().contains("one allocation"));
         assert!(translate(&code, default_opts(), &MsInterface { threads: 32, ..ms }, &[], None).is_err());
+    }
+
+    #[test]
+    fn direct_dxil_native_mesh_packed_ps_fits_budget_and_links_isg1() {
+        use super::super::kernel::{translate_pixel, translate_pixel_packed};
+        use crate::gpu::dxbc;
+        use crate::gpu::recomp::PsInterface;
+        let (ms_code, mut ms) = basic_fixture();
+        let el = |name: &str, index: u32, ct: u32, reg: u32, mask: u8| SigElement {
+            name: name.into(),
+            index,
+            system_value: 0,
+            component_type: ct,
+            register: reg,
+            mask,
+            rw_mask: mask,
+            stream: 0,
+        };
+        // 19 user elements packed into 13 console registers (20-row unpacked -> 14-row packed):
+        // includes .xy/.zw pairs, .xyz/.w pairs, ct=1 (U32), ct=6 (F16), and nointerpolation.
+        let ps_inputs = vec![
+            SigElement { name: "SV_Position".into(), index: 0, system_value: 1, component_type: 3, register: 0, mask: 0xF, rw_mask: 0xF, stream: 0 },
+            el("COLOR", 0, 6, 1, 0xF),
+            el("COLOR", 1, 6, 2, 0xF),
+            el("COLOR", 3, 1, 3, 0x1),
+            el("TEXCOORD", 20, 1, 3, 0x2),
+            el("TEXCOORD", 0, 3, 4, 0xF),
+            el("TEXCOORD", 1, 3, 5, 0x3),
+            el("TEXCOORD", 2, 3, 5, 0xC),
+            el("TEXCOORD", 3, 3, 6, 0x7),
+            el("TEXCOORD", 7, 3, 6, 0x8),
+            el("TEXCOORD", 4, 3, 7, 0x7),
+            el("TEXCOORD", 8, 3, 7, 0x8),
+            el("TEXCOORD", 5, 3, 8, 0x7),
+            el("TEXCOORD", 14, 3, 8, 0x8),
+            el("TEXCOORD", 6, 3, 9, 0xF),
+            el("TEXCOORD", 10, 3, 10, 0x7),
+            el("TEXCOORD", 22, 3, 10, 0x8),
+            el("TEXCOORD", 11, 3, 11, 0xF),
+            el("TEXCOORD", 12, 3, 12, 0xF),
+            el("TEXCOORD", 19, 3, 13, 0xF),
+        ];
+        ms.outputs = ps_inputs.clone();
+
+        // Unpacked (20 rows * 16 * 128 = 40,960 B > 32 KiB) must reject for output budget.
+        assert!(
+            translate_with_packing(&ms_code, default_opts(), &ms, &[], Some(&ps_inputs), false)
+                .err()
+                .unwrap()
+                .contains("budget")
+        );
+
+        // Packed (SV_Position + 13 console regs = 28,672 B <= 32 KiB) must succeed!
+        let kms = translate(&ms_code, default_opts(), &ms, &[], Some(&ps_inputs)).expect("packed native MS");
+
+        // Build paired PS reading channels from .zw (attr 4 chan 2), .w (attr 5 chan 3), and flat reg 2 (attr 1).
+        let ps_code = [
+            enc("V_INTERP_MOV_F32", "ENC_VINTRP", &[("VDST", 4), ("VSRC", 2), ("ATTR", 1), ("ATTRCHAN", 0)], None),
+            enc("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 5), ("VSRC", 1), ("ATTR", 4), ("ATTRCHAN", 2)], None),
+            enc("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 6), ("VSRC", 1), ("ATTR", 5), ("ATTRCHAN", 3)], None),
+            enc("V_INTERP_MOV_F32", "ENC_VINTRP", &[("VDST", 7), ("VSRC", 2), ("ATTR", 2), ("ATTRCHAN", 1)], None),
+            enc("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7), ("DONE", 1), ("VM", 1)], None),
+            enc("S_ENDPGM", "ENC_SOPP", &[], None),
+        ]
+        .concat();
+        let psi = PsInterface {
+            inputs: ps_inputs.clone(),
+            outputs: vec![SigElement { name: "SV_Target".into(), index: 0, system_value: 64, component_type: 3, register: 0, mask: 0xF, rw_mask: 0xF, stream: 0 }],
+            input_ena: 0x1302, // includes SV_IsFrontFace
+            attrs: None,
+        };
+        let kps = translate_pixel_packed(&ps_code, KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 }, &psi).expect("packed PS");
+
+        if dxc::location().is_ok() && super::super::validate::validator_version().is_ok_and(|v| v >= (1, 9)) {
+            super::super::validate::validate(&kms.dxil).expect("validate packed native MS");
+            super::super::validate::validate(&kps.dxil).expect("validate packed PS");
+        }
+
+        // Exact D3D12 OSG1 <-> ISG1 linkage verification: every user PS input must match MS output
+        // in register, mask, semantic name/index, and component type.
+        let (_, ms_osg) = dxbc::signatures(&kms.dxil);
+        let (ps_isg, _) = dxbc::signatures(&kps.dxil);
+        let user_ps: Vec<_> = ps_isg.iter().filter(|e| e.system_value == 0).collect();
+        assert_eq!(user_ps.len(), 19);
+        for pe in &user_ps {
+            let mo = ms_osg
+                .iter()
+                .find(|o| o.system_value == 0 && o.name.eq_ignore_ascii_case(&pe.name) && o.index == pe.index)
+                .unwrap_or_else(|| panic!("MS OSG1 missing {}{}", pe.name, pe.index));
+            assert_eq!(mo.register, pe.register, "register mismatch on {}{}", pe.name, pe.index);
+            assert_eq!(mo.mask & pe.mask, pe.mask, "mask mismatch on {}{}: ms={:#x} ps={:#x}", pe.name, pe.index, mo.mask, pe.mask);
+            assert_eq!(mo.component_type, pe.component_type, "component_type mismatch on {}{}", pe.name, pe.index);
+        }
+
+        // Unpacked mode (e.g. PS without shared registers or HLSL PS fallback) must match standard translate_pixel bit-for-bit.
+        let simple_inputs = vec![
+            SigElement { name: "SV_Position".into(), index: 0, system_value: 1, component_type: 3, register: 0, mask: 0xF, rw_mask: 0xF, stream: 0 },
+            el("COLOR", 0, 3, 1, 0x7),
+            el("TEXCOORD", 0, 3, 2, 0x3),
+        ];
+        ms.outputs = simple_inputs.clone();
+        let simple_psi = PsInterface { inputs: simple_inputs.clone(), ..psi };
+        let simple_ps_code = [
+            enc("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 4), ("VSRC", 1), ("ATTR", 0), ("ATTRCHAN", 0)], None),
+            enc("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 4), ("VSRC2", 4), ("VSRC3", 4), ("DONE", 1), ("VM", 1)], None),
+            enc("S_ENDPGM", "ENC_SOPP", &[], None),
+        ]
+        .concat();
+        let kms_u = translate(&ms_code, default_opts(), &ms, &[], Some(&simple_inputs)).expect("simple native MS");
+        let kps_u = translate_pixel(&simple_ps_code, KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 }, &simple_psi).expect("simple PS");
+        if dxc::location().is_ok() && super::super::validate::validator_version().is_ok_and(|v| v >= (1, 9)) {
+            super::super::validate::validate(&kms_u.dxil).expect("validate simple native MS");
+            super::super::validate::validate(&kps_u.dxil).expect("validate simple PS");
+        }
+        let (_, ms_osg_u) = dxbc::signatures(&kms_u.dxil);
+        let (ps_isg_u, _) = dxbc::signatures(&kps_u.dxil);
+        for pe in ps_isg_u.iter().filter(|e| e.system_value == 0) {
+            let mo = ms_osg_u.iter().find(|o| o.system_value == 0 && o.name.eq_ignore_ascii_case(&pe.name) && o.index == pe.index).unwrap();
+            assert_eq!((mo.register, mo.mask, mo.component_type), (pe.register, pe.mask, pe.component_type));
+        }
+    }
+
+    #[test]
+    fn gpu_direct_dxil_native_mesh_wave64_matches_two_pass() {
+        use super::super::kernel::{translate_mesh, translate_pixel, translate_pixel_packed};
+        use crate::gpu::recomp::{emit::mesh_passthrough_for, PsInterface};
+        if runner::adapter().is_err() || runner::mesh_shaders_supported() != Ok(true) || dxc::location().is_err() {
+            return runner::skip_test("mesh shaders and DXC required");
+        }
+        if runner::wave64_supported() == Ok(true) || runner::wave32_supported() != Ok(true) {
+            return runner::skip_test("split wave64 native mesh fixture requires a wave32-only adapter");
+        }
+        // 128-thread Wave64 mesh shader (2 sequential waves):
+        // - Cross-half V_READLANE_B32 from lane 63 inside a conditional branch (exercises Partner::Barrier + agree_cond)
+        // - Reads 3 vertex positions from mem via s16..s19 indexed by linear v5
+        // - Exports shared-register PARAM0: TEXCOORD0 (.xy) + TEXCOORD1 (.zw)
+        let f = |x: f32| x.to_bits();
+        let ms_code = [
+            enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some((1 << 12) | 3)),
+            enc("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+            // Conditional branch guarding a cross-half read from lane 63 (s3 wave_id == 0 -> enter)
+            enc("S_BFE_U32", "ENC_SOP2", &[("SDST", 4), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)),
+            enc("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 4), ("SSRC1", 128)], None),
+            enc("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 4)], None),
+            // Lane 63 computes 0.75f; lane 0..63 read it via cross-half V_READLANE_B32 (Partner::Barrier)
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 14), ("SRC0", 255)], Some(f(0.75))),
+            enc("V_READLANE_B32", "ENC_VOP3", &[("VDST", 5), ("SRC1", 191), ("SRC0", 256 + 14)], None),
+            // Load position from mem[0x100 + v5 * 16]
+            enc("BUFFER_LOAD_DWORDX4", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 5), ("SRSRC", 4), ("SOFFSET", 128), ("IDXEN", 1)], None),
+            enc("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 15), ("VSRC0", 10), ("VSRC1", 11), ("VSRC2", 12), ("VSRC3", 13)], None),
+            // PARAM0 (reg 1): .xy = (0.25, 0.5), .zw = (s5 = 0.75, 1.0)
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 16), ("SRC0", 255)], Some(f(0.25))),
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 17), ("SRC0", 255)], Some(f(0.5))),
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 18), ("SRC0", 5)], None),
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 19), ("SRC0", 255)], Some(f(1.0))),
+            enc("EXP", "ENC_EXP", &[("TGT", 32), ("EN", 15), ("VSRC0", 16), ("VSRC1", 17), ("VSRC2", 18), ("VSRC3", 19)], None),
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 21), ("SRC0", 255)], Some((1 << 10) | (2 << 20))),
+            enc("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 21), ("DONE", 1)], None),
+            enc("S_ENDPGM", "ENC_SOPP", &[], None),
+        ]
+        .concat();
+        let el = |name: &str, index: u32, reg: u32, mask: u8| SigElement {
+            name: name.into(),
+            index,
+            system_value: 0,
+            component_type: 3,
+            register: reg,
+            mask,
+            rw_mask: mask,
+            stream: 0,
+        };
+        let sigs = vec![
+            SigElement { name: "SV_Position".into(), index: 0, system_value: 1, component_type: 3, register: 0, mask: 0xF, rw_mask: 0xF, stream: 0 },
+            el("TEXCOORD", 0, 1, 0x3),
+            el("TEXCOORD", 1, 1, 0xC),
+        ];
+        let ms = MsInterface { threads: 128, max_vertices: 128, max_primitives: 128, outputs: sigs.clone() };
+        let psi = PsInterface {
+            inputs: sigs.clone(),
+            outputs: vec![SigElement { name: "SV_Target".into(), index: 0, system_value: 64, component_type: 3, register: 0, mask: 0xF, rw_mask: 0xF, stream: 0 }],
+            input_ena: 0x0002,
+            attrs: None,
+        };
+        let ps_code = [
+            enc("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 4), ("VSRC", 1), ("ATTR", 0), ("ATTRCHAN", 0)], None),
+            enc("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 5), ("VSRC", 1), ("ATTR", 0), ("ATTRCHAN", 1)], None),
+            enc("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 6), ("VSRC", 1), ("ATTR", 0), ("ATTRCHAN", 2)], None),
+            enc("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 7), ("VSRC", 1), ("ATTR", 0), ("ATTRCHAN", 3)], None),
+            enc("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7), ("DONE", 1), ("VM", 1)], None),
+            enc("S_ENDPGM", "ENC_SOPP", &[], None),
+        ]
+        .concat();
+
+        let ko_ms = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+        let ko_ps = KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
+        let native_ms = translate_with_packing(&ms_code, ko_ms, &ms, &[], Some(&sigs), true).expect("native wave64 MS");
+        let packed_ps = translate_pixel_packed(&ps_code, ko_ps, &psi).expect("packed PS");
+
+        let two_pass_cs = translate_mesh(&ms_code, ko_ms, &ms).expect("two-pass CS");
+        let passthrough = dxc::compile(&mesh_passthrough_for(&ms, Some(&sigs)), "main", "ms_6_6", &[]).expect("passthrough MS");
+        let unpacked_ps = translate_pixel(&ps_code, ko_ps, &psi).expect("unpacked PS");
+
+        let mut sgprs = vec![0u32; 128];
+        sgprs[16..20].copy_from_slice(&[0x100, 16 << 16, 3, 0]);
+        let mut mem = vec![0u32; 256];
+        for (i, (x, y)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0)].into_iter().enumerate() {
+            mem[64 + i * 4..68 + i * 4].copy_from_slice(&[f(x), f(y), f(0.0), f(1.0)]);
+        }
+
+        let (expected, _) = runner::mesh_draw(&two_pass_cs.dxil, &passthrough, &unpacked_ps.dxil, 1, ms.record_dwords(), &sgprs, &mem, 16, [0.0; 4]).unwrap();
+        assert!(expected.contains(&[0.25, 0.5, 0.75, 1.0]), "two-pass baseline missed expected triangle color");
+        let actual = runner::mesh_draw_native(&native_ms.dxil, &packed_ps.dxil, 1, &sgprs, &mem, 16).unwrap();
+        assert_eq!(actual, expected, "direct-DXIL Wave64 native MS + packed PS diverged from two-pass");
     }
 
     #[test]

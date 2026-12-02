@@ -38,7 +38,7 @@ pub struct KernelOptions {
 /// identity (`recomp::pso`): bump it when `pso::direct_compute` / `direct_graphics` change the
 /// containers. An edit of `gpu/dxil` needs no bump, `XCL_DIRECT_DXIL_SOURCE_ID` is its hash
 /// (the `gpu/dxil` sources are not in build.rs's translator source hash).
-pub const TRANSLATOR_VERSION: u32 = 12;
+pub const TRANSLATOR_VERSION: u32 = 13;
 
 /// Console compute shaders (and the kernel tests) go through this translator, with the HLSL
 /// path as the fallback for what it cannot translate yet: the default, and `XCL_DIRECT_DXIL=1`.
@@ -145,6 +145,16 @@ pub fn translate_pixel_rt32(code: &[u8], o: KernelOptions, ps: &PsInterface, ps_
     translate_entry_with(code, o, Entry::Pixel(ps.clone()), None, None, Vec::new(), ps_rt32_mask)
 }
 
+/// `translate_pixel` with console-register-packed ISG1 inputs for 1-pass native MS linkage.
+pub fn translate_pixel_packed(code: &[u8], o: KernelOptions, ps: &PsInterface) -> Result<Kernel, String> {
+    translate_entry_with(code, o, Entry::PixelPacked(ps.clone()), None, None, Vec::new(), 0)
+}
+
+/// Whether console-register packing compacts `ps_inputs` into fewer signature rows.
+pub fn ps_needs_packed_isg1(ps_inputs: &[crate::gpu::dxbc::SigElement]) -> bool {
+    super::lower_gfx::ps_needs_packed_isg1(ps_inputs)
+}
+
 /// A geometry-mode (ES+GS) program: the compute pass that writes one mesh record per
 /// group of 21 triangles into `res` (the recompiler's `Mode::Geometry`). Always wave64.
 pub fn translate_geometry(code: &[u8], o: KernelOptions, g: &GsInterface) -> Result<Kernel, String> {
@@ -193,6 +203,8 @@ pub enum Entry {
     Mesh(MsInterface),
     Vertex(VsInterface),
     Pixel(PsInterface),
+    /// Pixel shader with console-register-packed ISG1 inputs (linked to 1-pass native MS).
+    PixelPacked(PsInterface),
     Geometry(GsInterface),
 }
 
@@ -300,12 +312,12 @@ fn translate_on_this_thread(
         Some(g) => Cfg::build_geometry(code, g.gs_start)?,
         None => Cfg::build(code)?,
     };
-    if matches!(entry, Entry::Pixel(_)) {
+    if matches!(entry, Entry::Pixel(_) | Entry::PixelPacked(_)) {
         crate::gpu::recomp::patch_ps_32bit_exports(&mut cfg.insts, ps_rt32_mask);
     }
     let kernel = matches!(entry, Entry::Kernel);
     let follow_loads = matches!(entry, Entry::Kernel | Entry::Compute(_));
-    let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
+    let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_) | Entry::PixelPacked(_));
     if gfx {
         let upper = crate::gpu::recomp::upper_lanes::analyze_for(&cfg.insts, o.wave64);
         if upper.reads.values().any(|&r| r == crate::gpu::recomp::upper_lanes::Read::Shadow) {
@@ -393,7 +405,13 @@ fn translate_on_this_thread(
         Entry::Pixel(ps) => {
             lw.setup_lanes_gfx();
             let modes = crate::gpu::recomp::emit::ps_attr_modes(&cfg.insts, ps.input_ena);
-            lw.setup_pixel(ps, &modes);
+            lw.setup_pixel(ps, &modes, false);
+            [1, 1, 1]
+        }
+        Entry::PixelPacked(ps) => {
+            lw.setup_lanes_gfx();
+            let modes = crate::gpu::recomp::emit::ps_attr_modes(&cfg.insts, ps.input_ena);
+            lw.setup_pixel(ps, &modes, true);
             [1, 1, 1]
         }
     };
@@ -680,14 +698,14 @@ impl Lw {
             Entry::Mesh(ms) => Some(ms.clone()),
             _ => None,
         };
-        let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
+        let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_) | Entry::PixelPacked(_));
         let split = split && !gfx;
         let stage = if native_mesh {
             Stage::Mesh
         } else {
             match entry {
                 Entry::Vertex(_) => Stage::Vertex,
-                Entry::Pixel(_) => Stage::Pixel,
+                Entry::Pixel(_) | Entry::PixelPacked(_) => Stage::Pixel,
                 _ => Stage::Compute,
             }
         };
@@ -805,9 +823,9 @@ impl Lw {
                 slot = slot.max(w);
             }
         }
-        lw.static_samplers = crate::gpu::recomp::constant_samplers(insts, leaders, matches!(entry, Entry::Vertex(_) | Entry::Pixel(_)));
+        lw.static_samplers = crate::gpu::recomp::constant_samplers(insts, leaders, matches!(entry, Entry::Vertex(_) | Entry::Pixel(_) | Entry::PixelPacked(_)));
         let group_threads: Option<u32> = match entry {
-            Entry::Vertex(_) | Entry::Pixel(_) => None,
+            Entry::Vertex(_) | Entry::Pixel(_) | Entry::PixelPacked(_) => None,
             Entry::Kernel => None,
             Entry::Compute(cs) => Some(cs.threads.iter().product()),
             Entry::Mesh(ms) => Some(ms.threads),
@@ -823,7 +841,7 @@ impl Lw {
         if split && std::env::var_os("XCL_X64_ALL_MASKS").is_none() {
             lw.whole_live = crate::gpu::recomp::x64_masks::by_pc(insts, kernel);
         }
-        if matches!(entry, Entry::Pixel(_)) && !split {
+        if matches!(entry, Entry::Pixel(_) | Entry::PixelPacked(_)) && !split {
             lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts, o.wave64);
         }
         // (before the storage: the spin exchange has its own slots and counters)

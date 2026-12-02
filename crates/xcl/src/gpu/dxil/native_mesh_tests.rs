@@ -151,3 +151,133 @@ fn native_mesh_sample_census() {
     assert!(counts[0][0] > 0, "no mesh shader records");
     assert_eq!(found, used, "recorded mesh shaders missing from pack");
 }
+
+#[test]
+fn native_mesh_paired_linkage_census() {
+    use crate::gpu::{dxbc, pack, recomp, xbox};
+    use crate::hle::d3d12x::{gfx_records, real};
+    use std::collections::{BTreeMap, BTreeSet};
+    let Some(path) = std::env::var_os("XCL_SAMPLE_NATIVE_MS_PACK") else { return };
+    let Some(hist) = std::env::var_os("XCL_SAMPLE_NATIVE_MS_HISTORY") else { return };
+    let pairs: BTreeSet<[u64; 2]> = gfx_records::read_history_payloads(std::path::Path::new(&hist))
+        .unwrap()
+        .iter()
+        .filter_map(|p| match gfx_records::decode(p).unwrap() {
+            gfx_records::Entry::MeshPipeline(m) => Some(m.shaders),
+            _ => None,
+        })
+        .collect();
+    let used_m: BTreeSet<_> = pairs.iter().map(|p| p[0]).collect();
+    let used_p: BTreeSet<_> = pairs.iter().map(|p| p[1]).filter(|&k| k != 0).collect();
+    let data = std::fs::read(path).unwrap();
+    let mut ps_blobs = BTreeMap::new();
+    let mut ms_blobs = BTreeMap::new();
+    for r in pack::scan(&data, 0) {
+        let blob = pack::inflate(&data, &r).unwrap();
+        let Some(psv) = dxbc::psv(&blob) else { continue };
+        let key = real::shader_key(&blob);
+        match psv.kind {
+            Some(0) if used_p.contains(&key) => { ps_blobs.insert(key, blob); }
+            Some(13) if used_m.contains(&key) => { ms_blobs.insert(key, blob); }
+            _ => {}
+        }
+    }
+    drop(data);
+
+    let validate_dxil = recomp::dxc::location().is_ok()
+        && super::validate::validator_version().is_ok_and(|v| v >= (1, 9));
+    // Translate each unique recorded PS once (packed when shared console regs exist, else standard).
+    let mut ps_compiled: BTreeMap<u64, (Vec<dxbc::SigElement>, Option<(Vec<dxbc::SigElement>, bool)>)> = BTreeMap::new();
+    let mut ps_val_errs = 0usize;
+    for (&key, blob) in &ps_blobs {
+        let (ins, _) = dxbc::signatures(blob);
+        let sh = xbox::parse(blob).unwrap();
+        let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 5)).unwrap();
+        let p = f.programs.first().unwrap();
+        let code = &f.data[p.offset..p.offset + p.len];
+        let Some(recomp::Mode::Pixel(psi)) = recomp::interface(blob, &sh, f) else {
+            ps_compiled.insert(key, (ins, None));
+            continue;
+        };
+        let want_packed = super::lower_gfx::ps_needs_packed_isg1(&ins);
+        let w64 = recomp::fssm_wave64(f, code);
+        let ko = super::kernel::KernelOptions { wave64: w64, split: false, mem_windows: 4 | recomp::HEAP_WINDOWS, sampler_base: 0 };
+        let entry = if want_packed { super::kernel::Entry::PixelPacked(psi) } else { super::kernel::Entry::Pixel(psi) };
+        match super::kernel::translate_entry_rodata_rt32(code, ko, entry, &f.rodata(p), 0) {
+            Ok(k) => {
+                if validate_dxil && super::validate::validate(&k.dxil).is_err() {
+                    ps_val_errs += 1;
+                }
+                let (emitted_isg, _) = dxbc::signatures(&k.dxil);
+                ps_compiled.insert(key, (ins, Some((emitted_isg, want_packed))));
+            }
+            Err(_) => {
+                ps_compiled.insert(key, (ins, None));
+            }
+        }
+    }
+
+    let mut ms_passed = 0usize;
+    let mut ms_passed_unpacked = 0usize;
+    let mut ms_val_errs = 0usize;
+    let mut link_checked = 0usize;
+    let mut link_errs = 0usize;
+    let mut rejects: BTreeMap<String, usize> = BTreeMap::new();
+    let ko_ms = super::kernel::KernelOptions { wave64: true, split: true, mem_windows: 16 | recomp::HEAP_WINDOWS, sampler_base: 0 };
+    for &[m, p] in &pairs {
+        let blob = &ms_blobs[&m];
+        let sh = xbox::parse(blob).unwrap();
+        let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)).unwrap();
+        let recomp::Mode::Mesh(ms) = recomp::interface(blob, &sh, f).unwrap() else { continue };
+        let prog = f.programs.first().unwrap();
+        let code = &f.data[prog.offset..prog.offset + prog.len];
+        let rodata = f.rodata(prog);
+        let (ps_ins, ps_state) = if p != 0 {
+            let (ins, st) = &ps_compiled[&p];
+            (Some(ins.as_slice()), st.as_ref())
+        } else {
+            (None, None)
+        };
+        if super::native_mesh::translate_with_packing(code, ko_ms, &ms, &rodata, ps_ins, false).is_ok() {
+            ms_passed_unpacked += 1;
+        }
+        let pack_flag = ps_state.is_some_and(|&(_, packed)| packed);
+        match super::native_mesh::translate_with_packing(code, ko_ms, &ms, &rodata, ps_ins, pack_flag) {
+            Ok(k) => {
+                ms_passed += 1;
+                if validate_dxil && super::validate::validate(&k.dxil).is_err() {
+                    ms_val_errs += 1;
+                }
+                if let Some((ps_isg, _)) = ps_state {
+                    link_checked += 1;
+                    let (_, ms_osg) = dxbc::signatures(&k.dxil);
+                    for pe in ps_isg.iter().filter(|e| e.system_value == 0) {
+                        let ok = ms_osg.iter().any(|o| {
+                            o.system_value == 0
+                                && o.name.eq_ignore_ascii_case(&pe.name)
+                                && o.index == pe.index
+                                && o.register == pe.register
+                                && (o.mask & pe.mask) == pe.mask
+                                && o.component_type == pe.component_type
+                        });
+                        if !ok {
+                            link_errs += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                *rejects.entry(e.lines().next().unwrap_or(&e).to_owned()).or_default() += 1;
+            }
+        }
+    }
+    println!(
+        "PAIRED CENSUS ({} pairs): unpacked_pass={ms_passed_unpacked} packed_pass={ms_passed} ps_val_errs={ps_val_errs} ms_val_errs={ms_val_errs} link_checked={link_checked} link_errs={link_errs} rejects={rejects:?}",
+        pairs.len()
+    );
+    assert_eq!(ps_val_errs, 0, "PS DXIL validation errors");
+    assert_eq!(ms_val_errs, 0, "MS DXIL validation errors");
+    assert_eq!(link_errs, 0, "MS OSG1 <-> PS ISG1 linkage mismatches");
+    assert!(ms_passed > ms_passed_unpacked, "packed narrowing must rescue budget-rejected MS/PS pairs");
+}
