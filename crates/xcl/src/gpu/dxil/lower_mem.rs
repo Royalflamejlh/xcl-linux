@@ -1526,7 +1526,9 @@ impl Lw {
                             let res = self.or(l, h);
                             self.write32(&Dst::V(vdata), res);
                         } else {
-                            let res = self.sel(ok, h, z);
+                            let h = self.sel(ok, h, z);
+                            let u = self.andc(cur0, 0xFFFF_0000);
+                            let res = self.or(u, h);
                             self.write32(&Dst::V(vdata), res);
                         }
                     } else {
@@ -1569,10 +1571,17 @@ impl Lw {
                         };
                         for i in 0..count {
                             let lo = half(self, 2 * i);
-                            let hi = if 2 * i + 1 < components { half(self, 2 * i + 1) } else { z };
-                            let hi = self.shlc(hi, 16);
-                            let v = self.or(lo, hi);
-                            let v = self.sel(ok, v, z);
+                            let v = if 2 * i + 1 < components {
+                                let hi = half(self, 2 * i + 1);
+                                let hi = self.shlc(hi, 16);
+                                let v = self.or(lo, hi);
+                                self.sel(ok, v, z)
+                            } else {
+                                let lo = self.sel(ok, lo, z);
+                                let cur = self.vreg(vdata + i);
+                                let u = self.andc(cur, 0xFFFF_0000);
+                                self.or(u, lo)
+                            };
                             self.write32(&Dst::V(vdata + i), v);
                         }
                     } else {
