@@ -1313,7 +1313,8 @@ impl Lw {
             self.write64(&dst, lo, hi);
             return Ok(());
         }
-        let half = |s: &mut Self, i: u64, v: Value| if m.opsel >> i & 1 == 1 { s.lshrc(v, 16) } else { s.andc(v, 0xFFFF) };
+        // RDNA2's 16-bit compares read the low halves whatever op_sel says (#1293); class keeps it
+        let half = |s: &mut Self, i: u64, v: Value| if opn == "class" && m.opsel >> i & 1 == 1 { s.lshrc(v, 16) } else { s.andc(v, 0xFFFF) };
         let ty = match ty {
             "f16" => {
                 if opn == "class" {
