@@ -1459,6 +1459,8 @@ fn compute_omits_rodata_without_s_getpc() {
 
     let no_getpc = prog(&[
         ("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 4), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 4)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 4), ("SADDR", 0x7D)], None),
         ("S_ENDPGM", "ENC_SOPP", &[], None),
     ]);
     let with_ro = translate_entry_rodata(&no_getpc, ko, Entry::Compute(cs.clone()), &rodata).unwrap().dxil;
@@ -1468,6 +1470,8 @@ fn compute_omits_rodata_without_s_getpc() {
     let with_getpc = prog(&[
         ("S_GETPC_B64", "ENC_SOP1", &[("SDST", 0)], None),
         ("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 4), ("SBASE", 0), ("OFFSET", 0x40), ("SOFFSET", 125)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 4)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 4), ("SADDR", 0x7D)], None),
         ("S_ENDPGM", "ENC_SOPP", &[], None),
     ]);
     let kept = translate_entry_rodata(&with_getpc, ko, Entry::Compute(cs.clone()), &rodata).unwrap().dxil;

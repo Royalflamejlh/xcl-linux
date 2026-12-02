@@ -19,6 +19,18 @@ enum AbOp {
     Vbr(u32),
     ArrayFixed(u32),
     ArrayVbr(u32),
+    ArrayChar6,
+}
+
+fn decode_char6(v: u64) -> u64 {
+    match v {
+        0..=25 => b'a' as u64 + v,
+        26..=51 => b'A' as u64 + (v - 26),
+        52..=61 => b'0' as u64 + (v - 52),
+        62 => b'.' as u64,
+        63 => b'_' as u64,
+        _ => panic!("invalid char6 code {v}"),
+    }
 }
 
 impl Block {
@@ -110,6 +122,7 @@ impl Reader<'_> {
                                     match self.fixed(3) {
                                         1 => ops.push(AbOp::ArrayFixed(self.vbr(5) as u32)),
                                         2 => ops.push(AbOp::ArrayVbr(self.vbr(5) as u32)),
+                                        4 => ops.push(AbOp::ArrayChar6),
                                         e => panic!("unsupported array elem encoding {e}"),
                                     }
                                     i += 2;
@@ -144,6 +157,12 @@ impl Reader<'_> {
                                 let len = self.vbr(6);
                                 for _ in 0..len {
                                     vals.push(self.vbr(w));
+                                }
+                            }
+                            AbOp::ArrayChar6 => {
+                                let len = self.vbr(6);
+                                for _ in 0..len {
+                                    vals.push(decode_char6(self.fixed(6)));
                                 }
                             }
                         }
