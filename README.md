@@ -496,7 +496,10 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
     in system memory. Each `XCL_WINDOW_STATS` line then adds the reads and writes console lane 0
     made in each window (one access of each wave's memory instruction) and outside them, and the
     64 KiB pages shaders reached outside every window (the first 32 logged with what lies there).
-    Only memory instructions are counted:
+    With each line and at exit, `placement_<n>.tsv` in the logs folder lists the title's
+    allocations with those GPU accesses, the CPU pages written, the KB uploaded and a suggestion
+    (`video memory` for coherent memory the GPU reads over PCIe more than the CPU writes, `coherent`
+    for video memory uploaded more than the GPU reads it). Only memory instructions are counted:
     what textures, vertex and constant buffers read through views is not. Measurement only:
     nothing is moved. It changes every translation, so every pipeline is translated and compiled
     again, and the bigger programs take the driver longer to compile. Each 64 KiB page also keeps

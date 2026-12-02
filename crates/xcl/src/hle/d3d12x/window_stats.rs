@@ -245,7 +245,7 @@ fn lines(u: &Uma, mapped: &BTreeMap<usize, u64>, gpu: Option<&super::shader_mem:
 
 fn log(now: &Totals, before: &Totals) {
     let Some(u) = crate::gpu::uma::existing() else { return };
-    let gpu = super::shader_mem::take();
+    let gpu = super::shader_mem::take(u, false);
     for line in lines(u, &super::sparse::mapped_by_window(), gpu.as_ref(), now, before) {
         crate::xlog_info!("{line}");
     }
