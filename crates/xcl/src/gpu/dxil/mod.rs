@@ -16,6 +16,7 @@ pub mod cfg;
 mod compact;
 pub mod container;
 pub mod coverage;
+mod fold;
 pub mod graphics;
 pub mod kernel;
 pub(crate) mod lane_loop;

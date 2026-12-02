@@ -409,6 +409,8 @@ pub struct Lw {
     pub writes_lds: bool,
     /// one thread runs the console wave's 64 lanes in turn (`lane_loop`)
     pub lane_loop: Option<super::lane_loop::LaneLoop>,
+    /// where a folded program's upper copies of ADD_TID accesses are (`fold::Twins::upper_tid`)
+    pub lane_plus_32: Vec<u64>,
 }
 
 impl Lw {

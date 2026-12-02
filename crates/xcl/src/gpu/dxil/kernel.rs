@@ -142,12 +142,13 @@ pub fn compact_min() -> Option<usize> {
 #[cfg(test)]
 pub(crate) use super::compact::COMPACT_MIN_FOR_TEST;
 
-/// Non-default `XCL_DIRECT_COMPACT_NEST`, `XCL_WAVE64_IDIOMS=0` and a set `XCL_WAVE64_LANE_LOOP` as cache tags for the translated cache identity.
+/// Non-default `XCL_DIRECT_COMPACT_NEST`, `XCL_WAVE64_IDIOMS=0`, `XCL_WAVE64_FOLD=1` and a set `XCL_WAVE64_LANE_LOOP` as cache tags for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
     let tags = [
         super::compact::nest_mode().cache_tag(),
         (!super::idioms::enabled()).then(|| "xcl-wave64-idioms-0".to_string()),
         super::lane_loop::cache_tag(),
+        super::fold::enabled().then(|| "xcl-wave64-fold-1".to_string()),
     ];
     let tags: Vec<String> = tags.into_iter().flatten().collect();
     (!tags.is_empty()).then(|| tags.join("-"))
@@ -187,7 +188,7 @@ pub fn translate_pixel(code: &[u8], o: KernelOptions, ps: &PsInterface) -> Resul
 
 /// `translate_pixel` with a bitmask of 32-bit-channel render targets (`ps_rt32_mask`).
 pub fn translate_pixel_rt32(code: &[u8], o: KernelOptions, ps: &PsInterface, ps_rt32_mask: u8) -> Result<Kernel, String> {
-    translate_entry_with(code, o, Entry::Pixel(ps.clone()), None, None, Vec::new(), ps_rt32_mask)
+    translate_entry_with(code, o, Entry::Pixel(ps.clone()), None, None, Vec::new(), ps_rt32_mask, None)
 }
 
 /// A geometry-mode (ES+GS) program: the compute pass that writes one mesh record per
@@ -256,7 +257,20 @@ pub fn translate_compute(code: &[u8], o: KernelOptions, cs: &CsInterface) -> Res
 
 /// `translate_compute` with the constant data after the program (`translate_entry_rodata`).
 pub fn translate_compute_rodata(code: &[u8], o: KernelOptions, cs: &CsInterface, rodata: &[(u32, Vec<u32>)]) -> Result<Kernel, String> {
-    translate_entry_with(code, o, Entry::Compute(cs.clone()), compact_mode(), None, rodata.to_vec(), 0)
+    if o.wave64 && o.split && super::fold::enabled() {
+        match translate_folded(code, o, cs, rodata) {
+            Ok(k) => return Ok(k),
+            Err(e) => crate::xlog_info!("[SHADER] wave64 fold: {} – the split form", e.lines().next().unwrap_or("")),
+        }
+    }
+    translate_entry_with(code, o, Entry::Compute(cs.clone()), compact_mode(), None, rodata.to_vec(), 0, None)
+}
+
+/// A wave64 compute program as the wave32 program `fold::fold` makes of it: two console lanes
+/// to a host lane, no halves to exchange between.
+pub fn translate_folded(code: &[u8], o: KernelOptions, cs: &CsInterface, rodata: &[(u32, Vec<u32>)]) -> Result<Kernel, String> {
+    let f = super::fold::fold(code, cs)?;
+    translate_entry_with(&f.code, KernelOptions { wave64: false, split: false, ..o }, Entry::Compute(f.cs), compact_mode(), None, rodata.to_vec(), 0, Some(f.twins))
 }
 
 fn translate_entry(
@@ -266,7 +280,7 @@ fn translate_entry(
     compact: Option<bool>,
     nest: Option<super::compact::Nest>,
 ) -> Result<Kernel, String> {
-    translate_entry_with(code, o, entry, compact, nest, Vec::new(), 0)
+    translate_entry_with(code, o, entry, compact, nest, Vec::new(), 0, None)
 }
 
 /// A program at `entry` with the constant data the console compiler put after it in the code
@@ -280,7 +294,7 @@ pub fn translate_entry_rodata(code: &[u8], o: KernelOptions, entry: Entry, rodat
 
 pub fn translate_entry_rodata_rt32(code: &[u8], o: KernelOptions, entry: Entry, rodata: &[(u32, Vec<u32>)], ps_rt32_mask: u8) -> Result<Kernel, String> {
     let compact = if matches!(entry, Entry::Kernel | Entry::Compute(_)) { compact_mode() } else { None };
-    translate_entry_with(code, o, entry, compact, None, rodata.to_vec(), ps_rt32_mask)
+    translate_entry_with(code, o, entry, compact, None, rodata.to_vec(), ps_rt32_mask, None)
 }
 
 fn translate_entry_with(
@@ -291,6 +305,7 @@ fn translate_entry_with(
     nest: Option<super::compact::Nest>,
     rodata: Vec<(u32, Vec<u32>)>,
     ps_rt32_mask: u8,
+    fold: Option<super::fold::Twins>,
 ) -> Result<Kernel, String> {
     // SSA construction recurses along the CFG (one level per guarded memory access between
     // a register's definition and its use): a thread with a large stack for big programs
@@ -315,7 +330,7 @@ fn translate_entry_with(
             super::idioms::IDIOMS_IN_TEST.with(|c| c.set(idioms));
             #[cfg(test)]
             super::lanes::QUAD_OP_IN_TEST.with(|c| c.set(quad_op));
-            translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask)
+            translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask, fold)
         })
         .map_err(|e| format!("translator thread: {e}"))?
         .join()
@@ -348,6 +363,7 @@ fn translate_on_this_thread(
     nest: Option<super::compact::Nest>,
     rodata: Vec<(u32, Vec<u32>)>,
     ps_rt32_mask: u8,
+    fold: Option<super::fold::Twins>,
 ) -> Result<Kernel, String> {
     let geo = match &entry {
         Entry::Geometry(g) => Some(g.clone()),
@@ -455,7 +471,11 @@ fn translate_on_this_thread(
             } else if !o.wave64 && !uses_lds && cs.threads[1] * cs.threads[2] > 1 && total > 32 && total % 32 == 0 {
                 split_tid = Some(tid);
             }
-            group_runs = Some(compute_init(&mut lw, cs, tid, gtid));
+            let st = compute_init(&mut lw, cs, tid, gtid);
+            if let Some(t) = &fold {
+                super::fold::init(&mut lw, t, &st, tid);
+            }
+            group_runs = Some(st);
             cs.threads
         }
         Entry::Mesh(ms) => {
@@ -525,6 +545,10 @@ fn translate_on_this_thread(
             _ => super::compact::automatic_plan(&cfg, &lw, compute && split),
         },
     };
+    // folded, a program's tables can pass the limit its split form's stay under
+    if fold.is_some() && plan.is_none() && compact.is_none() && super::compact::wanted_plan(&cfg, &lw, false).is_some_and(|p| !super::compact::fits(&p)) {
+        return Err("a folded program whose compact tables pass their limit".into());
+    }
     if let Some(p) = &plan {
         crate::xlog_info!("[SHADER] direct DXIL compact form: {} blocks of {} kinds", p.order.len(), p.rep.len());
     }
@@ -579,7 +603,7 @@ fn translate_on_this_thread(
         let gate = lw.block(Some(1));
         lw.edge(prologue, gate);
         lw.s.m.set_block(gate);
-        let leave = !cfg.insts.iter().any(|d| d.inst.name == "S_BARRIER");
+        let leave = fold.is_none() && !cfg.insts.iter().any(|d| d.inst.name == "S_BARRIER");
         let runs = compute_gate(&mut lw, &st, leave);
         lw.cond_br(runs, h0, exit);
         first = gate;
@@ -588,7 +612,7 @@ fn translate_on_this_thread(
     }
     let switch = if two_phase { Some(lw.block(None)) } else { None };
     // a compute program's loops: each entry has its own count of passes besides the lane's budget
-    let passes = if compute && plan.is_none() && !cfg.headers.is_empty() { Some(loop_passes(&mut lw, &cfg, numthreads.iter().product())) } else { None };
+    let passes = if compute && plan.is_none() && !cfg.headers.is_empty() { Some(loop_passes(&mut lw, &cfg, fold.as_ref().map_or(numthreads, |t| t.cs.threads).iter().product())) } else { None };
     // scalar loads the program repeats keep their first values (compute programs and kernels:
     // the other stages enter their code by edges the CFG does not hold)
     let reloads = if follow_loads { super::reload::analyze(&cfg) } else { Default::default() };
@@ -846,6 +870,7 @@ impl Lw {
             local_masks: false,
             writes_lds: split && crate::gpu::recomp::emit::lds_order_wanted() && crate::gpu::recomp::emit::writes_lds(insts),
             lane_loop: None,
+            lane_plus_32: Vec::new(),
             exchange_error: None,
             pc: 0,
         };
@@ -1170,6 +1195,9 @@ pub struct ComputeStart {
     pub inside: Value,
     /// split form: the other half's lanes inside the limits
     pub partner_lanes: Option<Value>,
+    /// the console's group and the last thread of each axis that runs (`inside_limits`)
+    pub groups: [Value; 3],
+    pub last: [Value; 3],
 }
 
 /// The dispatch's thread limits (`recomp::IO_THREAD_LIMIT`, in one load), each less 1: the last
@@ -1302,7 +1330,7 @@ pub fn compute_init(lw: &mut Lw, cs: &CsInterface, tid: Value, gtid: [Value; 3])
         }
     }
     lw.init.compute = Some(ComputeInit { sgpr, vgpr, zero });
-    ComputeStart { runs, inside, partner_lanes }
+    ComputeStart { runs, inside, partner_lanes, groups, last }
 }
 
 /// The block after a compute entry's: with `leave` the lanes outside the thread limits go there
