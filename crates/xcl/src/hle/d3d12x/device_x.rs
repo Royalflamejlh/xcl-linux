@@ -815,15 +815,22 @@ pub(super) unsafe fn strip_unsupported_uav_for_device(device: *mut c_void, mut d
 /// `pc_resource_desc` further validated against `device`'s `D3D12_FEATURE_FORMAT_SUPPORT` so
 /// `GetResourceAllocationInfo` never sees `ALLOW_UNORDERED_ACCESS` on an unsupported format.
 pub(super) unsafe fn pc_resource_desc_for_device(device: *mut c_void, x: &[u8; 0x38]) -> [u8; 0x38] {
-    let srgb = srgb_typeless_enabled() && srgb_uav_format(x).is_some_and(|f| {
+    pc_resource_desc_for_device_with(device, x, srgb_typeless_enabled())
+}
+
+/// `pc_resource_desc_for_device` with the typeless sRGB storage on or off (`srgb_typeless_enabled`).
+pub(super) unsafe fn pc_resource_desc_for_device_with(device: *mut c_void, x: &[u8; 0x38], srgb_typeless: bool) -> [u8; 0x38] {
+    let srgb = srgb_typeless && srgb_uav_format(x).is_some_and(|f| {
         device_format_supports_uav(device, srgb_uav_linear_format(f))
     });
     strip_unsupported_uav_for_device(device, pc_resource_desc_with_srgb_typeless(x, srgb))
 }
 
+/// `XCL_SRGB_TYPELESS=1`: sRGB textures with unordered access are created typeless and keep
+/// their UAVs (opt-in; off, they lose unordered access as before).
 pub(super) fn srgb_typeless_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("XCL_SRGB_TYPELESS").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| std::env::var("XCL_SRGB_TYPELESS").is_ok_and(|v| v.trim() == "1"))
 }
 
 pub(super) fn srgb_typeless_family(format: u32) -> Option<u32> {

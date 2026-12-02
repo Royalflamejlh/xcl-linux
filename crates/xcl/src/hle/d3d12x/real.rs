@@ -2000,7 +2000,7 @@ fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_
 const COHERENT_KEPT: usize = 128 << 20;
 
 static SRGB_TEXTURES: Sharded<u32> = Sharded::new();
-/// Live entries of `SRGB_TEXTURES`: 0 (no such texture, or `XCL_SRGB_TYPELESS=0`) keeps the
+/// Live entries of `SRGB_TEXTURES`: 0 (no such texture, or `XCL_SRGB_TYPELESS` not set) keeps the
 /// table's locks off the hot paths (resource release, view creation).
 static SRGB_LIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -2036,10 +2036,16 @@ pub(super) unsafe fn note_srgb_texture(res: *mut c_void, x: &[u8; 0x38]) {
             SRGB_LIVE.fetch_add(1, Ordering::Relaxed);
         }
         let n = KEPT.fetch_add(1, Ordering::Relaxed) + 1;
-        crate::xlog_info!("D3D12.X: sRGB texture {}x{} fmt {format} kept with unordered access as TYPELESS ({n} kept)", rd.Width, rd.Height);
+        // (the first 8, then at powers of two: a title may place such targets every frame)
+        if n <= 8 || n.is_power_of_two() {
+            crate::xlog_info!("D3D12.X: sRGB texture {}x{} fmt {format} kept with unordered access as TYPELESS ({n} kept)", rd.Width, rd.Height);
+        }
     } else if rd.Flags.0 & 4 == 0 {
         let n = STRIPPED.fetch_add(1, Ordering::Relaxed) + 1;
-        crate::xlog_info!("D3D12.X: sRGB texture {}x{} fmt {format} stripped of unordered access ({n} stripped)", rd.Width, rd.Height);
+        if n <= 8 || n.is_power_of_two() {
+            crate::xlog_info!("D3D12.X: sRGB texture {}x{} fmt {format} stripped of unordered access ({n} stripped{})", rd.Width, rd.Height,
+                if super::device_x::srgb_typeless_enabled() { "" } else { "; XCL_SRGB_TYPELESS=1 keeps it" });
+        }
     }
 }
 
@@ -13681,9 +13687,6 @@ mod console_format_query_tests {
     #[test]
     fn gpu_srgb_typeless_uav_clear_and_copy_to_srgb() {
         use super::super::device_x as x;
-        if !x::srgb_typeless_enabled() {
-            return crate::gpu::recomp::runner::skip_test("XCL_SRGB_TYPELESS=0");
-        }
         let Some(dev) = device().or_else(|| unsafe {
             let warp = CreateDXGIFactory1::<IDXGIFactory4>().ok()?.EnumWarpAdapter::<IDXGIAdapter>().ok()?;
             let mut dev: Option<ID3D12Device> = None;
@@ -13697,7 +13700,8 @@ mod console_format_query_tests {
             }
             let mut src_desc = super::super::title_textures::tests::console_desc(3, 32, 32, 1, 1, 29, 0x105);
             src_desc[0x30] = 5;
-            let d = x::pc_resource_desc_for_device(dev.as_raw(), &src_desc);
+            // (the switch on for this texture alone, as `XCL_SRGB_TYPELESS=1` would make it)
+            let d = x::pc_resource_desc_for_device_with(dev.as_raw(), &src_desc, true);
             let rd: D3D12_RESOURCE_DESC = std::ptr::read_unaligned(d.as_ptr().cast());
             assert_eq!((rd.Format.0, rd.Flags.0 & 4), (27, 4));
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };

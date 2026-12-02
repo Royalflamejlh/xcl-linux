@@ -406,10 +406,10 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   console shaders' hashes (`cs`, `vs` / `ps`, `ms` / `ps`, `vs` / `gs` / `ps`).
 - `XCL_TEXTURE_LEVEL_PAGES=1` gives sampled title textures backing as their mip levels stream in.
   Zero-filled mip uploads in a batch share one staging span and still clear any mapped tiles.
-- Single-sampled sRGB textures with unordered access use typeless storage where the adapter
-  supports the matching UNORM UAV. SRVs and RTVs retain sRGB conversion. `XCL_SRGB_TYPELESS=0`
-  restores the previous behavior of dropping unordered access. The log counts the textures
-  that keep or lose unordered access. PC D3D12 has no BGRX typed UAV, so BGRX retains sRGB
+- `XCL_SRGB_TYPELESS=1` gives single-sampled sRGB textures with unordered access typeless
+  storage where the adapter supports the matching UNORM UAV (off: they lose unordered access,
+  and their UAVs are null views). SRVs and RTVs retain sRGB conversion. The log counts the
+  textures that keep or lose unordered access (the first 8 lines, then at powers of two). PC D3D12 has no BGRX typed UAV, so BGRX retains sRGB
   sampling and rendering with unordered access stripped.
 - `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` enables parallel CPU decompression for file-backed zlib
   requests with virtual destinations. Defaults: four workers and a shared 32 MiB staging budget
