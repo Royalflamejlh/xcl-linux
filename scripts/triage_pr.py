@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,6 +50,7 @@ MANAGED_LABELS = frozenset({
     "gpu:both",
     "needs:nvidia-test",
     "needs:amd-test",
+    "needs:title-run",
     "area:d3d12",
     "area:recompiler",
     "area:shaders",
@@ -73,10 +75,31 @@ AMD_RE = re.compile(
     r"\b(amd(?!\s+(?:ryzen|epyc|threadripper|athlon))|radeon|rdna\s*\d*|rx\s*\d{3,4}\w*|wave64)\b",
     re.I,
 )
+# The card a merge check ran on: GPU names only (no bare "AMD", which is often the CPU, and no wave64), and
+# NVIDIA names written without a space ("RTX5070 Ti").
+HW_NVIDIA_RE = re.compile(r"\b(?:nvidia|geforce|(?:rtx|gtx)(?=\s*\d|\b))", re.I)
+HW_AMD_RE = re.compile(r"\b(?:radeon|rdna\s*\d*|rx\s*\d{3,4}\w*|\d{4}\s*(?:xtx|xt|gre))\b", re.I)
+# "not tested on AMD" and the like: the rest of the line after "not tested" / "untested" names no card it ran on
+NOT_TESTED_RE = re.compile(r"\(?\s*(?:not|un)\s*tested.*$", re.I | re.M)
 BODY_TEST_SECTION_RE = re.compile(r"\*\*(?:Tested|Regression run|Not tested|AI use)\*\*", re.I)
 # Matches a SHA in `head: abcdef1234` or ``head: [`abcdef1`](url)`` or `head: \`abcdef1\``
 HEAD_SHA_RE = re.compile(r"^\s*head\s*:\s*(?:\[?`?([0-9a-fA-F]{7,40})`?\]?)", re.I)
 VERDICT_RE = re.compile(r"^\s*verdict\s*:\s*(.+?)\s*$", re.I)
+# `title run:` of the #3041 template: a real run of a title into its world. It counts only in a positive form, with
+# the time spent in the world ("300 s", "15 min"); "not run", "no run", "skipped", "none", "n/a", "did not reach"
+# and the template's placeholder do not count ("no crash" / "no device removal" do: they describe a run).
+TITLE_RUN_RE = re.compile(r"^\s*title run\s*:\s*(.+?)\s*$", re.I)
+TITLE_RUN_TIME_RE = re.compile(r"\d+\s*(?:s|sec|secs|seconds|min|mins|minutes)\b", re.I)
+TITLE_RUN_NEGATIVE_RE = re.compile(
+    r"(?:^\s*[<-])|\b(?:not\s+(?:run|tested|reached|done|possible|applicable)|no\s+(?:run|title|world|game|gpu)"
+    r"|skip(?:ped)?|none|n/a|(?:didn't|did\s+not|couldn't|could\s+not)\s+(?:run|reach|load|get)"
+    r"|without\s+(?:a\s+)?(?:run|title|world|game))\b",
+    re.I,
+)
+
+
+def is_title_run(text: str) -> bool:
+    return bool(TITLE_RUN_TIME_RE.search(text)) and not TITLE_RUN_NEGATIVE_RE.search(text)
 
 MEMORY_PATHS = (
     "crates/xcl/src/gpu/uma.rs",
@@ -275,7 +298,11 @@ def parse_merge_checks(
 
         sha_match = None
         verdict = None
+        title_run = False
         for ln in lines[1:]:
+            tm = TITLE_RUN_RE.match(ln)
+            if tm and is_title_run(tm.group(1)):
+                title_run = True
             if sha_match is None:
                 m = HEAD_SHA_RE.match(ln)
                 if m:
@@ -295,20 +322,23 @@ def parse_merge_checks(
         # Detect which GPU vendor(s) the tester ran on (prefer hardware line if present)
         hw_lines = [ln for ln in lines[1:] if ln.lower().startswith("hardware")]
         hw_text = "\n".join(hw_lines) if hw_lines else body
-        hw_nv = bool(re.search(r"\b(nvidia|rtx|gtx|geforce)\b", hw_text, re.I))
-        hw_amd = bool(AMD_RE.search(hw_text))
+        hw_text = NOT_TESTED_RE.sub("", hw_text)
+        hw_nv = bool(HW_NVIDIA_RE.search(hw_text))
+        hw_amd = bool(HW_AMD_RE.search(hw_text))
 
         by_user[user.lower()] = {
             "user": user,
             "verdict": verdict,
             "nvidia": hw_nv,
             "amd": hw_amd,
+            "title_run": title_run,
         }
 
     safe_users = sorted(v["user"] for v in by_user.values() if v["verdict"] == "safe")
     not_yet_users = sorted(v["user"] for v in by_user.values() if v["verdict"] == "not_yet")
     tested_nvidia = any(v["nvidia"] for v in by_user.values() if v["verdict"] == "safe")
     tested_amd = any(v["amd"] for v in by_user.values() if v["verdict"] == "safe")
+    title_run = any(v["title_run"] for v in by_user.values() if v["verdict"] == "safe")
 
     return {
         "safe_users": safe_users,
@@ -317,6 +347,7 @@ def parse_merge_checks(
         "not_yet_count": len(not_yet_users),
         "tested_nvidia": tested_nvidia,
         "tested_amd": tested_amd,
+        "title_run": title_run,
     }
 
 
@@ -339,6 +370,54 @@ def extract_gate_statuses(check_runs: list[dict[str, Any]]) -> tuple[str, str]:
         return (r.get("conclusion") or r.get("status") or "UNKNOWN").upper()
 
     return state_of(CI_CHECK_NAME), state_of(PR_CHECK_NAME)
+
+
+PENDING_STATES = ("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED")
+
+
+def missing_vendor_tests(gpu_targets: list[str], merge_checks: dict[str, Any]) -> list[str]:
+    """GPU vendors the PR targets that no safe merge check ran on: these keep needs:<vendor>-test and hold back
+    ready-to-merge, however many safe checks there are (two checks on NVIDIA do not make a gpu:both change ready)."""
+    return [v for v in ("nvidia", "amd") if v in gpu_targets and not merge_checks[f"tested_{v}"]]
+
+
+def is_runtime_change(files: list[str]) -> bool:
+    """The PR changes XCL's runtime (crates/xcl/src outside test files), so it needs a real title run."""
+    return any(f.startswith("crates/xcl/src/") and "test" not in f.lower() for f in files)
+
+
+def needs_title_run(files: list[str], merge_checks: dict[str, Any], labels: Any = ()) -> bool:
+    """#3041: a runtime change is ready only when a safe check reports a real run of a title into its world
+    (not for a PR a maintainer labelled `test-only`)."""
+    return is_runtime_change(files) and not merge_checks.get("title_run", False) and "test-only" not in labels
+
+
+def merge_check_state_labels(
+    gpu_targets: list[str], merge_checks: dict[str, Any], files: list[str] | None = None, pr_labels: Any = ()
+) -> set[str]:
+    labels: set[str] = set()
+    safe = merge_checks["safe_count"]
+    not_yet = merge_checks["not_yet_count"]
+    missing_vendor = missing_vendor_tests(gpu_targets, merge_checks)
+    missing_run = needs_title_run(files or [], merge_checks, pr_labels)
+    if safe >= 1 and not_yet >= 1:
+        labels.add("checks-disagree")
+    elif safe >= 2 and not_yet == 0:
+        if not missing_vendor and not missing_run:
+            labels.add("ready-to-merge")
+    elif safe == 1 and not_yet == 0:
+        labels.add("needs-2nd-check")
+    elif not_yet == 0:
+        labels.add("needs-1st-check")
+
+    # only once a safe check exists: these labels keep a PR open (stale.yml), and a PR nobody checked may still go stale
+    still_needs_testing = safe >= 1
+    if still_needs_testing:
+        for v in missing_vendor:
+            labels.add(f"needs:{v}-test")
+        if missing_run:
+            labels.add("needs:title-run")
+    return labels
 
 
 def compute_managed_labels(
@@ -370,31 +449,25 @@ def compute_managed_labels(
     if pr_check_state in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED"):
         desired.add("needs-pr-check")
 
-    gates_green = (
+    gates_open = (
         not is_draft
         and not is_conflicting
-        and ci_state == "SUCCESS"
-        and pr_check_state == "SUCCESS"
         and "duplicate" not in existing_labels
     )
-    if gates_green:
-        safe = merge_checks["safe_count"]
-        not_yet = merge_checks["not_yet_count"]
-        if safe >= 1 and not_yet >= 1:
-            desired.add("checks-disagree")
-        elif safe >= 2 and not_yet == 0:
-            desired.add("ready-to-merge")
-        elif safe == 1 and not_yet == 0:
-            desired.add("needs-2nd-check")
-        elif not_yet == 0:
-            desired.add("needs-1st-check")
-
-        still_needs_testing = (safe < 2 and not_yet == 0) or (safe >= 1 and not_yet >= 1)
-        if still_needs_testing:
-            if "nvidia" in gpu_targets and not merge_checks["tested_nvidia"]:
-                desired.add("needs:nvidia-test")
-            if "amd" in gpu_targets and not merge_checks["tested_amd"]:
-                desired.add("needs:amd-test")
+    gates_green = gates_open and ci_state == "SUCCESS" and pr_check_state == "SUCCESS"
+    gates_pending = (
+        gates_open
+        and not gates_green
+        and ci_state in ("SUCCESS", *PENDING_STATES)
+        and pr_check_state in ("SUCCESS", *PENDING_STATES)
+    )
+    if gates_green or gates_pending:
+        state_labels = merge_check_state_labels(gpu_targets, merge_checks, files, existing_labels)
+        if gates_pending:
+            # A body edit restarts the PR description check, and nothing reruns triage when
+            # it finishes. Keep the labels that still hold, but add none until the gates pass.
+            state_labels &= existing_labels
+        desired.update(state_labels)
 
     return desired
 
@@ -517,6 +590,38 @@ def cmd_triage_one(gh: GitHubClient, repo: str, pr_number: int) -> None:
     )
     added, removed = sync_pr_labels(gh, repo, pr_number, existing, desired)
     print(f"PR #{pr_number}: added={added} removed={removed} ci={ci_state} pr_check={pr_check_state} safe={mc['safe_count']}")
+
+
+def find_open_prs_for_sha(
+    gh: GitHubClient,
+    repo: str,
+    head_sha: str,
+    tries: int = 3,
+    delay: float = 10.0,
+    sleep: Any = time.sleep,
+) -> list[int]:
+    """Open PRs whose head is head_sha.
+
+    Issue search finds fork PRs, which commits/{sha}/pulls misses, but its index can lag a fresh
+    push; retry a few times, one search per try, and try commits/{sha}/pulls for same-repo PRs.
+    """
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha or ""):
+        return []
+    for attempt in range(tries):
+        if attempt:
+            sleep(delay)
+        found = gh.rest("GET", f"search/issues?q=repo:{repo}+is:pr+is:open+{head_sha}&per_page=20")
+        candidates = {item.get("number") for item in found.get("items") or []}
+        for pr in gh.rest("GET", f"repos/{repo}/commits/{head_sha}/pulls") or []:
+            candidates.add(pr.get("number"))
+        numbers: list[int] = []
+        for number in sorted(n for n in candidates if isinstance(n, int)):
+            pr = gh.rest("GET", f"repos/{repo}/pulls/{number}")
+            if pr.get("state") == "open" and (pr.get("head") or {}).get("sha") == head_sha:
+                numbers.append(number)
+        if numbers:
+            return numbers
+    return []
 
 
 STAGE_A_QUERY = """
@@ -791,6 +896,7 @@ def cmd_build_feed(
 
         areas = classify_areas(files)
         gpu_targets = classify_gpu_targets(files, pr["title"], body)
+        rule_targets = gpu_targets
         tier = classify_test_tier(files, pr["title"], labels)
         testing_hint = build_testing_hint(areas, gpu_targets, tier)
         red_flags: list[str] = []
@@ -810,7 +916,9 @@ def cmd_build_feed(
             )
             sync_pr_labels(gh, repo, num, labels, desired)
 
-        if mc["safe_count"] >= 2 and mc["not_yet_count"] == 0:
+        # as the labels: stays in `items` (with needs_amd / needs_nvidia) while a vendor it targets has no safe check
+        if (mc["safe_count"] >= 2 and mc["not_yet_count"] == 0 and not missing_vendor_tests(gpu_targets, mc)
+                and not needs_title_run(files, mc, labels)):
             ready_to_merge.append({
                 "number": num,
                 "title": pr["title"],
@@ -856,8 +964,9 @@ def cmd_build_feed(
             red_flags = llm_res.get("red_flags", [])
             triaged_by = model
 
-        needs_nvidia = "nvidia" in gpu_targets and not mc["tested_nvidia"]
-        needs_amd = "amd" in gpu_targets and not mc["tested_amd"]
+        # from the rule-based targets, as the labels and the ready_to_merge test above (not the LLM's)
+        needs_nvidia = "nvidia" in rule_targets and not mc["tested_nvidia"]
+        needs_amd = "amd" in rule_targets and not mc["tested_amd"]
 
         items.append({
             "number": num,
@@ -922,7 +1031,9 @@ def main() -> None:
 
     p1 = sub.add_parser("triage-one", help="Sync managed labels on one open PR")
     p1.add_argument("--repo", required=True)
-    p1.add_argument("--pr", type=int, required=True)
+    target = p1.add_mutually_exclusive_group(required=True)
+    target.add_argument("--pr", type=int)
+    target.add_argument("--head-sha", help="Triage every open PR whose head is this commit")
 
     p2 = sub.add_parser("build-feed", help="Generate queue.json for gate-passing PRs needing tests")
     p2.add_argument("--repo", required=True)
@@ -945,7 +1056,14 @@ def main() -> None:
 
     gh = GitHubClient(token)
     if args.cmd == "triage-one":
-        cmd_triage_one(gh, args.repo, args.pr)
+        if args.pr is not None:
+            cmd_triage_one(gh, args.repo, args.pr)
+        else:
+            numbers = find_open_prs_for_sha(gh, args.repo, args.head_sha)
+            if not numbers:
+                print(f"No open PR has head {args.head_sha}; nothing to do.")
+            for number in numbers:
+                cmd_triage_one(gh, args.repo, number)
     elif args.cmd == "build-feed":
         cmd_build_feed(
             gh,
