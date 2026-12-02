@@ -20,7 +20,7 @@ use crate::gpu::dxil::lower_window::{STAT_DWORDS, STAT_FAULTS, STAT_PAGES, STAT_
 use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS, WINDOW};
 
 /// pages outside every window logged in a run
-const FIRST: usize = 32;
+const FIRST: usize = 128;
 /// the bytes a counted access stands for: one wave's (`suggest`)
 const WAVE_BYTES: u64 = 256;
 
