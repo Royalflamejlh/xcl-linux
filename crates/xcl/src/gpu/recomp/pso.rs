@@ -127,7 +127,7 @@ pub fn fspx(blob: &[u8]) -> Option<Fspx<'_>> {
 pub fn mem_windows() -> u32 {
     let title = TITLE_WINDOWS.load(std::sync::atomic::Ordering::Relaxed);
     if title != 0 {
-        let n = title & !(super::HEAP_WINDOWS | super::HEAP_FLAT);
+        let n = title & !(super::HEAP_WINDOWS | super::HEAP_FLAT | super::MEM_STATS);
         return windows_for_mode(n, title & super::HEAP_WINDOWS != 0 && !SWITCH_FORM.with(|s| s.get()));
     }
     windows_for(crate::gpu::uma::get().map_or(1, |u| u.shader_windows() as u32))
@@ -154,7 +154,7 @@ pub fn windows_for(n: u32) -> u32 {
 /// not be made, or a pipeline the driver refused with them, lost every shader on HLSL).
 fn windows_for_mode(n: u32, heap: bool) -> u32 {
     if n > 1 && heap {
-        n | super::HEAP_WINDOWS | if heap_flat() { super::HEAP_FLAT } else { 0 }
+        n | super::HEAP_WINDOWS | if heap_flat() { super::HEAP_FLAT } else { 0 } | if shader_mem_stats() { super::MEM_STATS } else { 0 }
     } else {
         n.min(crate::gpu::uma::MAX_WINDOWS as u32)
     }
@@ -200,6 +200,13 @@ pub fn heap_windows() -> bool {
 pub fn heap_flat() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     *ENV.get_or_init(|| std::env::var("XCL_HEAP_FLAT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `XCL_SHADER_MEM_STATS=1` (with heap windows): translated programs count their accesses through
+/// the windows (`MEM_STATS`, `d3d12x::shader_mem`).
+pub fn shader_mem_stats() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("XCL_SHADER_MEM_STATS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A static sampler of a translated program: (S#, comparison) – see `Translation`.
@@ -799,6 +806,19 @@ mod translated {
     }
 }
 
+/// `MEM_STATS`: the programs of the console shader `blob` (`[SHADER]` `hash`) by the number they
+/// note their stores with (`shader_mem::writers`).
+fn name_programs(blob: &[u8], hash: u64) {
+    let Some(sh) = xbox::parse(blob) else { return };
+    for f in &sh.fssm {
+        for p in &f.programs {
+            if let Some(code) = f.data.get(p.offset..p.offset + p.len) {
+                crate::hle::d3d12x::shader_mem::named(crate::gpu::dxil::lower_window::program_id(code), hash);
+            }
+        }
+    }
+}
+
 /// A compute program whose HLSL DXC would compile unoptimised (`dxc::UNOPTIMISED_ABOVE`)
 /// goes to the direct DXIL translator. A retail title's fully unrolled probe pass (88 863
 /// instructions): 30 MB of HLSL, 29 MB of DXIL at -O0 (14.7 MB at -O1 after 10 min of DXC),
@@ -1173,6 +1193,9 @@ fn cached_shader(
     blob: &[u8],
     compile_one: impl FnOnce() -> Result<Compiled, String>,
 ) -> Result<Arc<Compiled>, String> {
+    if key.windows & super::MEM_STATS != 0 {
+        name_programs(blob, key.hash);
+    }
     if let Some(shader) = cache.lock().unwrap().get(&key, blob) {
         dxc::note_memory_hit();
         return Ok(shader);
@@ -1688,6 +1711,9 @@ fn console_geometry_cs_with(
     compile: impl FnOnce(&[u8], super::GsInterface) -> Result<Compiled, String>,
 ) -> Result<(Compiled, super::MsInterface), String> {
     let (code, g) = super::geometry_program(vs, gs)?;
+    if windows & super::MEM_STATS != 0 {
+        crate::hle::d3d12x::shader_mem::named(crate::gpu::dxil::lower_window::program_id(&code), crate::gpu::shader::fnv64(gs));
+    }
     let record = g.record();
     let compile_one = || compile(&code, g);
     // As `console_mesh_cs_with`: in RAM (`ShaderCache`) and on disk (`translated/v2`) across all
@@ -2977,6 +3003,22 @@ mod shader_cache_tests {
         assert_eq!(compiles.load(Ordering::SeqCst), 2);
         // (the VS's length keeps the boundary between the two containers in the key)
         assert_ne!(geometry_key_blob(b"ab", b"c"), geometry_key_blob(b"a", b"bc"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_geometry_pass_is_named_by_its_gs() {
+        let (vs, gs) = synthetic_geometry_pair(2);
+        let dir = std::env::temp_dir().join(format!("xcl-geometry-named-{}", std::process::id()));
+        let cache = Mutex::new(ShaderCache::new(64 << 20));
+        let mut code = Vec::new();
+        console_geometry_cs_with(&vs, &gs, false, 1 | super::super::MEM_STATS, &dir, &cache, |c, _| {
+            code = c.to_vec();
+            Ok(compiled(0x5A))
+        })
+        .expect("geometry pass");
+        let id = crate::gpu::dxil::lower_window::program_id(&code);
+        assert_eq!(crate::hle::d3d12x::shader_mem::name_of(id), Some(crate::gpu::shader::fnv64(&gs)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

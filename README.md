@@ -543,6 +543,27 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
     are logged, the first 60 (`XCL_TRACE_MEM=n` with `n > 1`: the first `n`). The same variable
     also logs XCL's own allocations of 1 MB or more in the title's committed memory window, and
     the ones that fail.
+  - `XCL_WINDOW_STATS=<seconds>`: every that many seconds a line for each memory window (its kind,
+    range, bytes with GPU memory, and since the line before: bytes uploaded, pages written, bytes
+    read back, GPU-view tiles filled), and one with the addresses the title gave the GPU outside
+    every window, by path; the first 8 of each path are logged with what lies there.
+  - `XCL_SHADER_MEM_STATS=1` (with `XCL_HEAP_WINDOWS=1` and `XCL_WINDOW_STATS`): translated
+    programs (the direct DXIL path) count their accesses through the memory windows into a buffer
+    in system memory. Each `XCL_WINDOW_STATS` line then adds the reads and writes console lane 0
+    made in each window (one access of each wave's memory instruction) and outside them, and the
+    64 KiB pages shaders reached outside every window (the first 32 logged with what lies there).
+    With each line and at exit, `placement_<n>.tsv` in the logs folder lists the title's
+    allocations with those GPU accesses, the CPU pages written, the KB uploaded and a suggestion
+    (`video memory` for coherent memory the GPU reads over PCIe more than the CPU writes, `coherent`
+    for video memory uploaded more than the GPU reads it). Only memory instructions are counted:
+    what textures, vertex and constant buffers read through views is not. Measurement only:
+    nothing is moved. It changes every translation, so every pipeline is translated and compiled
+    again, and the bigger programs take the driver longer to compile. Each 64 KiB page also keeps
+    the last four programs that stored to it (newest first, seen in console lane 0), named by
+    their `[SHADER]` hash and the frame of the last line that saw them write it, for the lines
+    that say what last wrote a page (`write_log::writers_of`; XCL's own writes into the title's
+    memory are kept there without a switch). This costs 16 MB more of the buffer and one atomic
+    exchange per counted store, more when a page's writer changes.
   - `XCL_TRACE_IMPORTS`: logs the arguments and the result of every call of the imports it names.
     A comma-separated list: `1` or `hle` for every function XCL implements (also what a list with
     no word to add means), `all` for the system's functions too (short runs only), any other word

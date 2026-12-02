@@ -177,6 +177,17 @@ pub(crate) fn set_graphics_reservation_for_test(base: usize, size: Option<usize>
     GRAPHICS_RESERVATIONS_GEN.fetch_add(1, Ordering::Release);
 }
 
+/// The title's memory outside the windows that `p` lies in (a view of a pair, a graphics
+/// reservation), for a crash report; None also when a lock is held.
+pub fn crash_region(p: usize) -> Option<String> {
+    if let Some(v) = mirrors::view_of(p) {
+        return Some(v);
+    }
+    let g = GRAPHICS_RESERVATIONS.try_lock().ok()?;
+    let (&b, &s) = g.range(..=p).next_back().filter(|(&b, &s)| p < b + s)?;
+    Some(format!("graphics reservation {b:#x} ({s:#x} bytes)"))
+}
+
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
 /// GPU views of the title's CPU memory. A retail game reserves 24 GB of 64 KiB pages twice
@@ -307,6 +318,20 @@ pub mod mirrors {
         let s = STATE.lock().unwrap();
         let (&gpu, &(size, cpu)) = s.gpu.range(..=va).next_back()?;
         (va < gpu + size).then(|| cpu + (va - gpu))
+    }
+
+    /// Which view of a pair (or reservation of 64 KiB pages) `va` lies in, for a crash report;
+    /// None also when the lock is held.
+    pub fn view_of(va: usize) -> Option<String> {
+        let s = STATE.try_lock().ok()?;
+        if let Some((&gpu, &(size, cpu))) = s.gpu.range(..=va).next_back().filter(|(&g, &(n, _))| va < g + n) {
+            return Some(format!("mirror GPU view {gpu:#x} (CPU view {cpu:#x}, {size:#x} bytes)"));
+        }
+        let &(base, size) = s.cpu.iter().find(|&&(b, n)| va >= b && va < b + n)?;
+        Some(match s.gpu.iter().find(|(_, &(_, c))| c == base) {
+            Some((&gpu, _)) => format!("mirror CPU view {base:#x} (GPU view {gpu:#x}, {size:#x} bytes)"),
+            None => format!("64 KiB page reservation {base:#x} ({size:#x} bytes)"),
+        })
     }
 
     /// All GPU-view addresses paired with `cpu_va` (reverse of `source`).
@@ -1228,7 +1253,7 @@ const PAGE_WRITECOMBINE: u32 = 0x400;
 
 /// `XCL_TRACE_MEM=1`: the title's allocations of 64 KiB or more (the first 60; `XCL_TRACE_MEM=n`:
 /// the first n when n > 1)
-fn trace_mem(what: &str, addr: usize, size: usize, flags: u64, protect: u32, got: usize) {
+fn trace_mem(what: &'static str, addr: usize, size: usize, flags: u64, protect: u32, got: usize) {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     static N: AtomicUsize = AtomicUsize::new(0);
     // the call being traced may have just set the title's last error: reading XCL_TRACE_MEM
@@ -1238,6 +1263,9 @@ fn trace_mem(what: &str, addr: usize, size: usize, flags: u64, protect: u32, got
             Ok(v) => v.parse().ok().filter(|&n| n > 1).unwrap_or(60),
             Err(_) => 0,
         });
+        if size >= 0x1_0000 {
+            crate::hle::d3d12x::shader_mem::allocated(what, got, size);
+        }
         if size >= 0x1_0000 && N.fetch_add(1, Ordering::Relaxed) < limit {
             crate::xlog_info!("mem: {what}({addr:#x}, {size:#x}, flags {flags:#x}, protect {protect:#x}) → {got:#x}");
         }
@@ -1416,6 +1444,14 @@ unsafe fn whole_len(a: usize) -> Option<usize> {
 
 unsafe fn virtual_free(addr: *mut c_void, size: usize, t: u32) -> BOOL {
     let _cost = super::api_cost::time(super::api_cost::Call::Memory);
+    let ok = virtual_free(addr, size, t);
+    if ok != 0 && t & mem::MEM_RELEASE != 0 {
+        keep_last_error(|| crate::hle::d3d12x::shader_mem::freed(addr as usize));
+    }
+    ok
+}
+
+unsafe fn virtual_free(addr: *mut c_void, size: usize, t: u32) -> BOOL {
     if let Some(ok) = placeholders::free(addr, size, t) {
         return ok;
     }
@@ -1470,6 +1506,7 @@ unsafe fn virtual_free(addr: *mut c_void, size: usize, t: u32) -> BOOL {
             return u.free(a) as BOOL;
         }
         if t & 0x4000 != 0 && size > 0 {
+            crate::hle::write_log::record("kernelx: decommit in a committed window (zeros)", addr as usize, size);
             std::ptr::write_bytes(addr as *mut u8, 0, size);
         }
         return 1;
@@ -1665,10 +1702,16 @@ pub unsafe extern "system" fn XMemFreeDefault(p: *mut c_void, attrs: u64) {
     if p.is_null() {
         return;
     }
-    if XAllocAttrs::decode(attrs).memory_type == 0 {
+    let freed = if XAllocAttrs::decode(attrs).memory_type == 0 {
         aligned_heap_free(p);
-    } else if !crate::hle::d3d12x::sparse::free(p as usize) && !crate::gpu::uma::get().is_some_and(|u| u.free(p as usize)) {
-        mem::VirtualFree(p, 0, mem::MEM_RELEASE);
+        true
+    } else {
+        crate::hle::d3d12x::sparse::free(p as usize)
+            || crate::gpu::uma::get().is_some_and(|u| u.free(p as usize))
+            || mem::VirtualFree(p, 0, mem::MEM_RELEASE) != 0
+    };
+    if freed {
+        keep_last_error(|| crate::hle::d3d12x::shader_mem::freed(p as usize));
     }
 }
 
@@ -2257,6 +2300,7 @@ pub unsafe fn write_physical_pages(pages: &[usize], offset: usize, src: &[u8]) -
     for addr in addrs {
         let chunk = (PHYS_PAGE - page_off).min(src.len() - done);
         pagelog::note("DirectStorage write by page number", addr + page_off, 0, chunk);
+        crate::hle::write_log::record("DirectStorage write by page number", addr + page_off, chunk);
         std::ptr::copy_nonoverlapping(src.as_ptr().add(done), (addr + page_off) as *mut u8, chunk);
         crate::hle::d3d12x::title_textures::note_known_write(addr + page_off, chunk);
         done += chunk;
@@ -2520,6 +2564,7 @@ unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usi
             own.and_then(|h| home_again(h))
         };
         if let Some(home) = home {
+            crate::hle::write_log::record("kernelx: unmapped page copied home", home, PHYS_PAGE);
             std::ptr::copy_nonoverlapping(at as *const u8, home as *mut u8, PHYS_PAGE);
             #[cfg(test)]
             tests::HOME_COPIES.with(|c| c.set(c.get() + 1));
@@ -2573,6 +2618,7 @@ unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma:
     if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
         crate::hle::d3d12x::sparse::committed(at, PHYS_PAGE);
     }
+    crate::hle::write_log::record("kernelx: page moved from its other mapping", at, PHYS_PAGE);
     std::ptr::copy_nonoverlapping(old as *const u8, at as *mut u8, PHYS_PAGE);
     page_placed(page, at, false, true);
     release_at(old);
@@ -2826,6 +2872,7 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
             if in_sparse {
                 crate::hle::d3d12x::sparse::committed(at, PHYS_PAGE);
             }
+            crate::hle::write_log::record("kernelx: page mapped (copied from home)", at, PHYS_PAGE);
             std::ptr::copy_nonoverlapping(home as *const u8, at as *mut u8, PHYS_PAGE);
             // (before the home can be given back)
             page_placed(p, at, false, true);
@@ -2838,6 +2885,7 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
             }
         } else {
             if !fresh {
+                crate::hle::write_log::record("kernelx: page mapped (zeros)", at, PHYS_PAGE);
                 std::ptr::write_bytes(at as *mut u8, 0, PHYS_PAGE); // a page never used: zeros
             }
             if in_sparse {

@@ -97,6 +97,15 @@ pub const HEAP_WINDOWS: u32 = 0x100;
 /// (`Lw::with_mem_i32s`). The HLSL path ignores it.
 pub const HEAP_FLAT: u32 = 0x200;
 
+/// Flag in a memory-windows count next to `HEAP_WINDOWS` (`pso::mem_windows`, the caches' keys,
+/// `XCL_SHADER_MEM_STATS=1`): the direct DXIL translator counts the accesses through the heap
+/// windows into the buffer at `MEM_STATS_SLOT` (`d3d12x::shader_mem`). The HLSL path ignores it.
+pub const MEM_STATS: u32 = 0x400;
+
+/// The heap descriptor of the shader memory statistics (`MEM_STATS`): a raw UAV, after the
+/// windows' null views.
+pub const MEM_STATS_SLOT: u32 = MEM_NULL_STORE + 1;
+
 pub(crate) fn valid_window_count(windows: usize, heap: bool) -> bool {
     windows <= crate::gpu::uma::MAX_WINDOWS
         || (heap && windows.is_power_of_two() && windows <= crate::gpu::uma::MAX_HEAP_WINDOWS)
@@ -2040,7 +2049,7 @@ fn translate_inner(code: &[u8], opt: &Options) -> Result<Translation, String> {
     let program = code;
     let normalized;
     let opt = if opt.mem_windows & HEAP_WINDOWS != 0 {
-        normalized = Options { mem_windows: opt.mem_windows & !(HEAP_WINDOWS | HEAP_FLAT), heap_windows: true, ..opt.clone() };
+        normalized = Options { mem_windows: opt.mem_windows & !(HEAP_WINDOWS | HEAP_FLAT | MEM_STATS), heap_windows: true, ..opt.clone() };
         &normalized
     } else {
         opt

@@ -331,7 +331,7 @@ fn translate_entry_with(
 fn mem_windows(s: &mut Shader, mem_windows: u32, coherent: bool) -> (Vec<RawUav>, Option<bool>) {
     let heap = mem_windows & crate::gpu::recomp::HEAP_WINDOWS != 0;
     let max = if heap { crate::gpu::uma::MAX_HEAP_WINDOWS as u32 } else { crate::gpu::uma::MAX_WINDOWS as u32 };
-    let n = (mem_windows & !(crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT)).clamp(1, max);
+    let n = (mem_windows & !(crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT | crate::gpu::recomp::MEM_STATS)).clamp(1, max);
     if heap && n > 1 {
         let z = s.m.i32c(0);
         return (vec![RawUav { handle: z, binding: None }; n as usize], Some(coherent));
@@ -407,6 +407,9 @@ fn translate_on_this_thread(
     // form's thread numbers)
     let apart = compute && masks.apart && !lds && cfg.insts.len() <= APART_INSTRUCTIONS;
     let mut lw = Lw::new_with_slot(&cfg.insts, &leaders, o, &entry, masks.words, apart);
+    if lw.mem_stats {
+        lw.program = super::lower_window::program_id(code);
+    }
     lw.whole_live.extend(masks.demand);
     lw.mask_batch_end = masks.batch_end;
     lw.uniform_reads = masks.uniform_reads;
@@ -795,6 +798,10 @@ impl Lw {
             mems,
             heap_mem,
             heap_flat: reads_heap_flat(entry, heap_mem.is_some(), o.mem_windows),
+            mem_stats: heap_mem.is_some() && o.mem_windows & crate::gpu::recomp::MEM_STATS != 0,
+            stat_at: None,
+            stats_uav: None,
+            program: 0,
             res,
             fmt_table: None,
             rodata: Vec::new(),

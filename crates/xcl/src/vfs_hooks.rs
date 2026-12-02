@@ -579,6 +579,7 @@ unsafe extern "system" fn hk_read_file(h: *mut c_void, buf: *mut c_void, n: u32,
     if !buf.is_null() {
         crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
     }
+    crate::hle::d3d12x::file_reads::reusing(ov);
     let r = orig(h, buf, n, read, ov);
     let error = windows_sys::Win32::Foundation::GetLastError();
     crate::hle::d3d12x::file_reads::returned(r != 0, error, buf, n, read, ov);

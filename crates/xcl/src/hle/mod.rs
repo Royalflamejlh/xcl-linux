@@ -26,6 +26,7 @@ pub mod netoff;
 pub mod opus;
 pub mod playstation;
 pub mod user;
+pub mod write_log;
 pub mod xaudio2;
 pub mod xma2;
 pub mod xg;

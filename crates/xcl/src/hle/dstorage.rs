@@ -373,6 +373,7 @@ unsafe fn bcpack_fill(r: &Request, target: &FillTarget) -> bool {
         FillTarget::Virtual => {
             let Some(dest) = cpu_range(r.destination as usize, n).filter(|&d| writable(d, n)) else { return false };
             if n > 0 {
+                crate::hle::write_log::record("DirectStorage BCPack fill", dest, n);
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, n);
             }
             true
@@ -862,6 +863,7 @@ unsafe fn write_title(p: usize, bytes: &[u8]) -> bool {
     extern "system" {
         fn NtWriteVirtualMemory(process: HANDLE, at: *mut c_void, data: *const c_void, len: usize, done: *mut usize) -> i32;
     }
+    crate::hle::write_log::record("DirectStorage write", p, bytes.len());
     let mut done = 0usize;
     let st = NtWriteVirtualMemory(windows_sys::Win32::System::Threading::GetCurrentProcess(), p as *mut c_void, bytes.as_ptr().cast(), bytes.len(), &mut done);
     st >= 0 && done == bytes.len()
@@ -1153,6 +1155,7 @@ unsafe fn execute(
                 return Err(E_ACCESS_VIOLATION);
             }
         } else {
+            crate::hle::write_log::record("DirectStorage write", dest, n);
             std::ptr::copy_nonoverlapping(payload.as_ptr(), dest as *mut u8, n);
         }
         // (where the bytes are: the CPU view's pages are watched and shown, a GPU view's are not)

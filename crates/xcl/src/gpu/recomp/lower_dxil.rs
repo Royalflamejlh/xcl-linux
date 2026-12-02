@@ -478,13 +478,18 @@ pub fn compute_with(code: &[u8], cs: &super::CsInterface, o: KernelOptions) -> R
     if o.wave64 && o.split {
         refuse_split_real_lds(&insts)?;
     }
+    let program = crate::gpu::dxil::lower_window::program_id(code);
     // as `kernel::translate_entry`: a thread with a large stack, a panic is a refusal
     let cs = cs.clone();
     let k = std::thread::Builder::new()
         .name("xcl-per-lane".into())
         .stack_size(256 << 20)
         .spawn(move || {
-            let ir = lower::lower_compute(&insts, &cs, o.wave64, DxilIr::with(&insts, o, &Entry::Compute(cs.clone())))?;
+            let mut ir = DxilIr::with(&insts, o, &Entry::Compute(cs.clone()));
+            if ir.lw.mem_stats {
+                ir.lw.program = program;
+            }
+            let ir = lower::lower_compute(&insts, &cs, o.wave64, ir)?;
             ir.finish(cs.threads, if o.wave64 && !o.split { 64 } else { 32 })
         })
         .map_err(|e| format!("per-lane thread: {e}"))?
@@ -1551,5 +1556,21 @@ mod tests {
         assert!(super::check_dxil_size(super::MAX_DXIL_BYTES).is_ok());
         let err_sz = super::check_dxil_size(super::MAX_DXIL_BYTES + 1).unwrap_err();
         assert!(err_sz.contains("per-lane DXIL too large"), "unexpected error: {err_sz}");
+    }
+
+    #[test]
+    fn a_per_lane_store_notes_its_program_among_the_writers() {
+        let e = |n: &str, enc: &str, f: &[(&str, u64)]| crate::gpu::rdna2::encode(n, enc, f, None).unwrap();
+        let mut code = Vec::new();
+        code.extend(e("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 5), ("SADDR", 0x7D), ("OFFSET", 0)]));
+        code.extend(e("S_ENDPGM", "ENC_SOPP", &[]));
+        let o = super::KernelOptions { wave64: false, split: false, mem_windows: 2 | super::super::HEAP_WINDOWS | super::super::MEM_STATS, sampler_base: 0 };
+        let k = super::compute_with(&code, &compute_cs(), o).unwrap();
+        if dxc::location().is_err() {
+            return runner::skip_test("no DXC");
+        }
+        let text = crate::gpu::dxil::validate::disassemble(&k.dxil).unwrap();
+        let id = format!("i32 {})", crate::gpu::dxil::lower_window::program_id(&code) as i32);
+        assert!(text.lines().any(|l| l.contains("@dx.op.atomicBinOp") && l.contains(&id)), "no exchange of {id} in:\n{text}");
     }
 }
