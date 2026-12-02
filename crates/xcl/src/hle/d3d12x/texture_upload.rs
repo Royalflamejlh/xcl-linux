@@ -422,7 +422,18 @@ pub(super) unsafe fn read<R>(pages: Option<&PageMap>, at: usize, len: usize, f: 
 // the plan of an upload
 // ---------------------------------------------------------------------------------------
 
-/// Part of one subresource in an upload buffer.
+/// GPU compute detiling metadata for a piece whose raw tiled blocks are packed in `job.buf` and
+/// detiled into `job.detile_buf` by a compute dispatch (`gpu_detile`).
+struct GpuPiece {
+    /// byte offset of packed raw tiled blocks in `job.buf` (UPLOAD heap)
+    raw_at: u64,
+    bx0: usize,
+    by0: usize,
+    cols: usize,
+    dispatch: super::gpu_detile::Dispatch,
+}
+
+/// Part of one subresource in an upload buffer (or `job.detile_buf` when `gpu.is_some()`).
 struct Piece {
     item: usize,
     sub: u32,
@@ -432,9 +443,10 @@ struct Piece {
     rect: Rect,
     /// where it goes in the subresource, in texels
     to: (u32, u32),
-    /// where it lies in the upload buffer
+    /// where it lies in the upload buffer (or in `job.detile_buf` when `gpu.is_some()`)
     at: u64,
     footprint: D3D12_SUBRESOURCE_FOOTPRINT,
+    gpu: Option<GpuPiece>,
 }
 
 /// The pieces of item `k`, placed in the upload buffer from `at` on.
@@ -481,6 +493,7 @@ unsafe fn plan_item(dev: &ID3D12Device, k: usize, it: &Item, at: &mut u64, out: 
             to: ((rect.x0 as u32) * s.side, (rect.y0 as u32) * s.side),
             at: *at,
             footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: w as u32 * s.side, Height: h as u32 * s.side, Depth: depth as u32, RowPitch: pitch as u32 },
+            gpu: None,
         });
         *at += (pitch * h * depth) as u64;
     };
@@ -528,8 +541,10 @@ unsafe fn plan_item(dev: &ID3D12Device, k: usize, it: &Item, at: &mut u64, out: 
 
 /// What a worker does at a time.
 enum Work {
-    /// blocks of one row of them
+    /// blocks of one row of them (CPU detile)
     Blocks { piece: usize, by: usize, bx: std::ops::Range<usize> },
+    /// raw tiled blocks copied sequentially into the upload buffer for GPU compute detiling
+    RawBlocks { piece: usize, by: usize, bx: std::ops::Range<usize> },
     /// the levels in a slice's mip tail: one block
     Tail { pieces: std::ops::Range<usize> },
     /// rows of a linear level (of the piece)
@@ -547,7 +562,14 @@ fn work_of(items: &[Item], pieces: &[Piece]) -> Vec<Work> {
         let Some(s) = items[p.item].tex.texels() else { break };
         let (c, l) = (&s.chain, &s.chain.levels[p.level]);
         let same = |n: usize, f: &dyn Fn(&Piece) -> bool| pieces[n..].iter().take_while(|q| q.item == p.item && q.slice == p.slice && f(q)).count();
-        if s.depth > 0 {
+        if p.gpu.is_some() {
+            let (rows, columns) = c.blocks_of(p.level, p.rect);
+            let n = (READ / c.layout.block_bytes).max(1);
+            for by in rows {
+                out.extend(columns.clone().step_by(n).map(|bx| Work::RawBlocks { piece: k, by, bx: bx..(bx + n).min(columns.end) }));
+            }
+            k += 1;
+        } else if s.depth > 0 {
             let n = same(k, &|_| true);
             out.push(Work::Volume { pieces: k..k + n });
             k += n;
@@ -652,6 +674,18 @@ unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], ptr: *mut u8, bytes: u64
                         c.detile_blocks(b, p.level, p.slice, *by, bx.clone(), p.rect, to.0.add(p.at as usize), p.footprint.RowPitch as usize);
                     });
                 }
+                Work::RawBlocks { piece, by, bx } => {
+                    let p = &pieces[*piece];
+                    let g = p.gpu.as_ref().unwrap();
+                    let (it, c) = (&items[p.item], &items[p.item].tex.texels().unwrap().chain);
+                    let blk = c.layout.block_bytes;
+                    let from = it.src + p.slice * c.slice_bytes + c.block_at(p.level, bx.start, *by);
+                    let dst_off = g.raw_at as usize + ((*by - g.by0) * g.cols + (bx.start - g.bx0)) * blk;
+                    read(it.pages.as_deref(), from, bx.len() * blk, |b| {
+                        note(p.item, from, b);
+                        std::ptr::copy_nonoverlapping(b.as_ptr(), to.0.add(dst_off), b.len());
+                    });
+                }
                 Work::Tail { pieces: range } => {
                     let first = &pieces[range.start];
                     let (it, c) = (&items[first.item], &items[first.item].tex.texels().unwrap().chain);
@@ -718,11 +752,25 @@ fn transition(r: &ID3D12Resource, sub: u32, from: D3D12_RESOURCE_STATES, to: D3D
     }
 }
 
-/// Record the copies of `pieces` from `buf`, and the transitions of the subresources they touch
-/// (of no others: a title's work may be reading those).
-unsafe fn record(list: &ID3D12GraphicsCommandList, items: &[Item], pieces: &[Piece], buf: &ID3D12Resource) {
+/// Record the copies of `pieces` from `buf` (and `detile_buf` for GPU-detiled pieces), any
+/// compute detile dispatches beforehand, and the transitions of the subresources they touch (of
+/// no others: a title's work may be reading those).
+unsafe fn record(
+    list: &ID3D12GraphicsCommandList,
+    items: &[Item],
+    pieces: &[Piece],
+    buf: &ID3D12Resource,
+    detile: Option<(&super::gpu_detile::GpuDetile, &ID3D12Resource)>,
+) {
     const COPY: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
+    let dispatches: Vec<super::gpu_detile::Dispatch> = pieces.iter().filter_map(|p| p.gpu.as_ref().map(|g| g.dispatch)).collect();
     let (mut there, mut back) = (Vec::new(), Vec::new());
+    if let Some((detiler, detile_buf)) = detile.filter(|_| !dispatches.is_empty()) {
+        list.ResourceBarrier(&[transition(detile_buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        detiler.record(list, buf.GetGPUVirtualAddress(), detile_buf.GetGPUVirtualAddress(), &dispatches);
+        there.push(transition(detile_buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        back.push(transition(detile_buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON));
+    }
     for of_item in pieces.chunk_by(|a, b| a.item == b.item) {
         let it = &items[of_item[0].item];
         let mut subs: Vec<u32> = of_item.iter().map(|p| p.sub).collect();
@@ -749,8 +797,9 @@ unsafe fn record(list: &ID3D12GraphicsCommandList, items: &[Item], pieces: &[Pie
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: p.sub },
         };
+        let src_res = if p.gpu.is_some() { detile.expect("detile scratch buffer").1 } else { buf };
         let placed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: p.at, Footprint: p.footprint };
-        let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(buf), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed } };
+        let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(src_res), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed } };
         list.CopyTextureRegion(&dst, p.to.0, p.to.1, 0, &src, None);
     }
     if !back.is_empty() {
@@ -769,7 +818,18 @@ pub(super) struct Job {
     list: ID3D12GraphicsCommandList,
     buf: ID3D12Resource,
     ptr: *mut u8,
-    pub bytes: u64,
+    bytes: u64,
+    /// optional DEFAULT-heap UAV scratch buffer for GPU compute detiling (`gpu_detile`)
+    detile_buf: Option<ID3D12Resource>,
+    detile_bytes: u64,
+}
+
+impl Job {
+    /// Total GPU buffer bytes held by this job (UPLOAD staging + DEFAULT detile scratch), used to
+    /// account both heaps against `IN_FLIGHT_BYTES` / `IN_FLIGHT_MAX`.
+    pub(super) fn in_flight_bytes(&self) -> u64 {
+        self.bytes.saturating_add(self.detile_bytes)
+    }
 }
 
 // D3D12 objects are free-threaded; the mapped pointer is only used by the holder of the job
@@ -793,13 +853,52 @@ fn capacity(bytes: u64) -> Option<u64> {
 }
 
 const FREE_BYTES: u64 = 512 << 20;
+const DETILE_FREE_BYTES: u64 = 64 << 20;
 
-/// A job whose buffer takes `bytes` bytes.
-unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
+fn buffer_desc(width: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: flags, ..Default::default()
+    }
+}
+
+/// Ensure `job` has a DEFAULT-heap UAV scratch buffer of at least `detile_bytes`.
+unsafe fn ensure_detile_buf(dev: &ID3D12Device, job: &mut Job, detile_bytes: u64) -> Result<(), String> {
+    if detile_bytes == 0 || (job.detile_buf.is_some() && job.detile_bytes >= detile_bytes) {
+        return Ok(());
+    }
+    let cap = capacity(detile_bytes).ok_or("texture detile scratch size overflow")?;
+    let mut buf: Option<ID3D12Resource> = None;
+    dev.CreateCommittedResource(
+        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        D3D12_HEAP_FLAG_NONE,
+        &buffer_desc(cap, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+        D3D12_RESOURCE_STATE_COMMON,
+        None,
+        &mut buf,
+    )
+    .map_err(|x| format!("texture detile scratch: {x}"))?;
+    let buf = buf.ok_or("texture detile scratch buffer")?;
+    let _ = buf.SetName(windows::core::w!("xcl texture detile scratch"));
+    job.detile_buf = Some(buf);
+    job.detile_bytes = cap;
+    Ok(())
+}
+
+/// Rank a pooled job (already filtered to `upload_bytes >= bytes`): smallest fitting upload buffer
+/// first so a small GPU batch never steals a huge upload buffer, tie-breaking by scratch fit
+/// (matching/smallest fitting scratch when `detile_bytes > 0`, or no scratch when `detile_bytes == 0`).
+fn pool_rank(upload_bytes: u64, scratch_bytes: u64, detile_bytes: u64) -> (u64, bool, u64) {
+    if detile_bytes > 0 { (upload_bytes, scratch_bytes < detile_bytes, scratch_bytes) } else { (upload_bytes, scratch_bytes > 0, scratch_bytes) }
+}
+
+/// A job whose upload buffer takes `bytes` bytes, ranking by smallest fitting upload buffer first
+/// and tie-breaking on detile scratch fit.
+unsafe fn take(dev: &ID3D12Device, bytes: u64, detile_bytes: u64) -> Result<Job, String> {
     let key = dev.as_raw() as usize;
     {
         let mut g = FREE.lock().unwrap();
-        let best = g.iter().enumerate().filter(|(_, j)| j.dev == key && j.bytes >= bytes).min_by_key(|(_, j)| j.bytes).map(|(i, _)| i);
+        let best = g.iter().enumerate().filter(|(_, j)| j.dev == key && j.bytes >= bytes).min_by_key(|(_, j)| pool_rank(j.bytes, j.detile_bytes, detile_bytes)).map(|(i, _)| i);
         if let Some(i) = best {
             return Ok(g.swap_remove(i));
         }
@@ -814,16 +913,7 @@ unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
     dev.CreateCommittedResource(
         &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
         D3D12_HEAP_FLAG_NONE,
-        &D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: cap,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        },
+        &buffer_desc(cap, D3D12_RESOURCE_FLAG_NONE),
         D3D12_RESOURCE_STATE_GENERIC_READ,
         None,
         &mut buf,
@@ -832,7 +922,7 @@ unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
     let buf = buf.ok_or("texture upload buffer")?;
     let mut p: *mut c_void = std::ptr::null_mut();
     buf.Map(0, None, Some(&mut p)).map_err(e)?;
-    Ok(Job { dev: key, alloc, list, buf, ptr: p as *mut u8, bytes: cap })
+    Ok(Job { dev: key, alloc, list, buf, ptr: p as *mut u8, bytes: cap, detile_buf: None, detile_bytes: 0 })
 }
 
 /// The GPU is done with `job`.
@@ -844,11 +934,79 @@ pub(super) fn give_back(job: Job) {
         let Some(i) = g.iter().enumerate().max_by_key(|(_, j)| j.bytes).map(|(i, _)| i) else { break };
         g.swap_remove(i);
     }
+    while g.iter().map(|j| j.detile_bytes).sum::<u64>() > DETILE_FREE_BYTES {
+        let Some(j) = g.iter_mut().filter(|j| j.detile_bytes > 0).max_by_key(|j| j.detile_bytes) else { break };
+        j.detile_buf = None;
+        j.detile_bytes = 0;
+    }
 }
 
-/// Upload `items` on `queue` (a DIRECT one): the ones that could not be (with why), and the job to
-/// give back once `queue` is past here (None: nothing was submitted).
-pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[Item]) -> Result<(Vec<(usize, String)>, Option<Job>, u64), String> {
+struct GpuPlan {
+    tables: Vec<u32>,
+    upload_bytes: u64,
+    detile_bytes: u64,
+    /// per-piece `(at, gpu)` overriding `Piece::at` and `Piece::gpu`
+    layout: Vec<(u64, Option<GpuPiece>)>,
+}
+
+/// Plan staged GPU compute detiling for eligible pieces in `pieces` without mutating `pieces`.
+/// Returns `None` if no piece is eligible.
+fn plan_gpu_detile(items: &[Item], pieces: &[Piece], min_bytes: u64) -> Option<GpuPlan> {
+    let mut tables = super::gpu_detile::TablePack::default();
+    let mut flags = Vec::with_capacity(pieces.len());
+    let mut any = false;
+    for p in pieces {
+        let s = items[p.item].tex.texels()?;
+        let linear_bytes = p.footprint.RowPitch as u64 * (p.rect.y1 - p.rect.y0) as u64 * p.footprint.Depth as u64;
+        if s.depth == 0 {
+            let c = &s.chain;
+            let (rows, cols) = c.blocks_of(p.level, p.rect);
+            let raw_bytes = rows.len() as u64 * cols.len() as u64 * c.layout.block_bytes as u64;
+            if super::gpu_detile::eligible(c, p.level, p.rect, raw_bytes, linear_bytes, min_bytes) {
+                let (ox, oy, hx, hy, _) = c.layout.gpu_detile_tables(p.slice);
+                tables.add(ox, oy, hx, hy);
+                flags.push(Some((rows.start, cols.start, cols.len(), raw_bytes)));
+                any = true;
+                continue;
+            }
+        }
+        flags.push(None);
+    }
+    if !any {
+        return None;
+    }
+    let mut upload_at = tables.bytes().next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
+    let mut detile_at = 0u64;
+    let mut layout = Vec::with_capacity(pieces.len());
+    for (p, flag) in pieces.iter().zip(flags) {
+        let linear_bytes = p.footprint.RowPitch as u64 * (p.rect.y1 - p.rect.y0) as u64 * p.footprint.Depth as u64;
+        if let Some((by0, bx0, cols, raw_bytes)) = flag {
+            let c = &items[p.item].tex.texels().unwrap().chain;
+            upload_at = upload_at.next_multiple_of(256);
+            let raw_at = upload_at;
+            upload_at = upload_at.checked_add(raw_bytes)?;
+            detile_at = detile_at.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
+            let dst_at = detile_at;
+            detile_at = detile_at.checked_add(linear_bytes)?;
+            let dispatch = super::gpu_detile::Dispatch::new(c, p.level, p.slice, p.rect, bx0, by0, cols, raw_at, dst_at, p.footprint.RowPitch, &mut tables);
+            layout.push((dst_at, Some(GpuPiece { raw_at, bx0, by0, cols, dispatch })));
+        } else {
+            upload_at = upload_at.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
+            let at = upload_at;
+            upload_at = upload_at.checked_add(linear_bytes)?;
+            layout.push((at, None));
+        }
+    }
+    Some(GpuPlan { tables: tables.words().to_vec(), upload_bytes: upload_at, detile_bytes: detile_at, layout })
+}
+
+unsafe fn submit_with(
+    dev: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    items: &[Item],
+    gpu_min_bytes: Option<u64>,
+    detiler: Option<&mut super::gpu_detile::Slot>,
+) -> Result<(Vec<(usize, String)>, Option<Job>, u64), String> {
     let (mut failed, mut pieces, mut bytes) = (Vec::new(), Vec::new(), 0u64);
     for (k, it) in items.iter().enumerate() {
         let (n, at) = (pieces.len(), bytes);
@@ -861,13 +1019,40 @@ pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, item
     if pieces.is_empty() {
         return Ok((failed, None, 0));
     }
-    let job = take(dev, bytes)?;
+    let mut active_detiler = None;
+    let mut staged_job = None;
+    if let (Some(min_bytes), Some(slot)) = (gpu_min_bytes, detiler) {
+        if let Some(plan) = plan_gpu_detile(items, &pieces, min_bytes) {
+            if let Some(d) = slot.get_or_init(dev) {
+                if let Ok(mut job) = take(dev, plan.upload_bytes, plan.detile_bytes) {
+                    if ensure_detile_buf(dev, &mut job, plan.detile_bytes).is_ok() {
+                        for (p, (at, gpu)) in pieces.iter_mut().zip(plan.layout) {
+                            p.at = at;
+                            p.gpu = gpu;
+                        }
+                        let tbytes = std::slice::from_raw_parts(plan.tables.as_ptr() as *const u8, plan.tables.len() * 4);
+                        std::ptr::copy_nonoverlapping(tbytes.as_ptr(), job.ptr, tbytes.len());
+                        bytes = plan.upload_bytes;
+                        active_detiler = Some(d);
+                        staged_job = Some(job);
+                    } else {
+                        give_back(job);
+                    }
+                }
+            }
+        }
+    }
+    let job = match staged_job {
+        Some(job) => job,
+        None => take(dev, bytes, 0)?,
+    };
     fill(items, &pieces, job.ptr, bytes);
     let e = |x: windows::core::Error| format!("texture upload: {x}");
+    let detile = active_detiler.zip(job.detile_buf.as_ref());
     let recorded = (|| {
         job.alloc.Reset().map_err(e)?;
         job.list.Reset(&job.alloc, None).map_err(e)?;
-        record(&job.list, items, &pieces, &job.buf);
+        record(&job.list, items, &pieces, &job.buf, detile);
         job.list.Close().map_err(e)
     })();
     if let Err(e) = recorded {
@@ -876,6 +1061,18 @@ pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, item
     }
     super::sparse::pc_execute(queue, &job.list);
     Ok((failed, Some(job), bytes))
+}
+
+/// Upload `items` on `queue` (a DIRECT one): the ones that could not be (with why), and the job to
+/// give back once `queue` is past here (None: nothing was submitted).
+pub(super) unsafe fn submit(
+    dev: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    items: &[Item],
+    detiler: Option<&mut super::gpu_detile::Slot>,
+) -> Result<(Vec<(usize, String)>, Option<Job>, u64), String> {
+    let min_bytes = super::gpu_detile::enabled().then(super::gpu_detile::min_bytes);
+    submit_with(dev, queue, items, min_bytes, detiler)
 }
 
 #[cfg(test)]
@@ -1065,7 +1262,7 @@ mod tests {
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let mut value = 0;
             let mut run = |items: &[Item]| {
-                let (failed, job, bytes) = submit(&dev, &queue, items).unwrap();
+                let (failed, job, bytes) = submit(&dev, &queue, items, None).unwrap();
                 assert!(failed.is_empty(), "{failed:?}");
                 value += 1;
                 queue.Signal(&fence, value).unwrap();
@@ -1355,6 +1552,118 @@ mod tests {
             for p in [a, b, c] {
                 VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
             }
+        }
+    }
+
+    /// `take()` ranks pooled jobs by smallest fitting upload buffer before detile scratch fit,
+    /// so a small GPU batch cannot grab the largest pooled upload buffer while equal upload sizes
+    /// still tie-break to the best-fitting scratch buffer.
+    #[test]
+    fn take_ranks_upload_size_before_scratch_fit() {
+        let mib = 1u64 << 20;
+        let pick = |pool: &[(u64, u64)], req_upload: u64, req_detile: u64| {
+            pool.iter()
+                .enumerate()
+                .filter(|(_, (u, _))| *u >= req_upload)
+                .min_by_key(|(_, (u, d))| pool_rank(*u, *d, req_detile))
+                .map(|(i, _)| i)
+        };
+        // Small GPU batch must not grab a 64 MiB upload buffer just because its scratch already fits.
+        assert_eq!(pick(&[(64 * mib, 2 * mib), (1 * mib, 0)], 1 * mib, 2 * mib), Some(1));
+        // Equal upload size tie-breaks to the smallest scratch buffer that already fits.
+        assert_eq!(pick(&[(4 * mib, 0), (4 * mib, 16 * mib), (4 * mib, 4 * mib)], 4 * mib, 4 * mib), Some(2));
+        // Equal upload size for a CPU batch (detile_bytes == 0) prefers a job without detile scratch.
+        assert_eq!(pick(&[(4 * mib, 4 * mib), (4 * mib, 0)], 4 * mib, 0), Some(1));
+        // Small CPU batch still prefers the smaller upload buffer over a huge scratchless one.
+        assert_eq!(pick(&[(1 * mib, 4 * mib), (64 * mib, 0)], 1 * mib, 0), Some(0));
+    }
+
+    /// GPU compute detiling matches `xg` / CPU detiling bit-for-bit on WARP/GPU across R8 (E=1),
+    /// R16 (E=2), RG8 (E=2), RGBA8 (E=4), BC1 (E=8), and BC7 (E=16) in 64KB_S, 64KB_D, 64KB_S_X,
+    /// and 64KB_R_X (whole uploads, array slices, partial dirty rectangles, `known` page hashing,
+    /// `in_flight_bytes()` accounting, and CPU fallback when `Slot` is not ready).
+    #[test]
+    fn gpu_detile_matches_xg_for_all_element_sizes_and_64k_modes() {
+        unsafe {
+            let Some(dev) = test_device() else { return };
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut slot = super::super::gpu_detile::Slot::ready_for_test(&dev).unwrap();
+            let mut value = 0u64;
+            let mut run_gpu = |items: &[Item]| {
+                let before = super::super::gpu_detile::DISPATCHES.load(Ordering::Relaxed);
+                let (failed, job, _) = submit_with(&dev, &queue, items, Some(0), Some(&mut slot)).unwrap();
+                assert!(failed.is_empty(), "{failed:?}");
+                let job = job.unwrap();
+                assert!(job.detile_bytes > 0);
+                assert_eq!(job.in_flight_bytes(), job.bytes + job.detile_bytes);
+                value += 1;
+                queue.Signal(&fence, value).unwrap();
+                crate::gpu::fence::wait(&fence, value, &dev, None, 20_000).unwrap();
+                give_back(job);
+                super::super::gpu_detile::DISPATCHES.load(Ordering::Relaxed) - before
+            };
+            // (name, width, height, array_slices, mips, dxgi_format)
+            let specs = [
+                ("R8", 512u64, 256u32, 2u16, 2u16, 61u32),
+                ("R16", 512, 256, 2, 2, 56),
+                ("RG8", 512, 256, 2, 2, 49),
+                ("RGBA8", 256, 256, 2, 2, 28),
+                ("BC1", 512, 512, 2, 2, 71),
+                ("BC7", 512, 256, 2, 2, 98),
+            ];
+            for (name, w, h, slices, mips, fmt) in specs {
+                for (mode_name, layout) in [("64KB_S", 0x109u32), ("64KB_D", 0x10A), ("64KB_S_X", 0x119), ("64KB_R_X", 0x11B)] {
+                    let m = make(&dev, (3, w, h, slices, mips, fmt, layout));
+                    let size = m.tex.size() as usize;
+                    let mem = random_bytes(size, (layout as u64) << 16 | fmt as u64);
+                    let want = super::super::title_textures::subresources(mem.as_ptr() as usize, &m.tex);
+                    let item = |src, changed| Item { res: m.res.clone(), src, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed, known: None, pages: None };
+                    assert!(run_gpu(&[item(mem.as_ptr() as usize, None)]) >= slices as u64, "{name} {mode_name}: whole upload");
+                    assert_eq!(read_back(&dev, &queue, &m.res, want.len()), want.iter().map(|s| s.data.clone()).collect::<Vec<_>>(), "{name} {mode_name}: whole mismatch");
+
+                    // Partial update covering a single 64 KiB tile in slice 1 (non-zero x0/y0/bx0/by0 & slice XOR).
+                    let mem2 = random_bytes(size, ((layout as u64) << 16 | fmt as u64) ^ 0x55AA);
+                    let partial_at = m.tex.texels().unwrap().chain.slice_bytes + m.tex.texels().unwrap().chain.levels[0].offset + 0x1_0000;
+                    let it2 = item(mem2.as_ptr() as usize, Some(vec![(partial_at, (partial_at + 0x1_0000).min(size))]));
+                    let (mut pieces, mut bytes) = (Vec::new(), 0u64);
+                    plan_item(&dev, 0, &it2, &mut bytes, &mut pieces).unwrap();
+                    let (mut expected, new_subs, bpe) = (want, super::super::title_textures::subresources(mem2.as_ptr() as usize, &m.tex), m.tex.texels().unwrap().bpe as usize);
+                    for p in &pieces {
+                        let wsub = &mut expected[p.sub as usize];
+                        for y in p.rect.y0..p.rect.y1 {
+                            let (from, n) = (y * wsub.row_bytes + p.rect.x0 * bpe, (p.rect.x1 - p.rect.x0) * bpe);
+                            wsub.data[from..from + n].copy_from_slice(&new_subs[p.sub as usize].data[from..from + n]);
+                        }
+                    }
+                    assert!(run_gpu(&[it2]) >= 1, "{name} {mode_name}: partial tile should GPU-detile");
+                    assert_eq!(read_back(&dev, &queue, &m.res, expected.len()), expected.iter().map(|s| s.data.clone()).collect::<Vec<_>>(), "{name} {mode_name}: partial mismatch");
+                }
+            }
+
+            // Staged GPU detile records `known` page hashes and falls back cleanly to CPU when Slot is unavailable.
+            let m = make(&dev, (3, 256, 256, 1, 1, 28, 0x109));
+            let size = m.tex.size() as usize;
+            let mem = random_bytes(size + PAGE, 0xC0FFEE);
+            let src = (mem.as_ptr() as usize).next_multiple_of(PAGE);
+            let known: Known = Default::default();
+            all_sent(&known, src, size);
+            let dirty: Vec<usize> = (0..size / PAGE).map(|k| src + k * PAGE).collect();
+            let it = Item { res: m.res.clone(), src, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: Some(Arc::clone(&known)), pages: None };
+            assert!(run_gpu(&[it]) >= 1);
+            assert_eq!(changed(&[Written { src, size, dirty: &dirty, known: &known, pages: None }], true).0, vec![Change::None], "staged GPU detile hashes read pages");
+
+            let mut failed_slot = super::super::gpu_detile::Slot::Failed;
+            let before = super::super::gpu_detile::DISPATCHES.load(Ordering::Relaxed);
+            let it_fb = Item { res: m.res.clone(), src, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None, pages: None };
+            let (failed, job, _) = submit_with(&dev, &queue, &[it_fb], Some(0), Some(&mut failed_slot)).unwrap();
+            assert!(failed.is_empty());
+            value += 1;
+            queue.Signal(&fence, value).unwrap();
+            crate::gpu::fence::wait(&fence, value, &dev, None, 20_000).unwrap();
+            assert_eq!(super::super::gpu_detile::DISPATCHES.load(Ordering::Relaxed), before, "unavailable Slot falls back to CPU detile");
+            give_back(job.unwrap());
+            dev.GetDeviceRemovedReason().unwrap();
         }
     }
 }
