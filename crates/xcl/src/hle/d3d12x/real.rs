@@ -12034,8 +12034,13 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
     }
 }
 
-/// ClearRenderTargetView: as on the PC (`XCL_TRACE_FRAME`: the colours logged)
+/// ClearRenderTargetView: as on the PC (`XCL_TRACE_FRAME`: the colours logged), except Xbox's
+/// DCC-metadata-only clear sentinel (`NumRects == u32::MAX` with `pRects == NULL`), which has no
+/// PC equivalent and faults PC `ClearRenderTargetView` when forwarded.
 unsafe extern "system" fn cl_clear_rtv(this: *mut c_void, rtv: usize, color: *const [f32; 4], n: u32, rects: *const c_void) {
+    if n == u32::MAX && rects.is_null() {
+        return;
+    }
     let _detail = crate::stall::detail_span_if(!super::title_textures::is_own_work(), crate::stall::StallKind::DetailCopy);
     let _t = crate::hle::api_cost::time_if(
         super::look_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
@@ -12059,6 +12064,140 @@ unsafe extern "system" fn cl_clear_rtv(this: *mut c_void, rtv: usize, color: *co
         }
     }
     f(this, rtv, color, n, rects)
+}
+
+#[cfg(test)]
+mod clear_rtv_tests {
+    use super::*;
+
+    /// Xbox's DCC-metadata-only clear sentinel (`NumRects == u32::MAX`, `pRects == null`) must be
+    /// ignored on PC instead of forwarding a null rect array to `ClearRenderTargetView`, leaving
+    /// the render target's color intact. Runs in a child process on WARP so it never interferes with
+    /// the parent test binary's Agility SDK initialization.
+    #[test]
+    fn cl_clear_rtv_ignores_console_dcc_sentinel_and_preserves_color() {
+        const CHILD: &str = "XCL_TEST_CLEAR_RTV_DCC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hle::d3d12x::real::clear_rtv_tests::cl_clear_rtv_ignores_console_dcc_sentinel_and_preserves_color", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        unsafe {
+            let Ok(warp) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                return crate::gpu::recomp::runner::skip_test("no WARP adapter");
+            };
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no WARP device");
+            }
+            let Some(dev) = dev else { return crate::gpu::recomp::runner::skip_test("no WARP device") };
+
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("queue");
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+            adopt(list.as_raw(), Kind::CommandList);
+
+            let heap_default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let rt_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut rt: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&heap_default, D3D12_HEAP_FLAG_NONE, &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut rt)
+                .expect("rt");
+            let rt = rt.unwrap();
+
+            let rtv_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .expect("rtv heap");
+            let rtv_handle = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            dev.CreateRenderTargetView(&rt, None, rtv_handle);
+
+            let want = [0.25f32, 0.5, 0.75, 1.0];
+            let zero = [0.0f32; 4];
+            cl_clear_rtv(list.as_raw(), rtv_handle.ptr, &want, 0, std::ptr::null());
+            cl_clear_rtv(list.as_raw(), rtv_handle.ptr, &zero, u32::MAX, std::ptr::null());
+
+            let rb_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let rb_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 4 * 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut rb: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&rb_props, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb)
+                .expect("rb");
+            let rb = rb.unwrap();
+
+            let mut barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, ..Default::default() };
+            barrier.Anonymous.Transition = std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::transmute_copy(&rt),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATE_RENDER_TARGET,
+                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+            });
+            list.ResourceBarrier(&[barrier]);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 4,
+                            Height: 4,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rt),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.Close().expect("close");
+            let raw_list: ID3D12CommandList = list.cast().expect("cast");
+            queue.ExecuteCommandLists(&[Some(raw_list)]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            queue.Signal(&fence, 1).expect("signal");
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+
+            let mut mapped = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut mapped)).expect("map");
+            let row = std::slice::from_raw_parts(mapped as *const u8, 16);
+            assert_eq!(&row[0..4], &[64, 128, 191, 255], "DCC-only sentinel must not overwrite RT color");
+            rb.Unmap(0, None);
+        }
+    }
 }
 
 unsafe extern "system" fn cl_om_set_render_targets(this: *mut c_void, n: u32, rtvs: *const usize, single: i32, dsv: *const usize) {
