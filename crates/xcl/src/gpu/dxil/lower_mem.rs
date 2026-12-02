@@ -644,9 +644,8 @@ impl Lw {
         r
     }
     /// A D16 format load's non-integer channel `s` (decoded f32 bits) of DST_SEL `sel` as f16.
-    /// UNORM / SNORM data is `code / (2^w - 1)`, rounded once to nearest as RDNA2 does: its
-    /// binary expansion repeats the w-bit code, so its first 32 bits decide the rounding (a tie
-    /// cannot happen). Other channels truncate (`f16_rtz`), as RDNA2 does, whatever the host's
+    /// UNORM / SNORM data is `code / (2^w - 1)`, rounded once to nearest as RDNA2 does.
+    /// Other channels truncate (`f16_rtz`), as RDNA2 does, whatever the host's
     /// `legacyF32ToF16` rounds to.
     fn d16_fmt(&mut self, s: Value, sel: Value, info: Value) -> Value {
         let f = self.f(s);
@@ -679,37 +678,24 @@ impl Lw {
         let y = self.fmul(a, df);
         let y = self.un(crate::gpu::dxil::ops_core::op::ROUND_NE, y);
         let y = self.ftoui(y);
-        // first 32 bits of y / dmax
-        let y64 = self.zext64(y);
-        let k32 = self.c64(32);
-        let y64 = self.bin(BinOp::Shl, y64, k32);
-        let d64 = self.zext64(dmax);
-        let p = self.bin(BinOp::UDiv, y64, d64);
-        let p = self.trunc32(p);
-        let lz = self.lzcnt(p);
-        let fourteen = self.c(14);
-        let e = self.sub(fourteen, lz);
-        // normal: 11 bits after the leading one and the round bit
-        let pn = self.bin(BinOp::Shl, p, lz);
-        let b = self.lshrc(pn, 20);
-        let half_ = self.lshrc(b, 1);
-        let rb = self.andc(b, 1);
-        let m = self.add(half_, rb);
-        let em1 = self.sub(e, one);
-        let eh = self.shlc(em1, 10);
-        let normal = self.add(eh, m);
-        // subnormal
-        let s8 = self.lshrc(p, 8);
-        let r7 = self.lshrc(p, 7);
-        let r7 = self.andc(r7, 1);
-        let sub = self.add(s8, r7);
-        let is_normal = self.cmp(Pred::SGe, e, one);
-        let h = self.sel(is_normal, normal, sub);
+        // Scale y / dmax into half-significand units, capped at the subnormal
+        // scale 2^24. For nonzero y the shift is we + 10 - floor(log2(y)).
+        // FirstbitHi(0) is -1, so the unsigned minimum also picks 24 for zero.
+        let leading = self.lzcnt(y);
+        let shift = self.add(we, leading);
+        let shift = self.addc(shift, 0u32.wrapping_sub(21));
+        let k24 = self.c(24);
+        let shift = self.umin(shift, k24);
+        let scaled = self.bin(BinOp::Shl, y, shift);
+        // dmax is odd. Adding its integer half rounds the quotient to nearest
+        // with no tie. For we <= 16 the scaled numerator fits in 27 bits.
+        let bias = self.lshrc(dmax, 1);
+        let rounded = self.add(scaled, bias);
+        let sig = self.bin(BinOp::UDiv, rounded, dmax);
+        let exp = self.sub(k24, shift);
+        let exp = self.shlc(exp, 10);
+        let h = self.add(exp, sig);
         let zero = self.c(0);
-        let y0 = self.cmpc(Pred::Eq, y, 0);
-        let h = self.sel(y0, zero, h);
-        let full = self.cmp(Pred::UGe, y, dmax);
-        let h = self.selc(full, 0x3C00, h);
         let neg = self.fcmp(Pred::FOLt, f, zf);
         let sbit = self.c(0x8000);
         let sgn = self.land(snorm, neg);
@@ -2807,6 +2793,15 @@ mod stage_guard_tests {
         KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 }
     }
 
+    #[test]
+    fn normalized_d16_format_load_uses_a_dword_quotient() {
+        let code = prog(&[("BUFFER_LOAD_FORMAT_D16_X", "ENC_MUBUF", &[("VDATA", 4), ("SRSRC", 3), ("SOFFSET", 128)])]);
+        let k = kernel::translate_full(&code, opts(false, false)).unwrap();
+        validate::validate(&k.dxil).unwrap();
+        let dis = validate::disassemble(&k.dxil).unwrap();
+        assert!(dis.contains("udiv i32 "));
+        assert!(!dis.contains("udiv i64 "));
+    }
     fn cs_iface() -> CsInterface {
         CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 }
     }
