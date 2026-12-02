@@ -352,8 +352,10 @@ impl Uma {
     }
 
     /// The layout: sparse windows (at most `runtime_sparse_windows`), then the coherent
-    /// windows, then (16 windows only) the view windows. With view windows the whole aperture
-    /// is reserved – the coherent windows' uncommitted tails and the windows after the views
+    /// windows, then (16 windows only) `VIEW_WINDOWS` GPU-view windows (`PAGE_NOACCESS`, not
+    /// write-watched) followed by the remaining aperture as write-watched view windows for
+    /// CPU-accessible graphics reservations that overflow sparse/coherent (`view_reserve_graphics`).
+    /// With view windows the whole aperture is reserved – the coherent windows' uncommitted tails
     /// too, PAGE_NOACCESS – so Windows never places anything at an address shaders read as a
     /// window (it read the memory of whatever was there, or of window 0).
     fn reserve_runtime(size: usize, coherent: usize, windows: usize) -> Option<Uma> {
@@ -367,6 +369,7 @@ impl Uma {
         if views_at + view_wins > windows {
             return None;
         }
+        let total_view_wins = if whole { windows - views_at } else { 0 };
         for slot in (windows..slot_limit(windows)).step_by(windows) {
             let base = slot << 32;
             if !reserve_exactly(base, sparse_len, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) {
@@ -391,12 +394,16 @@ impl Uma {
                 }
             }
             if ok && whole {
-                // the view windows, then the rest of the aperture: one reservation each
-                for (lo, hi) in [(views_at, views_at + view_wins), (views_at + view_wins, windows)] {
+                // the primary GPU-view windows (PAGE_NOACCESS), then the trailing aperture as
+                // write-watched view windows for overflow graphics reservations
+                for (lo, hi, flags, prot) in [
+                    (views_at, views_at + view_wins, MEM_RESERVE, PAGE_NOACCESS),
+                    (views_at + view_wins, windows, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE),
+                ] {
                     if lo == hi {
                         continue;
                     }
-                    if !reserve_exactly(base + lo * WINDOW, (hi - lo) * WINDOW, MEM_RESERVE, PAGE_NOACCESS) {
+                    if !reserve_exactly(base + lo * WINDOW, (hi - lo) * WINDOW, flags, prot) {
                         ok = false;
                         break;
                     }
@@ -417,12 +424,12 @@ impl Uma {
                 inner.free.insert(k * WINDOW, c_size);
                 kinds[k] = WindowKind::Committed(c_size);
             }
-            kinds[views_at..views_at + view_wins].fill(WindowKind::View);
+            kinds[views_at..views_at + total_view_wins].fill(WindowKind::View);
             let mut sparse_free: (BTreeMap<usize, usize>, BTreeMap<usize, usize>) = Default::default();
             sparse_free.0.insert(base, sparse_len);
             let mut views: (BTreeMap<usize, usize>, BTreeMap<usize, usize>) = Default::default();
-            if view_wins > 0 {
-                views.0.insert(base + views_at * WINDOW, view_wins * WINDOW);
+            if total_view_wins > 0 {
+                views.0.insert(base + views_at * WINDOW, total_view_wins * WINDOW);
             }
             let u = Uma {
                 base,
@@ -502,14 +509,52 @@ impl Uma {
         self.window_of(p).is_some_and(|k| self.is_view_window(k))
     }
 
-    /// Address space for a GPU view of `size` bytes in the view windows, starting at a window's
-    /// start (so a view of 24 GiB fits the 6 windows whole). None: no view windows (layouts
-    /// below 16 windows), or no room left.
+    /// Address space for a GPU view of `size` bytes in the primary GPU-view windows, starting at a
+    /// window's start (so a view of 24 GiB fits the 6 windows whole without contending with
+    /// graphics-reservation view windows). None: no view windows (layouts below 16 windows), or no
+    /// room left.
     pub fn view_reserve(&self, size: usize) -> Option<usize> {
         let lo = self.kinds.iter().position(|w| matches!(w, WindowKind::View))?;
-        let hi = self.kinds.iter().rposition(|w| matches!(w, WindowKind::View))? + 1;
+        let hi = (lo + VIEW_WINDOWS).min(self.kinds.iter().rposition(|w| matches!(w, WindowKind::View))? + 1);
         let size = size.max(1).checked_next_multiple_of(GRAIN)?;
         take_sparse_in(&mut self.views.lock().unwrap(), self.base + lo * WINDOW, self.base + hi * WINDOW, size, WINDOW, false)
+    }
+
+    /// Address space for a CPU-accessible graphics reservation of `size` bytes (aligned to `align`)
+    /// in the write-watched trailing view windows (past the `VIEW_WINDOWS` primary GPU-view
+    /// windows). Prefers single-window placement when `size <= WINDOW`. Rejects reservations of at
+    /// least `VIEW_WINDOWS * WINDOW` (24 GiB) so a title's 24 GiB CPU view stays in plain
+    /// write-watched memory instead of filling all trailing view windows.
+    pub fn view_reserve_graphics(&self, size: usize, align: usize) -> Option<usize> {
+        if size >= VIEW_WINDOWS * WINDOW {
+            return None;
+        }
+        let first_view = self.kinds.iter().position(|w| matches!(w, WindowKind::View))?;
+        let lo = first_view + VIEW_WINDOWS;
+        let hi = self.kinds.iter().rposition(|w| matches!(w, WindowKind::View))? + 1;
+        if lo >= hi {
+            return None;
+        }
+        let size = size.max(1).checked_next_multiple_of(GRAIN)?;
+        if size >= VIEW_WINDOWS * WINDOW {
+            return None;
+        }
+        let align = align.max(GRAIN).checked_next_power_of_two()?;
+        let (lo_addr, hi_addr) = (self.base + lo * WINDOW, self.base + hi * WINDOW);
+        let mut g = self.views.lock().unwrap();
+        let single = if size <= WINDOW { take_sparse_in(&mut g, lo_addr, hi_addr, size, align, true) } else { None };
+        single.or_else(|| take_sparse_in(&mut g, lo_addr, hi_addr, size, align, false))
+    }
+
+    /// Range of window indices reserved as write-watched overflow view windows for graphics
+    /// reservations (empty below 16 windows or when 6 coherent windows leave only `VIEW_WINDOWS`).
+    pub fn graphics_view_windows(&self) -> std::ops::Range<usize> {
+        let Some(first_view) = self.kinds.iter().position(|w| matches!(w, WindowKind::View)) else {
+            return 0..0;
+        };
+        let hi = self.kinds.iter().rposition(|w| matches!(w, WindowKind::View)).map_or(0, |k| k + 1);
+        let lo = (first_view + VIEW_WINDOWS).min(hi);
+        lo..hi
     }
 
     /// The bytes of the view reservation starting at `p` (it is gone after this).
@@ -1519,9 +1564,10 @@ mod tests {
                 assert!(u.is_sparse_window(k), "window {k} should be sparse");
             }
             assert_eq!(u.committed_window(), Some(sparse));
-            // 8 windows: the trailing windows stay unreserved; 16: views right after the coherent
-            // window, the rest kept empty (and reserved: `sixteen_windows_reserve_the_whole_aperture`)
-            let views = sparse + 1..sparse + 1 + view_windows(windows);
+            // 8 windows: the trailing windows stay unreserved; 16: all windows after the coherent
+            // window are view windows (first VIEW_WINDOWS for GPU views, the rest write-watched for
+            // overflow graphics reservations)
+            let views = if view_windows(windows) > 0 { sparse + 1..windows } else { 0..0 };
             for k in (sparse + 1)..windows {
                 assert!(!u.is_sparse_window(k) && !u.is_committed_window(k), "window {k} holds no CPU memory");
                 assert_eq!(u.is_view_window(k), views.contains(&k), "window {k}: a view window in 16 only");
@@ -1550,10 +1596,11 @@ mod tests {
     }
 
     /// The Series X run's plan (`XCL_UMA_WINDOWS=16`, 4095 MB, a 512 MB coherent window) and where
-    /// its first graphics memory goes: 4 sparse windows, the coherent one, 6 view windows, 5
-    /// empty, and its GPU heaps of 1172 / 2199 / 563 / 596 MB and its 38 MB view heap at the
-    /// addresses that run logged (0xf2e00000 into window 0). Nothing of the title memory size
-    /// goes into the plan: the Series S profile gets the same one.
+    /// its first graphics memory goes: 4 sparse windows, the coherent one, 6 primary GPU-view
+    /// windows, 5 write-watched overflow view windows for graphics reservations, and its GPU heaps
+    /// of 1172 / 2199 / 563 / 596 MB and its 38 MB view heap at the addresses that run logged
+    /// (0xf2e00000 into window 0). Nothing of the title memory size goes into the plan: the Series
+    /// S profile gets the same one.
     #[test]
     fn the_series_x_plan_is_pinned() {
         let u = Uma::for_runtime_windows(4095 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS).expect("16-window aperture");
@@ -1561,13 +1608,13 @@ mod tests {
         assert_eq!(b % (MAX_HEAP_WINDOWS * WINDOW), 0);
         use WindowKind::*;
         let mut kinds = vec![Sparse, Sparse, Sparse, Sparse, Committed(512 << 20)];
-        kinds.extend([View; VIEW_WINDOWS]);
-        kinds.extend([None; 5]);
+        kinds.extend([View; MAX_HEAP_WINDOWS - SIXTEEN_WINDOW_SPARSE_WINDOWS - 1]);
         assert_eq!(u.kinds, kinds);
+        assert_eq!(u.graphics_view_windows(), 11..16);
         assert_eq!((u.shader_windows(), u.windows(), u.size()), (16, 1, 512 << 20));
         assert_eq!(u.desc_range(), Some((b + GRAIN, b + GRAIN + DESC_HEADROOM)));
         assert_eq!((u.title_sparse_start(), u.sparse_end()), (b + 0x2001_0000, b + 4 * WINDOW));
-        for (p, k) in [(0xf2e0_0000, Some(0)), (WINDOW + 0x140_0000, Some(1)), (3 * WINDOW, Some(3)), (4 * WINDOW, Some(4)), (4 * WINDOW + (512 << 20), Option::None), (5 * WINDOW, Some(5)), (11 * WINDOW, Option::None)] {
+        for (p, k) in [(0xf2e0_0000, Some(0)), (WINDOW + 0x140_0000, Some(1)), (3 * WINDOW, Some(3)), (4 * WINDOW, Some(4)), (4 * WINDOW + (512 << 20), Option::None), (5 * WINDOW, Some(5)), (11 * WINDOW, Some(11)), (16 * WINDOW, Option::None)] {
             assert_eq!(u.window_of(b + p), k, "{p:#x}");
         }
         // the GPU heaps (2 MB pages, rounded as `kernelx::VirtualAlloc` does), then the view heap
@@ -1706,18 +1753,19 @@ mod tests {
         assert_eq!(coherent_window_sizes(5094 << 20, 5094 << 20, MAX_HEAP_WINDOWS).len(), 2);
     }
 
-    /// The 16-window layout: windows 0..3 sparse, the coherent window 4, the views 5..10, the rest
-    /// reserved and empty; the whole aperture stays reserved and the sparse windows are one
-    /// write-watched region.
+    /// The 16-window layout: windows 0..3 sparse, the coherent window 4, primary GPU views 5..10,
+    /// and write-watched trailing graphics view windows 11..15; the whole aperture stays reserved
+    /// and the sparse windows are one write-watched region.
     #[test]
     fn sixteen_windows_keep_four_sparse_windows() {
         let u = Uma::for_runtime_windows(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS).expect("16-window aperture");
         let base = u.base();
         assert!((0..4).all(|k| u.is_sparse_window(k)));
         assert_eq!(u.committed_window(), Some(4));
-        assert_eq!((0..MAX_HEAP_WINDOWS).filter(|&k| u.is_view_window(k)).collect::<Vec<_>>(), (5..5 + VIEW_WINDOWS).collect::<Vec<_>>());
+        assert_eq!((0..MAX_HEAP_WINDOWS).filter(|&k| u.is_view_window(k)).collect::<Vec<_>>(), (5..MAX_HEAP_WINDOWS).collect::<Vec<_>>());
+        assert_eq!(u.graphics_view_windows(), 5 + VIEW_WINDOWS..MAX_HEAP_WINDOWS);
         for k in 5 + VIEW_WINDOWS..MAX_HEAP_WINDOWS {
-            assert!(!u.is_sparse_window(k) && !u.is_committed_window(k) && !u.is_view_window(k), "window {k} holds nothing");
+            assert!(!u.is_sparse_window(k) && !u.is_committed_window(k) && u.is_view_window(k), "window {k} is a trailing graphics view window");
         }
         assert_eq!(u.sparse_end(), base + 4 * WINDOW);
         for k in 0..MAX_HEAP_WINDOWS {
@@ -1753,24 +1801,29 @@ mod tests {
         assert_eq!(u.sparse_used(), 0);
     }
 
-    /// GPU views go to the view windows, window-aligned: one of 24 GiB fills them, and its
-    /// release gives the range back whole. The CPU view never goes there.
+    /// GPU views go to the primary view windows, window-aligned: one of 24 GiB fills them, and its
+    /// release gives the range back whole. Overflow graphics reservations go to the trailing
+    /// write-watched view windows without contending with the 24 GiB GPU view; a 24 GiB CPU view
+    /// never takes them.
     #[test]
     fn view_windows_hold_gpu_views() {
         let u = Uma::for_runtime_windows(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS).expect("16-window aperture");
         let first = (0..MAX_HEAP_WINDOWS).find(|&k| u.is_view_window(k)).expect("view windows");
-        assert_eq!((first..MAX_HEAP_WINDOWS).filter(|&k| u.is_view_window(k)).count(), VIEW_WINDOWS);
-        let g = u.view_reserve(VIEW_WINDOWS * WINDOW).expect("24 GiB in the view windows");
+        assert_eq!((first..MAX_HEAP_WINDOWS).filter(|&k| u.is_view_window(k)).count(), MAX_HEAP_WINDOWS - first);
+        assert_eq!(u.graphics_view_windows(), first + VIEW_WINDOWS..MAX_HEAP_WINDOWS);
+        let g = u.view_reserve(VIEW_WINDOWS * WINDOW).expect("24 GiB in the primary GPU-view windows");
         assert_eq!(g, u.base() + first * WINDOW);
-        assert!(u.view_reserve(GRAIN).is_none(), "the views are full");
+        assert!(u.view_reserve(GRAIN).is_none(), "the primary GPU-view windows are full");
         for x in [0, 0x1234, 5 * WINDOW + 0x10_0000, VIEW_WINDOWS * WINDOW - 1] {
             assert!(u.is_view(g + x) && u.is_title_address(g + x), "{x:#x}");
             assert_eq!(u.window_of(g + x), Some(first + x / WINDOW));
             assert!(!u.contains(g + x) && !u.is_sparse(g + x), "{x:#x}: the CPU cannot touch a GPU view");
             assert_eq!(u.view_reservation(g + x), Some((g, VIEW_WINDOWS * WINDOW)));
         }
-        // a CPU view of the same size does not fit the sparse windows and never takes the views
+        // a CPU view of the same size (24 GiB) does not fit the sparse windows and never takes
+        // the trailing graphics-reservation view windows
         assert!(u.sparse_reserve(VIEW_WINDOWS * WINDOW).is_none());
+        assert!(u.view_reserve_graphics(VIEW_WINDOWS * WINDOW, GRAIN).is_none());
         assert!(u.sparse_alloc(2 * WINDOW, GRAIN).is_some_and(|(a, n)| a + n <= u.sparse_end()));
         assert_eq!(u.view_release(g), Some(VIEW_WINDOWS * WINDOW));
         assert_eq!(u.view_release(g), None);
@@ -1784,7 +1837,63 @@ mod tests {
         assert_eq!(u.view_reserve(VIEW_WINDOWS * WINDOW), Some(g));
         // no view windows below 16
         let four = Uma::for_runtime(16 << 20).unwrap();
-        assert!(four.view_reserve(GRAIN).is_none() && (0..MAX_WINDOWS).all(|k| !four.is_view_window(k)));
+        assert!(four.view_reserve(GRAIN).is_none() && four.view_reserve_graphics(GRAIN, GRAIN).is_none() && (0..MAX_WINDOWS).all(|k| !four.is_view_window(k)));
+    }
+
+    /// Trailing view windows in the 16-window layout hold CPU-accessible graphics reservations
+    /// (such as a retail title's 3-4 GiB BVH scratch + dynamic vertex reservation) with
+    /// `MEM_WRITE_WATCH` active, without fragmenting the 6 primary GPU-view windows.
+    #[test]
+    fn graphics_view_windows_cover_reservations_and_support_commit_and_write_watch() {
+        use windows_sys::Win32::System::Memory::GetWriteWatch;
+        const WRITE_WATCH_FLAG_RESET: u32 = 1;
+
+        // 2-coherent-window layout math: 4 sparse + 2 coherent + 6 primary view = 12 -> 4 trailing graphics views (windows 12..16 = 16 GiB).
+        let coh2 = coherent_window_sizes(MAX_SIZE + (1000 << 20), MAX_SIZE + (1000 << 20), MAX_HEAP_WINDOWS).len();
+        assert_eq!(coh2, 2);
+        assert_eq!(SIXTEEN_WINDOW_SPARSE_WINDOWS + coh2 + VIEW_WINDOWS, 12);
+        assert_eq!(MAX_HEAP_WINDOWS - (SIXTEEN_WINDOW_SPARSE_WINDOWS + coh2 + VIEW_WINDOWS), 4);
+
+        // Keep commit tiny (16 MiB) in unit tests: 4 sparse (0..4) + 1 coherent (4) + 6 primary view (5..11) + 5 graphics view (11..16).
+        let u = Uma::for_runtime_windows(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        assert_eq!(u.windows(), 1);
+        assert_eq!(u.graphics_view_windows(), 11..16);
+
+        // Even when a 3 GiB graphics reservation is taken first, a 24 GiB GPU view still fits whole.
+        let res_size = 3 << 30;
+        let r = u.view_reserve_graphics(res_size, 2 << 20).expect("3 GiB graphics reservation in trailing view windows");
+        assert_eq!(r % (2 << 20), 0);
+        assert_eq!(u.window_of(r), Some(11));
+        assert_eq!(u.window_of(r + res_size - 1), Some(11), "3 GiB fits in one trailing view window");
+        assert!(u.is_view(r) && u.is_title_address(r));
+        assert_eq!(u.view_reservation(r + 0x1234), Some((r, res_size)));
+
+        let gpu_view = u.view_reserve(VIEW_WINDOWS * WINDOW).expect("24 GiB GPU view still fits windows 5..11");
+        assert_eq!(u.window_of(gpu_view), Some(5));
+        assert_eq!(u.window_of(gpu_view + VIEW_WINDOWS * WINDOW - 1), Some(10));
+
+        // A 24 GiB CPU view is rejected so it never starves the trailing graphics view windows.
+        assert!(u.view_reserve_graphics(VIEW_WINDOWS * WINDOW, GRAIN).is_none());
+
+        // Commit a 64 KiB page inside the graphics-reservation view window, write to it, and verify
+        // GetWriteWatch observes the write (proving MEM_WRITE_WATCH is active on trailing view windows).
+        let page = unsafe { VirtualAlloc(r as *const std::ffi::c_void, GRAIN, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(page as usize, r, "commit inside graphics view window");
+        let mut addrs = [std::ptr::null_mut(); 16];
+        let mut count = addrs.len();
+        let mut gran = 0u32;
+        let reset = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, r as *const std::ffi::c_void, GRAIN, addrs.as_mut_ptr(), &mut count, &mut gran) };
+        assert_eq!(reset, 0, "GetWriteWatch must succeed on trailing graphics view windows");
+        unsafe { std::ptr::write_volatile(r as *mut u32, 0xCAFE_BABE) };
+        count = addrs.len();
+        let got = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, r as *const std::ffi::c_void, GRAIN, addrs.as_mut_ptr(), &mut count, &mut gran) };
+        assert_eq!(got, 0);
+        assert!(count >= 1 && addrs[..count].iter().any(|&p| p as usize == r), "CPU write must be tracked by write-watch");
+        assert_ne!(unsafe { VirtualFree(r as *mut std::ffi::c_void, GRAIN, windows_sys::Win32::System::Memory::MEM_DECOMMIT) }, 0);
+
+        assert_eq!(u.view_release(r), Some(res_size));
+        assert_eq!(u.view_release(gpu_view), Some(VIEW_WINDOWS * WINDOW));
+        assert!(!u.is_title_address(r));
     }
 
     #[test]
