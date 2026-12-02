@@ -369,6 +369,12 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   Compute blobs with different ordered static-sampler root signatures use separate entries.
   Pipelines used by an earlier run are dequeued for preload before never-used speculative
   pipelines resume building ahead; demanded pipelines still overtake either kind.
+- On Linux/NVIDIA under Wine or Proton, if the Wine log shows an access violation in
+  `vkCreateGraphicsPipelines` with a warm NVIDIA shader cache, try launching once with
+  `XCL_PSO_DISK_CACHE=0` to disable XCL's cached driver blobs for that run. This let an
+  RTX 3080 Ti get past the crash. If it persists, record the Vulkan call, driver and
+  vkd3d-proton revision. A separate RTX 5090 report saw `vkCreateComputePipelines`
+  fail even with both disk caches disabled. [Run comparisons and settings (#2003)](https://github.com/xcl-dev/xcl/issues/2003).
 - Direct compute dispatches can split large programs into pipelines built in parallel.
   With guest LDS, single-wave groups can use any thread-group dimensions for native wave32
   and wave64 emulated on wave32.
