@@ -1421,3 +1421,202 @@ fn graphics_64_uavs_flag_tracks_static_uav_count() {
         (Stage::Pixel, &[8][..], 0, RAW, "ps_single_u8"),
     ] { assert_flags(&run(st, slots), sfi, meta, lbl); }
 }
+
+/// Direct DXIL pixel shaders must forward the `min_lod_clamp` operand (`cl`) on cubemap (`DIM=3`)
+/// `image_sample_cl`, `image_sample_b_cl`, and `image_sample_c_cl` instead of dropping it to `undef`.
+#[test]
+fn ps_cube_sample_cl_passes_min_lod_clamp_and_validates() {
+    use crate::gpu::dxil::{kernel, validate};
+    use crate::gpu::rdna2;
+    use crate::gpu::recomp;
+
+    let mut code = Vec::new();
+    // v[0:2] = (s, t, face), v3 = clamp (2.0f) for sample_cl
+    // v[4] = bias (-1.0f), v[5:7] = (s, t, face), v8 = clamp (2.0f) for sample_b_cl
+    // v[9] = cmp_ref (0.5f), v[10:12] = (s, t, face), v13 = clamp (2.0f) for sample_c_cl
+    for (dst, val) in [(3u64, 2.0f32), (4, -1.0f32), (8, 2.0f32), (9, 0.5f32), (13, 2.0f32)] {
+        code.extend(rdna2::encode("V_MOV_B32", "ENC_VOP1", &[("VDST", dst), ("SRC0", 255)], Some(val.to_bits())).unwrap());
+    }
+    code.extend(rdna2::encode("IMAGE_SAMPLE_CL", "ENC_MIMG", &[("VDATA", 16), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 3)], None).unwrap());
+    code.extend(rdna2::encode("IMAGE_SAMPLE_B_CL", "ENC_MIMG", &[("VDATA", 17), ("VADDR", 4), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 3)], None).unwrap());
+    code.extend(rdna2::encode("IMAGE_SAMPLE_C_CL", "ENC_MIMG", &[("VDATA", 18), ("VADDR", 9), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 3)], None).unwrap());
+    code.extend(rdna2::encode("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 16), ("VSRC1", 17), ("VSRC2", 18), ("VSRC3", 16), ("DONE", 1), ("VM", 1)], None).unwrap());
+    code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+    let ps = recomp::PsInterface {
+        inputs: vec![crate::gpu::dxbc::SigElement { name: "SV_Position".into(), index: 0, system_value: 1, component_type: 3, register: 0, mask: 0xF, rw_mask: 0xF, stream: 0 }],
+        outputs: vec![crate::gpu::dxbc::SigElement { name: "SV_Target".into(), index: 0, system_value: 64, component_type: 3, register: 0, mask: 0xF, rw_mask: 0xF, stream: 0 }],
+        input_ena: 0x302,
+        attrs: None,
+    };
+    let k = kernel::translate_pixel(&code, kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 }, &ps).expect("direct ps translate");
+    validate::validate(&k.dxil).expect("dxil ps validate");
+    let dis = validate::disassemble(&k.dxil).expect("dxil ps disassemble");
+    for (op_name, label) in [
+        ("@dx.op.sample.f32(", "IMAGE_SAMPLE_CL"),
+        ("@dx.op.sampleBias.f32(", "IMAGE_SAMPLE_B_CL"),
+        ("@dx.op.sampleCmp.f32(", "IMAGE_SAMPLE_C_CL"),
+    ] {
+        let line = dis.lines().find(|l| l.contains(op_name)).unwrap_or_else(|| panic!("missing {op_name} in DXIL:\n{dis}"));
+        let call = line.split(';').next().unwrap_or(line).trim_end();
+        assert!(
+            !call.ends_with("float undef)"),
+            "{label} dropped cubemap min_lod_clamp to undef:\n{line}"
+        );
+    }
+}
+
+/// GPU: direct DXIL pixel shader `image_sample_cl`, `image_sample_b_cl`, and `image_sample_c_cl`
+/// on a 2-mip cubemap (mip 0 = 1.0, mip 1 = 0.25) must honor `clamp = 1.0` and sample mip 1.
+#[test]
+fn gpu_ps_cube_sample_cl_honors_min_lod_clamp() {
+    use crate::gpu::dxil::{kernel, validate};
+    use crate::gpu::rdna2;
+    use crate::gpu::recomp::{self, runner};
+    use std::mem::transmute_copy;
+    use windows::Win32::Graphics::Direct3D::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    if !draw_ready() {
+        return;
+    }
+
+    // Pixel shader: sample face 0 (+X) at constant (s=1.5, t=1.5, face=0.0) so direction=(1,0,0) and implicit LOD = 0.
+    // With clamp = 1.0:
+    //   R = IMAGE_SAMPLE_CL      -> mip 1 (0.25)
+    //   G = IMAGE_SAMPLE_B_CL    (bias = -2.0, clamp = 1.0) -> mip 1 (0.25)
+    //   B = IMAGE_SAMPLE_C_CL    (cmp_ref = 0.5, GREATER: 0.5 > 0.25 -> 1.0; 0.5 > 1.0 -> 0.0) -> 1.0
+    //   A = IMAGE_SAMPLE         (no clamp) -> mip 0 (1.0)
+    let mut code = Vec::new();
+    // T# at s[16:23] (SRSRC=4 -> s16): slot 0, valid TYPE=11 (cube) at word 3 [31:28].
+    code.extend(rdna2::encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 16), ("SSRC0", 128)], None).unwrap()); // 0
+    code.extend(rdna2::encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 17), ("SSRC0", 255)], Some(77u32 << 20)).unwrap()); // RGBA32F
+    code.extend(rdna2::encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 19), ("SSRC0", 255)], Some(11u32 << 28)).unwrap()); // TYPE=Cube
+    // S# at s[24:27] (SSAMP=6 -> s24): sampler 0 (point) and s[28:31] (SSAMP=7 -> s28): sampler 1 (cmp GREATER).
+    code.extend(rdna2::encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 27), ("SSRC0", 128)], None).unwrap()); // sampler 0
+    code.extend(rdna2::encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 31), ("SSRC0", 129)], None).unwrap()); // sampler 1
+    for (dst, val) in [
+        // v[0:3]: (1.5, 1.5, 0.0, 1.0) for IMAGE_SAMPLE_CL and IMAGE_SAMPLE (v[0:2])
+        (0u64, 1.5f32), (1, 1.5f32), (2, 0.0f32), (3, 1.0f32),
+        // v[4:8]: (bias=-2.0, 1.5, 1.5, 0.0, clamp=1.0) for IMAGE_SAMPLE_B_CL
+        (4, -2.0f32), (5, 1.5f32), (6, 1.5f32), (7, 0.0f32), (8, 1.0f32),
+        // v[9:13]: (cmp=0.5, 1.5, 1.5, 0.0, clamp=1.0) for IMAGE_SAMPLE_C_CL
+        (9, 0.5f32), (10, 1.5f32), (11, 1.5f32), (12, 0.0f32), (13, 1.0f32),
+    ] {
+        code.extend(rdna2::encode("V_MOV_B32", "ENC_VOP1", &[("VDST", dst), ("SRC0", 255)], Some(val.to_bits())).unwrap());
+    }
+    code.extend(rdna2::encode("IMAGE_SAMPLE_CL", "ENC_MIMG", &[("VDATA", 16), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 3)], None).unwrap());
+    code.extend(rdna2::encode("IMAGE_SAMPLE_B_CL", "ENC_MIMG", &[("VDATA", 17), ("VADDR", 4), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 3)], None).unwrap());
+    code.extend(rdna2::encode("IMAGE_SAMPLE_C_CL", "ENC_MIMG", &[("VDATA", 18), ("VADDR", 9), ("SRSRC", 4), ("SSAMP", 7), ("DMASK", 0x1), ("DIM", 3)], None).unwrap());
+    code.extend(rdna2::encode("IMAGE_SAMPLE", "ENC_MIMG", &[("VDATA", 19), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 3)], None).unwrap());
+    code.extend(rdna2::encode("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 16), ("VSRC1", 17), ("VSRC2", 18), ("VSRC3", 19), ("DONE", 1), ("VM", 1)], None).unwrap());
+    code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+    let ps_iface = recomp::PsInterface {
+        inputs: vec![crate::gpu::dxbc::SigElement { name: "SV_Position".into(), index: 0, system_value: 1, component_type: 3, register: 0, mask: 0xF, rw_mask: 0xF, stream: 0 }],
+        outputs: vec![crate::gpu::dxbc::SigElement { name: "SV_Target".into(), index: 0, system_value: 64, component_type: 3, register: 0, mask: 0xF, rw_mask: 0xF, stream: 0 }],
+        input_ena: 0x302,
+        attrs: None,
+    };
+    let k = kernel::translate_pixel(&code, kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 }, &ps_iface).expect("direct ps translate");
+    let vs = fullscreen_vs();
+    assert_valid(&vs);
+    validate::validate(&k.dxil).expect("dxil ps validate");
+
+    // 2-mip 4x4 R32_FLOAT cubemap (6 slices): face 0 mip 0 = 1.0, face 0 mip 1 = 0.25.
+    // Single-channel R32_FLOAT supports both Sample and SampleCmp.
+    let mut data = Vec::new();
+    for _ in 0..16 {
+        data.extend_from_slice(&1.0f32.to_le_bytes());
+    }
+    for _ in 0..4 {
+        data.extend_from_slice(&0.25f32.to_le_bytes());
+    }
+    let tex = runner::ViewTexture {
+        res: D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 6,
+            MipLevels: 2,
+            Format: DXGI_FORMAT_R32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        },
+        srv: D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 2, First2DArrayFace: 0, NumCubes: 1, ResourceMinLODClamp: 0.0 },
+            },
+        },
+        data,
+        row_bytes: 16,
+    };
+    let s_point = D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    let s_cmp = D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_GREATER,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    let px = unsafe {
+        let factory: IDXGIFactory6 = match CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            Ok(f) => f,
+            Err(e) => return runner::skip_test(&format!("{e}")),
+        };
+        let sel = crate::gpu::adapter::Selector::from_env_or("auto");
+        let Some((adapter, _)) = crate::gpu::adapter::candidates(&factory, &sel).into_iter().next() else {
+            return runner::skip_test("no adapter");
+        };
+        let dev = crate::gpu::agility::create_device(&adapter, D3D_FEATURE_LEVEL_12_0).expect("device");
+        let rs = crate::gpu::recomp::pso::abi_root_signature(&dev, true).expect("root signature");
+        let names = [c"POSITION"];
+        let elems = [D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(names[0].as_ptr() as *const u8),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        }];
+        let mut pd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: transmute_copy(&rs),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr() as _, BytecodeLength: vs.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: k.dxil.as_ptr() as _, BytecodeLength: k.dxil.len() },
+            SampleMask: u32::MAX,
+            InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elems.as_ptr(), NumElements: 1 },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.RasterizerState.DepthClipEnable = true.into();
+        pd.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let pso: ID3D12PipelineState = dev.CreateGraphicsPipelineState(&pd).expect("graphics PSO");
+        let verts = [-1.0f32, -1.0, -1.0, 3.0, 3.0, -1.0];
+        let draw = runner::Draw { sgprs: vec![], scissor: [0, 0, SIZE as i32, SIZE as i32] };
+        runner::draw_on_multi(&dev, &pso, &rs, &verts, 8, &[draw], &[0; 4], &[tex], &[s_point, s_cmp], SIZE, CLEAR).expect("draw")
+    };
+    let got = px[0];
+    assert!(
+        (got[0] - 0.25).abs() < 1e-4 && (got[1] - 0.25).abs() < 1e-4 && (got[2] - 1.0).abs() < 1e-4 && (got[3] - 1.0).abs() < 1e-4,
+        "expected [0.25 (sample_cl), 0.25 (sample_b_cl), 1.0 (sample_c_cl), 1.0 (unclamped)], got {got:?}"
+    );
+}
