@@ -708,6 +708,38 @@ fn gpu_mem_stats_name_only_the_page_outside_the_windows() {
     assert_eq!(stats[STAT_FAULTS as usize..STAT_WRITERS as usize].iter().map(|&n| n as u64).sum::<u64>(), 2);
 }
 
+/// `MEM_STATS`: of a structured buffer load whose lanes from 4 on index past its 4 records,
+/// at addresses in no window, nothing is a fault (the range check drops those reads) and lane 0
+/// counts its read.
+#[test]
+fn gpu_mem_stats_leave_out_buffer_reads_past_the_records() {
+    use crate::gpu::dxil::kernel::{translate, KernelOptions};
+    use crate::gpu::dxil::lower_window::{STAT_FAULTS, STAT_WRITERS};
+
+    if !gpu_kernel_ready() {
+        return;
+    }
+    let e = |n: &str, enc: &str, f: &[(&str, u64)]| crate::gpu::rdna2::encode(n, enc, f, None).unwrap();
+    let mut code = Vec::new();
+    code.extend(e("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 2), ("SOFFSET", 128), ("IDXEN", 1)]));
+    code.extend(e("S_ENDPGM", "ENC_SOPP", &[]));
+    let arena = crate::gpu::uma::Uma::with_windows(2, 1 << 20).unwrap();
+    let base_hi = (arena.window(0).0 as u64 >> 32) as u32;
+    let mut st = super::runner::KernelState::default();
+    st.sgpr[8..12].copy_from_slice(&[0x100, base_hi & 0xFFFF | 28 << 16, 4, 0]);
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        let l = l as u32;
+        r[0] = if l < 4 { l } else { 0x4000_0000 + l };
+    }
+    let opt = KernelOptions { wave64: true, split: super::runner::split_wave64(), mem_windows: 2 | super::HEAP_WINDOWS | super::MEM_STATS, sampler_base: 0 };
+    let dxil = translate(&code, opt).unwrap();
+    let mut stats = Vec::new();
+    super::runner::run_in_arena_counted(&dxil, &st, &arena, &mut stats).unwrap();
+    assert!(stats[..STAT_FAULTS as usize].iter().all(|&v| v == 0), "a fault of a read the range check drops");
+    assert_eq!(stats[STAT_FAULTS as usize], 1, "lane 0's read of window 0's first page");
+    assert_eq!(stats[STAT_FAULTS as usize..STAT_WRITERS as usize].iter().map(|&n| n as u64).sum::<u64>(), 1);
+}
+
 /// `MEM_STATS`: a program's store puts it first among its page's writers and moves the others
 /// on as far as the slot it held; a page it only reads keeps its writers.
 #[test]

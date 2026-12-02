@@ -155,7 +155,15 @@ impl Lw {
         self.window_hi(hi, write);
         if self.mem_stats {
             let w = self.rd(VAR_WIN);
-            self.stat_at = Some((self.pc, w, hi, lo, write));
+            self.stat_at = Some((self.pc, w, hi, lo, write, None));
+        }
+    }
+
+    /// The access `window_at` set up reaches memory only where `ok` holds (a buffer's range
+    /// check, applied to the loaded values): `count_access` counts it there only.
+    pub(crate) fn count_in_range(&mut self, ok: Value) {
+        if let Some(s) = self.stat_at.as_mut() {
+            s.5 = Some(ok);
         }
     }
 
@@ -186,14 +194,15 @@ impl Lw {
     /// page goes in its fault slot; in console lane 0 the reads or writes of its page, or of
     /// those outside the windows, go up by one.
     pub(crate) fn count_access(&mut self, guard: Option<Value>) {
-        let Some((pc, w, hi, lo, write)) = self.stat_at.take() else { return };
+        let Some((pc, w, hi, lo, write, in_range)) = self.stat_at.take() else { return };
         if pc != self.pc {
             return;
         }
         let stats = self.stats_uav();
-        let on = match guard {
-            Some(g) => g,
-            None => self.b(true),
+        let on = match (guard, in_range) {
+            (Some(g), Some(r)) => self.land(g, r),
+            (Some(g), None) | (None, Some(g)) => g,
+            (None, None) => self.b(true),
         };
         let outside = self.cmpc(Pred::UGe, w, self.mems.len() as u32);
         let data = self.cmpc(Pred::Ne, hi, crate::gpu::recomp::CODE_ADDRESS_HI);
