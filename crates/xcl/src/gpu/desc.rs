@@ -695,10 +695,31 @@ pub fn cbv_words(address: u64, size: u32) -> [u32; 4] {
 }
 
 /// A V# for a buffer view: `stride` 0 = raw (num_records in bytes), else structured / typed
-/// (num_records in elements); `format` = GFX10 format for typed loads (raw: 32_FLOAT).
+/// (num_records in elements); `format` = GFX10 format for typed loads (raw: 32_FLOAT), with
+/// identity channel swizzle `[4, 5, 6, 7]`.
 pub fn buffer_words(address: u64, stride: u32, num_records: u32, format: u32) -> [u32; 4] {
+    buffer_words_swizzled(address, stride, num_records, format, [4, 5, 6, 7])
+}
+
+/// Like `buffer_words`, encoding an explicit GFX10 `DST_SEL` (`[x, y, z, w]`, 0=0, 1=1, 4..7=x..w)
+/// into word 3 `[11:0]`.
+pub fn buffer_words_swizzled(address: u64, stride: u32, num_records: u32, format: u32, dst_sel: [u32; 4]) -> [u32; 4] {
     let oob = if stride == 0 { 3 } else { 0 };
-    [address as u32, (address >> 32) as u32 & 0xFFFF | (stride & 0x3FFF) << 16, num_records, 0xFAC | (format & 0x7F) << 12 | 1 << 24 | oob << 28]
+    let sel = (dst_sel[0] & 7) | ((dst_sel[1] & 7) << 3) | ((dst_sel[2] & 7) << 6) | ((dst_sel[3] & 7) << 9);
+    [address as u32, (address >> 32) as u32 & 0xFFFF | (stride & 0x3FFF) << 16, num_records, sel | (format & 0x7F) << 12 | 1 << 24 | oob << 28]
+}
+
+/// GFX10 7-bit buffer format (`1..=77`) and `DST_SEL` swizzle for a D3D12 typed buffer format.
+/// Handles channel-swizzled DXGI buffer formats (`B8G8R8A8_UNORM`, `B8G8R8X8_UNORM`, `A8_UNORM`)
+/// that have no separate GFX10 format code, and rejects `> 77` image-only formats that would
+/// otherwise truncate in the 7-bit V# `FORMAT` field.
+pub fn dxgi_buffer_format(f: DXGI_FORMAT) -> Option<(u32, [u32; 4])> {
+    match f {
+        DXGI_FORMAT_B8G8R8A8_UNORM => Some((56, [6, 5, 4, 7])),
+        DXGI_FORMAT_B8G8R8X8_UNORM => Some((56, [6, 5, 4, 1])),
+        DXGI_FORMAT_A8_UNORM => Some((1, [0, 0, 0, 4])),
+        _ => gfx10_format(f).filter(|&g| g <= 77).map(|g| (g, [4, 5, 6, 7])),
+    }
 }
 
 /// An RDNA2 BVH resource descriptor (SRSRC, 4 dwords) for `image_bvh(64)_intersect_ray`:

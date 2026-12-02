@@ -1851,3 +1851,101 @@ fn raw_buffer_oob_check_guards_32bit_wraparound() {
         assert!(uge >= 4, "expected wraparound icmp uge checks for load and atomic (got {uge}):\n{dis}");
     }
 }
+
+/// Direct DXIL pixel shaders export `SV_Coverage` from `exp mrtz` channel 2 (both uncompressed
+/// `VSRC2` and compressed `VSRC1[15:0]`), omit `SV_Coverage` when `mrtz` never writes channel 2,
+/// and match the HLSL path on GPU when masking samples with `0` vs `0xFFFFFFFF`.
+#[test]
+fn direct_pixel_shader_exports_sv_coverage_from_mrtz() {
+    use crate::gpu::dxbc::{self, SigElement as S};
+    use crate::gpu::recomp::{runner, translate, Mode, Options, PsInterface, VsInterface};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_FLOAT;
+    let el = |name: &str, index: u32, sv: u32, ct: u32, reg: u32, mask: u8| S {
+        name: name.into(), index, system_value: sv, component_type: ct, register: reg, mask, rw_mask: mask, stream: 0,
+    };
+    let ko = KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
+
+    // 1. Uncompressed exp mrtz (EN=0x4 -> channel 2 = VSRC2 = s0) + SV_Target0 = (1, 0, 0, 1)
+    let ps_uncompr = prog(&[
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 242)], None), // 1.0f
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 128)], None), // 0.0f
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 0)], None),   // s0 (sample mask)
+        ("EXP", "ENC_EXP", &[("TGT", 8), ("EN", 0x4), ("VSRC0", 5), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 5)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 5), ("VSRC3", 4), ("DONE", 1), ("VM", 1)], None),
+    ]);
+    let psi = PsInterface {
+        inputs: vec![el("SV_Position", 0, 1, 3, 0, 0xF)],
+        outputs: vec![el("SV_Target", 0, 64, 3, 0, 0xF), el("SV_Coverage", 0, 66, 1, 1, 0x1)],
+        input_ena: 0x2,
+        attrs: None,
+    };
+    let dps = super::kernel::translate_pixel(&ps_uncompr, ko, &psi).expect("direct ps uncompressed mrtz").dxil;
+    let osg = dxbc::signature(&dps, "OSG1").expect("OSG1");
+    assert!(osg.iter().any(|e| e.system_value == 66), "uncompressed mrtz must emit SV_Coverage in OSG1: {osg:?}");
+
+    // 2. Compressed exp mrtz (COMPR=1, EN=0xC -> VSRC1[15:0])
+    let ps_compr = prog(&[
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 242)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 0)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 8), ("EN", 0xC), ("COMPR", 1), ("VSRC0", 4), ("VSRC1", 5), ("DONE", 1), ("VM", 1)], None),
+    ]);
+    let psi_cov_only = PsInterface {
+        inputs: vec![el("SV_Position", 0, 1, 3, 0, 0xF)],
+        outputs: vec![el("SV_Coverage", 0, 66, 1, 0, 0x1)],
+        input_ena: 0x2,
+        attrs: None,
+    };
+    let dps_compr = super::kernel::translate_pixel(&ps_compr, ko, &psi_cov_only).expect("direct ps compressed mrtz").dxil;
+    let osg_c = dxbc::signature(&dps_compr, "OSG1").expect("OSG1 compressed");
+    assert!(osg_c.iter().any(|e| e.system_value == 66), "compressed mrtz must emit SV_Coverage in OSG1: {osg_c:?}");
+    assert!(!osg_c.iter().any(|e| e.system_value == 64), "coverage-only PS should not add dummy SV_Target7: {osg_c:?}");
+
+    // 3. PS declaring SV_Coverage in OSG1 without writing mrtz channel 2 must omit SV_Coverage
+    let ps_no_mask = prog(&[
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 242)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 4), ("VSRC2", 4), ("VSRC3", 4), ("DONE", 1), ("VM", 1)], None),
+    ]);
+    let dps_no_mask = super::kernel::translate_pixel(&ps_no_mask, ko, &psi).expect("direct ps no mask").dxil;
+    let osg_nm = dxbc::signature(&dps_no_mask, "OSG1").expect("OSG1 no mask");
+    assert!(!osg_nm.iter().any(|e| e.system_value == 66), "PS without mrtz mask write should omit SV_Coverage: {osg_nm:?}");
+
+    if !super::graphics::tests::draw_ready() {
+        return;
+    }
+    if crate::gpu::recomp::dxc::location().is_err() {
+        return runner::skip_test("no DXC");
+    }
+    super::validate::validate(&dps).expect("DXC validate uncompressed SV_Coverage PS");
+    super::validate::validate(&dps_compr).expect("DXC validate compressed SV_Coverage PS");
+
+    const V: u64 = 256;
+    let vs_code = prog(&[
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", V + 4)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", V + 5)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 242)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 0), ("VSRC1", 1), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1)], None),
+    ]);
+    let vsi = VsInterface {
+        inputs: vec![el("POSITION", 0, 0, 3, 0, 3)],
+        outputs: vec![el("SV_Position", 0, 1, 3, 0, 0xF)],
+        attr_base: 4,
+        params: None,
+    };
+    let dvs = super::kernel::translate_vertex(&vs_code, ko, &vsi).expect("direct vs").dxil;
+    let po = Options { mode: Mode::Pixel(psi.clone()), wave64: true, ..Default::default() };
+    let hps = crate::gpu::recomp::dxc::compile(&translate(&ps_uncompr, &po).unwrap().hlsl, "main", "ps_6_6", &[]).unwrap();
+    let verts: [f32; 6] = [-1.0, -1.0, -1.0, 3.0, 3.0, -1.0];
+    let layout = [runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 }];
+    let clear = [0.0, 0.5, 0.25, 1.0];
+    for mask in [0u32, 0xFFFF_FFFFu32] {
+        let got = runner::draw(&dvs, &dps, &layout, &verts, 8, &[mask], &[], 8, clear).unwrap();
+        let want = runner::draw(&dvs, &hps, &layout, &verts, 8, &[mask], &[], 8, clear).unwrap();
+        assert_eq!(got, want, "SV_Coverage mask {mask:#x} direct DXIL must match HLSL");
+        if mask == 0 {
+            assert!((got[0][0] - clear[0]).abs() < 1e-3 && (got[0][1] - clear[1]).abs() < 1e-3, "mask=0 must leave clear color: {:?}", got[0]);
+        } else {
+            assert!((got[0][0] - 1.0).abs() < 1e-3 && got[0][1].abs() < 1e-3, "mask=all must draw red: {:?}", got[0]);
+        }
+    }
+}
