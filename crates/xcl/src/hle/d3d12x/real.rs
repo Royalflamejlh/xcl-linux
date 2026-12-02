@@ -12119,15 +12119,26 @@ unsafe extern "system" fn alloc_release(this: *mut c_void) -> u32 {
         return f(this);
     }
     let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 1));
+    // What XCL keeps by the allocator's address goes while this call still holds its last
+    // reference: once the driver has freed it, another thread can be given a new allocator at
+    // that address, and these would then be that one's books.
+    let ended = std::cell::Cell::new(false);
+    let end = || {
+        ended.set(true);
+        dispatch_chain::allocator_reset(this as usize);
+        super::alloc_pool::forget(this as usize);
+        super::list_x::on_allocator_release(this as usize);
+    };
     let (n, _) = super::alloc_pool::release_with_probe(
         || { add_ref(this); },
         || f(this),
         || super::alloc_pool::retain_release_probe(this),
+        end,
     );
-    if n == 0 {
-        dispatch_chain::allocator_reset(this as usize);
-        super::alloc_pool::forget(this as usize);
-        super::list_x::on_allocator_release(this as usize);
+    // (one the pool keeps for the GPU, or two Releases at once that both missed the last
+    // reference: after the Release, as before)
+    if n == 0 && !ended.get() {
+        end();
     }
     n
 }

@@ -250,14 +250,24 @@ pub(super) fn forget_queue(id: super::present::QueueId) {
     drop(gone);
 }
 
+/// Release through a temporary reference. When the caller's was the last one, a busy allocator's
+/// probe reference is handed to the pool (`retain_probe`), and an idle one's books are dropped
+/// (`before_last`) before the last Release: the address is still this object's then.
 pub(super) fn release_with_probe(
     add_ref: impl FnOnce(),
     mut release: impl FnMut() -> u32,
     retain_probe: impl FnOnce() -> bool,
+    before_last: impl FnOnce(),
 ) -> (u32, bool) {
     add_ref();
     let after_caller = release();
-    if after_caller == 1 && retain_probe() { (0, true) } else { (release(), false) }
+    if after_caller == 1 {
+        if retain_probe() {
+            return (0, true);
+        }
+        before_last();
+    }
+    (release(), false)
 }
 
 /// Transfer the caller's temporary AddRef probe into pool ownership when releasing `raw` would
@@ -1655,6 +1665,7 @@ mod tests {
                 retained.set(retained.get() + 1);
                 true
             },
+            || panic!("a busy allocator keeps its books: the pool holds it"),
         );
         assert_eq!((remaining, transferred, refs.get(), retained.get()), (0, true, 1, 1));
         refs.set(refs.get() - 1); // the out-of-lock sweep releases the transferred probe
@@ -1672,8 +1683,35 @@ mod tests {
                 retained.set(retained.get() + 1);
                 true
             },
+            || panic!("another reference is left: nothing ends"),
         );
         assert_eq!((remaining, transferred, refs.get(), retained.get()), (1, false, 1, 0));
+    }
+
+    /// The last Release of an allocator nothing uses: its books go while the object is still
+    /// there, so that a new allocator the driver makes at its address keeps its own. (After the
+    /// Release, `forget` took the new one's type and stand-ins, and marked one with a recording
+    /// for release by the pool.)
+    #[test]
+    fn an_idle_allocators_books_go_before_its_last_release() {
+        use std::cell::{Cell, RefCell};
+        let refs = Cell::new(1u32);
+        let events = RefCell::new(Vec::new());
+        let (remaining, transferred) = release_with_probe(
+            || refs.set(refs.get() + 1),
+            || {
+                refs.set(refs.get() - 1);
+                events.borrow_mut().push(if refs.get() == 0 { "freed" } else { "probe released" });
+                refs.get()
+            },
+            || {
+                events.borrow_mut().push("asked the pool");
+                false
+            },
+            || events.borrow_mut().push("books dropped"),
+        );
+        assert_eq!((remaining, transferred), (0, false));
+        assert_eq!(*events.borrow(), ["probe released", "asked the pool", "books dropped", "freed"]);
     }
 
     #[test]
