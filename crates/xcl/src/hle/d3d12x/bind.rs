@@ -2581,7 +2581,7 @@ unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::real::TwoPas
     let Ok(records) = batch_region(this, region) else { return false };
     super::list_x::ensure_view_heap(this);
     let (Ok(compute), Ok(mesh)) = (prepare_two_pass_stage(this, pso, tp, records, true, 0), prepare_two_pass_stage(this, pso, tp, records, false, 0)) else { return false };
-    let Ok((rewrite, block, at)) = prepare_scaled_args(this, src, count, 1, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, fb_va, fb_slot) else { return false };
+    let Ok((rewrite, block, at)) = prepare_scaled_args(this, src, count, 1, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, fb_va, fb_slot, 0, 0) else { return false };
     if let Some(d) = &fb_dev {
         if fb_slot != 0 {
             let dk = d.as_raw() as usize;
@@ -3116,15 +3116,21 @@ unsafe fn prepare_two_pass_stage(
     Ok(StageBind { rs, pso, views: [va(io_at), res_va, w(0), w(1), w(2), w(3)] })
 }
 
-unsafe fn native_mesh_stage(this: *mut c_void, pso: usize, tp: &super::real::TwoPassPso) -> Option<StageBind> {
+fn native_mesh_slices(dims: [u32; 3]) -> impl Iterator<Item = (u32, u32)> {
+    let groups = dims.into_iter().fold(1u32, u32::saturating_mul);
+    (0..groups).step_by(65_535).map(move |first| (first, (groups - first).min(65_535)))
+}
+
+unsafe fn native_mesh_stage(this: *mut c_void, pso: usize, tp: &super::real::TwoPassPso, group_base: u32) -> Option<StageBind> {
     let native = tp.native.get()?;
     if super::list_x::tracked_list_type(this) != Some(D3D12_COMMAND_LIST_TYPE_DIRECT) {
         return None;
     }
     super::list_x::ensure_view_heap(this);
-    let ms = prepare_two_pass_stage(this, pso, tp, 0, true, 0).ok()?;
+    let ms = prepare_two_pass_stage(this, pso, tp, 0, true, group_base).ok()?;
     let mut gfx = prepare_two_pass_stage(this, pso, tp, ms.views[0], false, 0).ok()?;
-    gfx.pso = native.as_raw() as usize;
+    gfx.pso = native.pso.as_raw() as usize;
+    gfx.rs = native.rs;
     Some(gfx)
 }
 
@@ -3155,6 +3161,9 @@ void main(uint tid : SV_DispatchThreadID) {
     uint count = io.Load(0), stride = io.Load(4), offset = io.Load(8), split = io.Load(12), cap = io.Load(16);
     if (tid >= count) return;
     uint live = io.Load(28) != 0u ? min(count, cnt.Load(io.Load(32))) : count;
+    uint slice_base = io.Load(40);
+    uint total_cap = io.Load(44);
+    uint eff_cap = total_cap != 0u ? total_cap : cap;
     uint s = io.Load(20) + tid * stride, d = io.Load(24) + tid * stride, m = d + count * stride;
     for (uint i = 0u; i < stride; i += 4u) {
         uint w = src.Load(s + i);
@@ -3169,14 +3178,16 @@ void main(uint tid : SV_DispatchThreadID) {
         raw_n = min(g.x, lim);
         raw_n = g.y > lim / raw_n ? lim : raw_n * g.y;
         raw_n = g.z > lim / raw_n ? lim : raw_n * g.z;
-        n = split == 0u && (any(g > 65535u) || raw_n > cap) ? 0u : min(raw_n, cap);
+        uint rem = raw_n > slice_base ? raw_n - slice_base : 0u;
+        n = split == 0u && (any(g > 65535u) || raw_n > cap) ? 0u : min(rem, cap);
     }
     uint fb_slot = io.Load(36);
     if (fb_slot != 0u) {
         uint prev;
-        if (raw_n > n) {
+        uint covered = split == 0u ? n : min(raw_n, eff_cap);
+        if (raw_n > covered) {
             fb.InterlockedAdd(0u, 1u);
-            fb.InterlockedAdd(4u, raw_n - n);
+            fb.InterlockedAdd(4u, raw_n - covered);
         }
         fb.InterlockedMax((fb_slot + 1u) * 4u, raw_n + 1u, prev);
     }
@@ -3259,6 +3270,41 @@ fn scale_views(consts: u64, fb: Option<u64>, src: u64, dst: u64, count: Option<u
 /// through the title's buffer: its state on the PC is the title's and not known here. So is the
 /// count (`count`: its UMA address, when the title gave a count buffer).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn emit_scaled_args_rewrite(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    rewrite: Rewrite,
+    dst: &ID3D12Resource,
+    batch: bool,
+    native_mesh: bool,
+) {
+    // the title's writes of the arguments before this (`fresh_indirect_arguments`)
+    if batch {
+        let before = scratch_state(with(this, |s| s.scratch_in_args));
+        emit_uav_and_transition(list, None, dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    } else {
+        emit_uav_barrier(list, None);
+        emit_transition(list, dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    let (rs_raw, pso_raw) = (rewrite.rs as *mut c_void, rewrite.pso as *mut c_void);
+    list.SetComputeRootSignature(ID3D12RootSignature::from_raw_borrowed(&rs_raw));
+    if native_mesh {
+        super::real::bind_pipeline_exact(this, rewrite.pso, rewrite.pso);
+    } else {
+        list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&pso_raw));
+    }
+    for (slot, va) in rewrite.views {
+        list.SetComputeRootUnorderedAccessView(slot, va);
+    }
+    list.Dispatch(rewrite.groups, 1, 1);
+    emit_transition(list, dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    if batch {
+        with(this, |s| s.scratch_in_args = true);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn make_scaled_args_buffer(
     this: *mut c_void,
     list: &ID3D12GraphicsCommandList,
@@ -3274,30 +3320,8 @@ unsafe fn make_scaled_args_buffer(
     fb_slot: u32,
     native_mesh: bool,
 ) -> Result<(ID3D12Resource, u64), String> {
-    let (rewrite, dst, dst_off) = prepare_scaled_args(this, src, count, max, stride, mesh_offset, split, cap, fb_va, fb_slot)?;
-    // the title's writes of the arguments before this (`fresh_indirect_arguments`)
-    if batch {
-        let before = scratch_state(with(this, |s| s.scratch_in_args));
-        emit_uav_and_transition(list, None, &dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    } else {
-        emit_uav_barrier(list, None);
-        emit_transition(list, &dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    }
-    let (rs_raw, pso_raw) = (rewrite.rs as *mut c_void, rewrite.pso as *mut c_void);
-    list.SetComputeRootSignature(ID3D12RootSignature::from_raw_borrowed(&rs_raw));
-    if native_mesh {
-        super::real::bind_pipeline_exact(this, rewrite.pso, rewrite.pso);
-    } else {
-        list.SetPipelineState(ID3D12PipelineState::from_raw_borrowed(&pso_raw));
-    }
-    for (slot, va) in rewrite.views {
-        list.SetComputeRootUnorderedAccessView(slot, va);
-    }
-    list.Dispatch(rewrite.groups, 1, 1);
-    emit_transition(list, &dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    if batch {
-        with(this, |s| s.scratch_in_args = true);
-    }
+    let (rewrite, dst, dst_off) = prepare_scaled_args(this, src, count, max, stride, mesh_offset, split, cap, fb_va, fb_slot, 0, 0)?;
+    emit_scaled_args_rewrite(this, list, rewrite, &dst, batch, native_mesh);
     Ok((dst, dst_off))
 }
 
@@ -3325,6 +3349,8 @@ unsafe fn prepare_scaled_args(
     cap: u32,
     fb_va: Option<u64>,
     fb_slot: u32,
+    slice_base: u32,
+    total_cap: u32,
 ) -> Result<(Rewrite, ID3D12Resource, u64), String> {
     let dev = super::real::list_device(this).ok_or("no device")?;
     let (rs, pso) = scale_indirect_pipeline(&dev)?;
@@ -3343,7 +3369,10 @@ unsafe fn prepare_scaled_args(
         None => None,
     };
     let (dst, dst_off) = scratch_args(this, &dev, commands.saturating_mul(2))?;
-    let consts: Vec<u8> = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let consts: Vec<u8> = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot, slice_base, total_cap]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
     let p = with(this, |s| s.arena.take(u, consts.len(), 256, &mut s.uma)).ok_or("unified memory is full")?;
     std::ptr::copy_nonoverlapping(consts.as_ptr(), p, consts.len());
     let consts_va = super::real::uma_va_of(p as usize).ok_or("unified memory is not open on the GPU")?;
@@ -3434,18 +3463,40 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
         DrawPipeline::Other => None,
     };
     if let Some(tp) = &tp {
-        let groups = u64::from(x).saturating_mul(u64::from(y)).saturating_mul(u64::from(z));
-        if groups > 0 && groups <= 1 << 22 && [x, y, z].into_iter().all(|dim| dim <= 65535) {
-            if let Some(stage) = native_mesh_stage(this, pso, tp) {
-                let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
-                flush_two_pass(this, RunEnd::Draw);
-                emit_native_mesh_stage(this, list, &stage, raw_pso);
-                let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::NativeMesh, [x, y, z]);
-                pc_dm(this, x, y, z);
-                super::gpu_profile::end(this, t);
-                mesh_work(this, super::targets::RAN);
-                count(DRAWS);
-                return;
+        if let Some(native) = tp.native.get() {
+            let groups = u64::from(x).saturating_mul(u64::from(y)).saturating_mul(u64::from(z));
+            if native.linear_gid {
+                if groups > 0 && groups <= u32::MAX as u64 {
+                    if let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) {
+                        let stages: Option<Vec<(StageBind, u32)>> = native_mesh_slices([x, y, z])
+                            .map(|(first, n)| native_mesh_stage(this, pso, tp, first).map(|s| (s, n)))
+                            .collect();
+                        if let Some(stages) = stages {
+                            flush_two_pass(this, RunEnd::Draw);
+                            let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::NativeMesh, [x, y, z]);
+                            for (stage, n) in stages {
+                                emit_native_mesh_stage(this, list, &stage, raw_pso);
+                                pc_dm(this, n, 1, 1);
+                            }
+                            super::gpu_profile::end(this, t);
+                            mesh_work(this, super::targets::RAN);
+                            count(DRAWS);
+                            return;
+                        }
+                    }
+                }
+            } else if groups > 0 && groups <= 1 << 22 && [x, y, z].into_iter().all(|dim| dim <= 65535) {
+                if let Some(stage) = native_mesh_stage(this, pso, tp, 0) {
+                    let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+                    flush_two_pass(this, RunEnd::Draw);
+                    emit_native_mesh_stage(this, list, &stage, raw_pso);
+                    let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::NativeMesh, [x, y, z]);
+                    pc_dm(this, x, y, z);
+                    super::gpu_profile::end(this, t);
+                    mesh_work(this, super::targets::RAN);
+                    count(DRAWS);
+                    return;
+                }
             }
         }
     }
@@ -3702,34 +3753,56 @@ unsafe fn execute_indirect_snapshot(
         };
         // Keep the existing GPU bounds pass until a native launch can check its arguments.
         // The final call still uses the title's count, so it executes only the live records.
-        if tp.native.get().is_some() && max > 0 {
-            let src = commands_at.filter(|&(_, n)| max as u64 * u64::from(msig.byte_stride) <= n as u64);
-            let count_source = if count_buf == 0 { Some(None) } else { count_at.map(Some) };
-            if let (Some((src, _)), Some(count_source), Some(list), Some(stage)) =
-                (src, count_source, ID3D12GraphicsCommandList::from_raw_borrowed(&this), native_mesh_stage(this, pso, &tp))
-            {
-                let (fb_dev, fb_va, fb_slot) = super::real::list_device(this).and_then(|dev| {
-                    prepare_indirect_feedback(&dev, stage.pso)
-                        .map(|(va, slot, _)| (dev.as_raw() as usize, Some(va), slot))
-                }).unwrap_or_default();
-                flush_two_pass(this, RunEnd::Draw);
-                let batch = two_pass_batch();
-                let cap = 1 << 22;
-                if let Ok((scaled, at)) = make_scaled_args_buffer(this, list, src, count_source, max, msig.byte_stride, msig.mesh_offset, 0, cap, batch, fb_va, fb_slot, true) {
-                    if fb_slot != 0 {
-                        with(this, |s| s.fb_uses.push((fb_dev, fb_slot, cap)));
-                        track_two_pass_list(this as usize);
+        if let Some(native) = tp.native.get() {
+            if max > 0 {
+                let src = commands_at.filter(|&(_, n)| max as u64 * u64::from(msig.byte_stride) <= n as u64);
+                let count_source = if count_buf == 0 { Some(None) } else { count_at.map(Some) };
+                if let (Some((src, _)), Some(count_source), Some(list)) =
+                    (src, count_source, ID3D12GraphicsCommandList::from_raw_borrowed(&this))
+                {
+                    let (fb_dev, fb_va, fb_slot, hint) = super::real::list_device(this).and_then(|dev| {
+                        prepare_indirect_feedback(&dev, native.pso.as_raw() as usize)
+                            .map(|(va, slot, h)| (dev.as_raw() as usize, Some(va), slot, h))
+                    }).unwrap_or_default();
+                    let (split, cap, slices, total_cap) = if native.linear_gid {
+                        let s = hint.unwrap_or(65_535).clamp(65_535, 1 << 22).div_ceil(65_535);
+                        (1u32, 65_535u32, s, s.saturating_mul(65_535))
+                    } else {
+                        (0u32, 1u32 << 22, 1u32, 0u32)
+                    };
+                    let prepared: Option<Vec<(StageBind, Rewrite, ID3D12Resource, u64)>> = (0..slices)
+                        .map(|k| {
+                            let group_base = k.saturating_mul(65_535);
+                            let stage = native_mesh_stage(this, pso, &tp, group_base)?;
+                            let slot = if k == 0 { fb_slot } else { 0 };
+                            let (rewrite, dst, dst_off) = prepare_scaled_args(
+                                this, src, count_source, max, msig.byte_stride, msig.mesh_offset,
+                                split, cap, fb_va, slot, group_base, total_cap,
+                            ).ok()?;
+                            Some((stage, rewrite, dst, dst_off))
+                        })
+                        .collect();
+                    if let Some(prepared) = prepared {
+                        flush_two_pass(this, RunEnd::Draw);
+                        let batch = two_pass_batch();
+                        if fb_slot != 0 {
+                            with(this, |s| s.fb_uses.push((fb_dev, fb_slot, if total_cap != 0 { total_cap } else { cap })));
+                            track_two_pass_list(this as usize);
+                        }
+                        let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::IndirectNativeMesh, [max, 0, 0]);
+                        for (stage, rewrite, scaled, at) in prepared {
+                            emit_scaled_args_rewrite(this, list, rewrite, &scaled, batch, true);
+                            emit_native_mesh_stage(this, list, &stage, raw_pso);
+                            fresh_indirect_arguments(this, || pc(this, sig, max, scaled.as_raw() as usize, at, count_buf, count_off));
+                            if !batch {
+                                emit_transition(list, &scaled, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+                            }
+                        }
+                        super::gpu_profile::end(this, t);
+                        mesh_work(this, super::targets::RAN);
+                        count(DRAWS);
+                        return;
                     }
-                    emit_native_mesh_stage(this, list, &stage, raw_pso);
-                    let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::IndirectNativeMesh, [max, 0, 0]);
-                    fresh_indirect_arguments(this, || pc(this, sig, max, scaled.as_raw() as usize, at, count_buf, count_off));
-                    super::gpu_profile::end(this, t);
-                    if !batch {
-                        emit_transition(list, &scaled, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
-                    }
-                    mesh_work(this, super::targets::RAN);
-                    count(DRAWS);
-                    return;
                 }
             }
         }
@@ -8140,8 +8213,15 @@ void main(uint t : SV_GroupIndex) {
         scale_args_counted(commands, split, cap, None)
     }
 
-    /// `scale_args` with a count buffer holding `count`
-    fn scale_args_counted(commands: &[[u32; 4]], split: u32, cap: u32, count: Option<u32>) -> Option<(Vec<[u32; 4]>, Vec<[u32; 4]>)> {
+    /// `scale_args` with a count buffer holding `count` and optional native linear slice parameters.
+    fn scale_args_sliced(
+        commands: &[[u32; 4]],
+        split: u32,
+        cap: u32,
+        count: Option<u32>,
+        slice_base: u32,
+        total_cap: u32,
+    ) -> Option<(Vec<[u32; 4]>, Vec<[u32; 4]>)> {
         use crate::gpu::recomp::runner;
         if runner::adapter().is_err() {
             runner::skip_test("no GPU");
@@ -8155,10 +8235,26 @@ void main(uint t : SV_GroupIndex) {
         // the count at dword 60 (u4 is the same memory in the runner)
         assert!(4 * n <= 60);
         mem[60] = count.unwrap_or(0);
-        let io = [n as u32, 16, 4, split, cap, src, dst, count.is_some() as u32, 240, 0];
+        let io = [n as u32, 16, 4, split, cap, src, dst, count.is_some() as u32, 240, 0, slice_base, total_cap];
         let out = runner::dispatch(&dxil, [(n as u32).div_ceil(64), 1, 1], &io, &mem).unwrap();
         let cmd = |k: usize| [out[64 + 4 * k], out[65 + 4 * k], out[66 + 4 * k], out[67 + 4 * k]];
         Some(((0..n).map(cmd).collect(), (n..2 * n).map(cmd).collect()))
+    }
+
+    /// `scale_args` with a count buffer holding `count`
+    fn scale_args_counted(commands: &[[u32; 4]], split: u32, cap: u32, count: Option<u32>) -> Option<(Vec<[u32; 4]>, Vec<[u32; 4]>)> {
+        scale_args_sliced(commands, split, cap, count, 0, 0)
+    }
+
+    #[test]
+    fn gpu_native_mesh_indirect_slices_past_65535() {
+        let commands = [[1, 70_000, 1, 1], [2, 256, 256, 2], [3, 500, 1, 1]];
+        let Some((s0, _)) = scale_args_sliced(&commands, 1, 65_535, None, 0, 196_605) else { return };
+        let Some((s1, _)) = scale_args_sliced(&commands, 1, 65_535, None, 65_535, 196_605) else { return };
+        let Some((s2, _)) = scale_args_sliced(&commands, 1, 65_535, None, 131_070, 196_605) else { return };
+        assert_eq!(s0, [[1, 65_535, 1, 1], [2, 65_535, 1, 1], [3, 500, 1, 1]]);
+        assert_eq!(s1, [[1, 4_465, 1, 1], [2, 65_535, 1, 1], [3, 0, 1, 1]]);
+        assert_eq!(s2, [[1, 0, 1, 1], [2, 2, 1, 1], [3, 0, 1, 1]]);
     }
 
     #[test]
@@ -8181,6 +8277,15 @@ void main(uint t : SV_GroupIndex) {
         let commands = [[1, 300, 300, 1], [2, 65_536, 1, 1], [3, 4096, 4096, 1], [4, 2, 3, 4]];
         let Some((mesh, _)) = scale_args_counted(&commands, 0, 1 << 22, Some(3)) else { return };
         assert_eq!(mesh, [[1, 300, 300, 1], [2, 0, 1, 1], [3, 0, 1, 1], [4, 0, 1, 1]]);
+    }
+
+    #[test]
+    fn native_mesh_slices_preserve_linear_group_ids() {
+        assert_eq!(native_mesh_slices([2, 3, 4]).collect::<Vec<_>>(), [(0, 24)]);
+        assert_eq!(native_mesh_slices([65_536, 1, 1]).collect::<Vec<_>>(), [(0, 65_535), (65_535, 1)]);
+        assert_eq!(native_mesh_slices([8, 0, 8]).count(), 0);
+        let slices = native_mesh_slices([256, 256, 2]).collect::<Vec<_>>();
+        assert_eq!(slices, [(0, 65_535), (65_535, 65_535), (131_070, 2)]);
     }
 
     /// Freed two-pass buffers are kept, many of one size too (a frame of recordings hands back

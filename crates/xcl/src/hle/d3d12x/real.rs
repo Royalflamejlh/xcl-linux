@@ -8957,11 +8957,20 @@ unsafe fn compute_pso(this: *mut c_void, desc: *const c_void, riid: *const GUID,
 // console geometry stages in two passes (MS / NGG, legacy GS): see `pso::TwoPass`
 // ---------------------------------------------------------------------------------------
 
+/// Optional 1-pass native `ms_6_6` pipeline attached to a [`TwoPassPso`].
+pub struct NativeMeshPso {
+    pub pso: ID3D12PipelineState,
+    /// Root signature for this native pipeline (PS + MS static samplers; cached in `abi_rs_for`).
+    pub rs: usize,
+    /// True when the native MS reads linear `gid.x + IO_MESH_GROUP_BASE` (direct-DXIL Wave64).
+    pub linear_gid: bool,
+}
+
 /// What XCL keeps for a mesh pipeline built from console MS / GS code: the title holds the
 /// mesh pipeline state (pass-through MS + PS); the draw first runs `compute` (the console
 /// program, one record per thread group into `res`), then the mesh pipeline over the records.
 pub struct TwoPassPso {
-    pub native: std::sync::OnceLock<ID3D12PipelineState>,
+    pub native: std::sync::OnceLock<NativeMeshPso>,
     /// compute pipeline state, owned here, and its root signature (static samplers)
     pub compute: usize,
     pub compute_rs: usize,
@@ -8980,7 +8989,7 @@ impl Drop for TwoPassPso {
         // lists in flight may bind it: `late_release` lets it go once the queues are past them
         super::late_release::hold_pipeline(self.compute);
         if let Some(native) = self.native.take() {
-            super::late_release::hold_pipeline(native.into_raw() as usize);
+            super::late_release::hold_pipeline(native.pso.into_raw() as usize);
         }
     }
 }
@@ -9876,9 +9885,18 @@ unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_void, riid: *
     with_switch_fallback(|| translated_mesh_stream_once(this, desc, riid, ppv))
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn try_native_mesh(
-    this: *mut c_void, ms: &[u8], ps: Option<&[u8]>, rs: *mut c_void, state: &[u8],
-) -> Result<ID3D12PipelineState, String> {
+    this: *mut c_void,
+    ms: &[u8],
+    console_ps: Option<&[u8]>,
+    ps: Option<&[u8]>,
+    ps_samplers: &[([u32; 4], bool)],
+    rt32: u8,
+    rs: *mut c_void,
+    state: &[u8],
+) -> Result<NativeMeshPso, String> {
+    use crate::gpu::recomp::pso;
     let dev = ID3D12Device::from_raw_borrowed(&this).ok_or("no device")?;
     let mut wave = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
     dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&mut wave as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS1).cast(), std::mem::size_of_val(&wave) as u32)
@@ -9886,8 +9904,31 @@ unsafe fn try_native_mesh(
     if !wave.WaveOps.as_bool() || wave.WaveLaneCountMin != 32 || wave.WaveLaneCountMax != 32 {
         return Err("requires hardware wave32".into());
     }
-    let shader = crate::gpu::recomp::pso::console_native_mesh(ms)?;
-    let mut stream = two_pass_mesh_stream(rs, &shader, ps);
+    let (shader, packed_ps, native_rs, linear_gid) = if pso::console_ms_is_wave64(ms) == Some(true) {
+        let want_packed_ps = console_ps.is_some_and(|p| pso::is_console(p) && pso::ps_needs_packed_isg1(p));
+        let (packed_ps_dxil, packed_ps_samplers, ps_is_packed) = if want_packed_ps {
+            match pso::console_ps_packed_to_dxil_for(console_ps.unwrap(), 0, graphics_wave32(this), rt32) {
+                Ok(c) => (Some(c.dxil), c.samplers, true),
+                Err(_) => (None, Vec::new(), false),
+            }
+        } else {
+            (None, Vec::new(), false)
+        };
+        let active_ps_samplers = if ps_is_packed { packed_ps_samplers.as_slice() } else { ps_samplers };
+        let compiled = pso::console_native_mesh_packed(ms, console_ps, active_ps_samplers.len() as u32, ps_is_packed)?;
+        let native_rs = if !ps_is_packed && compiled.samplers.is_empty() {
+            rs
+        } else {
+            let mut samplers = active_ps_samplers.to_vec();
+            samplers.extend_from_slice(&compiled.samplers);
+            abi_rs_for(this, &samplers).ok_or("native mesh root signature")?
+        };
+        (compiled.dxil, packed_ps_dxil, native_rs, true)
+    } else {
+        (pso::console_native_mesh(ms)?, None, rs, false)
+    };
+    let active_ps = packed_ps.as_deref().or(ps);
+    let mut stream = two_pass_mesh_stream(native_rs, &shader, active_ps);
     stream.0.extend_from_slice(state);
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: stream.0.len(),
@@ -9903,7 +9944,7 @@ unsafe fn try_native_mesh(
     if hr < 0 || raw.is_null() {
         return Err(format!("native mesh pipeline rejected ({hr:#x})"));
     }
-    Ok(ID3D12PipelineState::from_raw(raw))
+    Ok(NativeMeshPso { pso: ID3D12PipelineState::from_raw(raw), rs: native_rs as usize, linear_gid })
 }
 
 unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
@@ -10005,7 +10046,7 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
             && !crate::shaders::pipeline_library::building()
         {
             if let Some(pipeline) = two_pass_of_exact(*ppv as usize) {
-                let result = try_native_mesh(this, ms, ps.as_deref(), rs, &out.0[state_start..]);
+                let result = try_native_mesh(this, ms, console_ps, ps.as_deref(), &ps_samplers, rt32, rs, &out.0[state_start..]);
                 let hash = crate::gpu::shader::fnv64(ms);
                 static SEEN: Mutex<Option<HashSet<(u64, bool)>>> = Mutex::new(None);
                 if SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((hash, result.is_ok())) {
