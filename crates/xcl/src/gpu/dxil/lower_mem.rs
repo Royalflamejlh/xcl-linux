@@ -416,11 +416,15 @@ impl Lw {
             let carry_case = high.filter(|&(_, hi)| matches!(hi, Value::Inst(_))).map(|(_, hi)| (hi, self.high_one_slot()));
             let inside = self.cmpc(Pred::ULt, w, self.mems.len() as u32);
             let ok = if let Some(g) = guard { self.and(g, inside) } else { inside };
-            let safe = self.sel(ok, w, z);
-            let i = self.addc(safe, crate::gpu::recomp::MEM_HEAP_BASE);
+            // (an access outside the windows or under a false guard still runs here, without a
+            // branch: it reads the null view, as the HLSL accessors do, never a window's memory.
+            // The optimizer's carry rewrite of `inside` and of this add keeps that: `FlatRead`)
+            let i = self.addc(w, crate::gpu::recomp::MEM_HEAP_BASE);
             if let (Some((hi, (valid1, slot1))), Value::Inst(test), Value::Inst(slot)) = (carry_case, inside, i) {
                 self.s.m.flat_reads.push(super::module::FlatRead { hi, test, slot, valid1, slot1 });
             }
+            let null = self.c(crate::gpu::recomp::MEM_NULL_LOAD);
+            let i = self.sel(ok, i, null);
             let m = self.s.heap_raw_buffer_uav(i, coherent);
             let vals = f(self, m);
             debug_assert_eq!(vals.len(), n);
@@ -1184,10 +1188,13 @@ impl Lw {
         let w0 = self.sel(null_hi, z, distance);
         // hi is the low 16 bits of V# word one: hi + 1 cannot alias high zero.
         let w1 = self.addc(distance, 1);
+        // (an address outside the windows reads the null view, as the vector flat reads do,
+        // never window 0's memory; its dwords are masked below as well)
+        let null = self.c(crate::gpu::recomp::MEM_NULL_LOAD);
         let cases = [w0, w1].map(|w| {
             let valid = self.cmpc(Pred::ULt, w, self.mems.len() as u32);
-            let slot = self.sel(valid, w, z);
-            let slot = self.addc(slot, crate::gpu::recomp::MEM_HEAP_BASE);
+            let slot = self.addc(w, crate::gpu::recomp::MEM_HEAP_BASE);
+            let slot = self.sel(valid, slot, null);
             (valid, slot)
         });
         let [(ok0, slot0), (ok1, slot1)] = cases;
