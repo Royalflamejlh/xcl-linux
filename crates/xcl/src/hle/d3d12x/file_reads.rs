@@ -53,11 +53,14 @@ pub unsafe fn take_finished() {
     }
     let mut g = PENDING.lock().unwrap();
     g.retain(|p| {
-        let pending = crate::gpu::shader::readable(p.overlapped, 8) && (p.overlapped as *const u64).read_volatile() == STATUS_PENDING;
-        if pending && p.since.elapsed() < GIVE_UP {
+        let ov = p.overlapped as *const u64;
+        let status = crate::gpu::shader::readable(p.overlapped, 16).then(|| ov.read_volatile());
+        if status == Some(STATUS_PENDING) && p.since.elapsed() < GIVE_UP {
             return true;
         }
-        crate::hle::write_log::record("ReadFile (overlapped)", p.at, p.len);
+        if status == Some(0) {
+            crate::hle::write_log::record("ReadFile (overlapped)", p.at, (ov.add(1).read_volatile() as usize).min(p.len));
+        }
         super::title_textures::note_known_write(p.at, p.len);
         false
     });
@@ -89,13 +92,17 @@ mod tests {
             returned(false, 5, (at + 0x8000) as *mut c_void, 0x2000, std::ptr::null(), ov.as_ptr() as *const c_void);
             take_finished();
             assert_eq!(known(), vec![(at, 0x300)], "still on its way");
+            let mut failed = [STATUS_PENDING, 0, 0, 0];
+            returned(false, ERROR_IO_PENDING, (at + 0xc000) as *mut c_void, 0x2000, std::ptr::null(), failed.as_ptr() as *const c_void);
+            std::ptr::write_volatile(&mut failed[0], 0xc000_0011);
+            std::ptr::write_volatile(&mut ov[1], 0x1800);
             std::ptr::write_volatile(&mut ov[0], 0);
             take_finished();
-            assert_eq!(known(), vec![(at, 0x300), (at + 0x4000, 0x2000)], "done (the refused one is not)");
+            assert_eq!(known(), vec![(at, 0x300), (at + 0x4000, 0x2000), (at + 0xc000, 0x2000)], "done (the refused one is not)");
             take_finished();
-            assert_eq!(known().len(), 2, "once");
+            assert_eq!(known().len(), 3, "once");
             let reads: Vec<_> = crate::hle::write_log::overlapping(at, 0x1_0000).into_iter().filter(|w| w.why.starts_with("ReadFile")).map(|w| (w.start, w.len, w.why)).collect();
-            assert_eq!(reads, [(at + 0x4000, 0x2000, "ReadFile (overlapped)"), (at, 0x300, "ReadFile")]);
+            assert_eq!(reads, [(at + 0x4000, 0x1800, "ReadFile (overlapped)"), (at, 0x300, "ReadFile")]);
             super::super::title_textures::forget_known_in(at, 0x1_0000);
             u.free(at);
         }
