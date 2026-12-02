@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -112,14 +112,29 @@ static ALLOCATIONS: Mutex<BTreeMap<usize, (usize, &'static str)>> = Mutex::new(B
 /// kernelx gave the title `[at, at + bytes)` by `route` (`kernelx::trace_mem`).
 pub fn allocated(route: &'static str, at: usize, bytes: usize) {
     if enabled() && crate::gpu::uma::existing().is_some_and(|u| page_of(u, at).is_some()) {
-        ALLOCATIONS.lock().unwrap().insert(at, (bytes, route));
+        hold(&mut ALLOCATIONS.lock().unwrap(), route, at, bytes);
     }
 }
 
 /// The title released the allocation at `at`.
 pub fn freed(at: usize) {
     if enabled() {
-        ALLOCATIONS.lock().unwrap().remove(&at);
+        release(&mut ALLOCATIONS.lock().unwrap(), at);
+    }
+}
+
+/// `[at, at + bytes)` by `route` in `a`, unless an allocation there holds it (a commit in a
+/// reservation).
+fn hold(a: &mut BTreeMap<usize, (usize, &'static str)>, route: &'static str, at: usize, bytes: usize) {
+    if !a.range(..=at).next_back().is_some_and(|(&b, &(n, _))| at + bytes <= b + n) {
+        a.insert(at, (bytes, route));
+    }
+}
+
+/// The allocation at `at` and every one inside it leave `a`.
+fn release(a: &mut BTreeMap<usize, (usize, &'static str)>, at: usize) {
+    if let Some(&(bytes, _)) = a.get(&at) {
+        a.retain(|&b, _| !(at..at + bytes).contains(&b));
     }
 }
 
@@ -177,13 +192,14 @@ pub(super) struct Taken {
 }
 
 /// Reads the statistics buffer: the counts since the line before, the new pages outside every
-/// window (the first `FIRST` of the run logged); writes `placement_<n>.tsv`.
-pub(super) fn take(u: &Uma) -> Option<Taken> {
+/// window (the first `FIRST` of the run logged); writes `placement_<n>.tsv`. At `exit` a lock
+/// another thread holds is not waited for: that thread may have been ended.
+pub(super) fn take(u: &Uma, exit: bool) -> Option<Taken> {
     let at = AT.load(Ordering::Acquire) as *mut u32;
     if at.is_null() {
         return None;
     }
-    let mut g = SEEN.lock().unwrap();
+    let mut g = lock(&SEEN, exit)?;
     let s = g.get_or_insert_with(|| Seen { before: vec![0; 2 * (STAT_PAGES as usize + 1)], total: vec![0; 2 * (STAT_PAGES as usize + 1)], ..Default::default() });
     let mut fresh = Vec::new();
     for i in 0..STAT_FAULTS as usize {
@@ -222,9 +238,19 @@ pub(super) fn take(u: &Uma) -> Option<Taken> {
     }
     drop(names);
     s.lines += 1;
-    let table = table(u, &s.total, &ALLOCATIONS.lock().unwrap());
-    write_table(&table, s.lines);
+    let (total, lines) = (s.total.clone(), s.lines);
+    drop(g);
+    let allocations = lock(&ALLOCATIONS, exit)?.clone();
+    write_table(&table(u, &total, &allocations), lines);
     Some(t)
+}
+
+fn lock<T>(m: &Mutex<T>, exit: bool) -> Option<MutexGuard<'_, T>> {
+    if exit {
+        m.try_lock().ok()
+    } else {
+        Some(m.lock().unwrap())
+    }
 }
 
 /// The programs that stored last in the 64 KiB pages of `[va, va + len)` (at most 16 pages), newest
@@ -367,7 +393,7 @@ pub fn end() {
         return;
     }
     if let Some(u) = crate::gpu::uma::existing() {
-        let _ = take(u);
+        let _ = take(u, true);
     }
 }
 
@@ -432,6 +458,43 @@ mod tests {
                 row(0, 0, "(outside every window)", "-", "none", [0; 4]),
             ]
             .concat()
+        );
+    }
+
+    #[test]
+    fn a_commit_in_a_reservation_counts_as_the_reservation() {
+        let u = Uma::for_runtime_windows(16 << 20, 512 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let r = u.base() + WINDOW;
+        let mut a = BTreeMap::new();
+        hold(&mut a, "reserve", r, 0x4_0000);
+        hold(&mut a, "commit", r, 0x1_0000);
+        hold(&mut a, "commit", r + 0x2_0000, 0x2_0000);
+        assert_eq!(a, BTreeMap::from([(r, (0x4_0000, "reserve"))]));
+        let mut total = vec![0u64; 2 * (STAT_PAGES as usize + 1)];
+        total[2 * (1 << 16 | 3)] = 9;
+        let other_tests = |l: &&str| l.split('\t').nth(3) != Some("7");
+        assert_eq!(
+            table(&u, &total, &a).split_inclusive('\n').filter(other_tests).nth(1),
+            Some(row(r, 0x4_0000, "reserve", "1", "sparse", [9, 0, 0, 0]).as_str())
+        );
+    }
+
+    #[test]
+    fn a_release_takes_every_allocation_inside_it_and_the_address_takes_a_new_route() {
+        let u = Uma::for_runtime_windows(16 << 20, 512 << 20, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let r = u.base() + WINDOW;
+        let mut a = BTreeMap::from([(r, (0x4_0000, "reserve")), (r + 0x1_0000, (0x1_0000, "commit")), (r + 0x10_0000, (0x1_0000, "other"))]);
+        release(&mut a, r + 0x8_0000);
+        assert_eq!(a.len(), 3, "no allocation there");
+        release(&mut a, r);
+        assert_eq!(a, BTreeMap::from([(r + 0x10_0000, (0x1_0000, "other"))]));
+        hold(&mut a, "reused", r + 0x1_0000, 0x1_0000);
+        let mut total = vec![0u64; 2 * (STAT_PAGES as usize + 1)];
+        total[2 * (1 << 16 | 1) + 1] = 5;
+        let other_tests = |l: &&str| l.split('\t').nth(3) != Some("7");
+        assert_eq!(
+            table(&u, &total, &a).split_inclusive('\n').filter(other_tests).nth(1),
+            Some(row(r + 0x1_0000, 0x1_0000, "reused", "1", "sparse", [0, 5, 0, 0]).as_str())
         );
     }
 

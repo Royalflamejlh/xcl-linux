@@ -1557,4 +1557,20 @@ mod tests {
         let err_sz = super::check_dxil_size(super::MAX_DXIL_BYTES + 1).unwrap_err();
         assert!(err_sz.contains("per-lane DXIL too large"), "unexpected error: {err_sz}");
     }
+
+    #[test]
+    fn a_per_lane_store_notes_its_program_among_the_writers() {
+        let e = |n: &str, enc: &str, f: &[(&str, u64)]| crate::gpu::rdna2::encode(n, enc, f, None).unwrap();
+        let mut code = Vec::new();
+        code.extend(e("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 5), ("SADDR", 0x7D), ("OFFSET", 0)]));
+        code.extend(e("S_ENDPGM", "ENC_SOPP", &[]));
+        let o = super::KernelOptions { wave64: false, split: false, mem_windows: 2 | super::super::HEAP_WINDOWS | super::super::MEM_STATS, sampler_base: 0 };
+        let k = super::compute_with(&code, &compute_cs(), o).unwrap();
+        if dxc::location().is_err() {
+            return runner::skip_test("no DXC");
+        }
+        let text = crate::gpu::dxil::validate::disassemble(&k.dxil).unwrap();
+        let id = format!("i32 {})", crate::gpu::dxil::lower_window::program_id(&code) as i32);
+        assert!(text.lines().any(|l| l.contains("@dx.op.atomicBinOp") && l.contains(&id)), "no exchange of {id} in:\n{text}");
+    }
 }

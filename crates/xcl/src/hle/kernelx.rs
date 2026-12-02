@@ -1271,7 +1271,7 @@ unsafe fn source_part_going<R>(part: Option<(usize, usize)>, release: bool, os: 
 pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32) -> BOOL {
     let _cost = super::api_cost::time(super::api_cost::Call::Memory);
     if t & mem::MEM_RELEASE != 0 {
-        crate::hle::d3d12x::shader_mem::freed(addr as usize);
+        keep_last_error(|| crate::hle::d3d12x::shader_mem::freed(addr as usize));
     }
     if let Some(ok) = placeholders::free(addr, size, t) {
         if ok != 0 {
@@ -1553,7 +1553,7 @@ pub unsafe extern "system" fn XMemFreeDefault(p: *mut c_void, attrs: u64) {
     if p.is_null() {
         return;
     }
-    crate::hle::d3d12x::shader_mem::freed(p as usize);
+    keep_last_error(|| crate::hle::d3d12x::shader_mem::freed(p as usize));
     if XAllocAttrs::decode(attrs).memory_type == 0 {
         aligned_heap_free(p);
     } else if !crate::hle::d3d12x::sparse::free(p as usize) && !crate::gpu::uma::get().is_some_and(|u| u.free(p as usize)) {
