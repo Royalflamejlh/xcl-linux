@@ -4395,7 +4395,10 @@ unsafe fn trace_draw_kinds(this: *mut c_void, pso: usize, indirect: bool) {
     }
     let Some((vs, ps)) = super::real::pso_shaders(pso) else { return };
     let rt = super::present::rt0_resource(this as usize).unwrap_or(0);
-    let desc = |r: usize| ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map(|x| { let d = x.GetDesc(); (d.Width, d.Height, d.Format.0, d.SampleDesc.Count) });
+    let desc = |r: usize| ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map(|x| {
+        let d = x.GetDesc();
+        (d.Width, d.Height, super::real::console_format_of(r, d.Format.0 as u32) as i32, d.SampleDesc.Count)
+    });
     // `XCL_TRACE_FORMATS=26,29` (DXGI format numbers): only draws into targets of those formats –
     // the first 160 kinds of a busy frame are its first passes, and the ones looked for (a
     // lighting target's) never got a line
