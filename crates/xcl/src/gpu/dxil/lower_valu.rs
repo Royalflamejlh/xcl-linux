@@ -982,7 +982,17 @@ impl Lw {
                 let y = self.imax(y, lo);
                 let y = self.imin(y, hi);
                 let y = self.shlc(y, 8);
-                self.or(x, y)
+                let h = self.or(x, y);
+                if m.opsel >> 3 & 1 == 1 {
+                    let l = self.andc(cur, 0xFFFF);
+                    let hh = self.shlc(h, 16);
+                    self.or(l, hh)
+                } else if d.variant == Variant::Sdwa {
+                    h
+                } else {
+                    let hi = self.andc(cur, 0xFFFF_0000);
+                    self.or(hi, h)
+                }
             }
             "v_cvt_pk_u8_f32" => {
                 let x = fs!(0);
