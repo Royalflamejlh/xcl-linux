@@ -666,7 +666,9 @@ fn gpu_owned_layout(desc: &[u8; 0x38], pc: &D3D12_RESOURCE_DESC) -> Result<xg::T
     if u(0x24) != 1 || pc.SampleDesc.Count != 1 {
         return Err("a multisampled texture".into());
     }
-    if u(0x20) != pc.Format.0 as u32 {
+    let pc_format = pc.Format.0 as u32;
+    let srgb_family = super::device_x::srgb_uav_format(desc).and_then(super::device_x::srgb_typeless_family);
+    if u(0x20) != pc_format && srgb_family != Some(pc_format) {
         return Err("a console format promoted on the PC".into());
     }
     if u(0) != pc.Dimension.0 as u32 || u64::from_le_bytes(desc[0x10..0x18].try_into().unwrap()) != pc.Width || u(0x18) != pc.Height {
@@ -5739,6 +5741,15 @@ pub(super) mod tests {
         let uav = with_flags(desc, 4);
         let tex = gpu_owned_layout(&uav, &pc(&uav)).expect("single-plane UAV layout");
         assert_eq!(subresource_count(&tex), 6);
+
+        let srgb = with_flags(console_desc(3, 64, 64, 2, 3, 29, 0x105), 4);
+        let typeless = D3D12_RESOURCE_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(27),
+            ..pc(&uav)
+        };
+        let tex = gpu_owned_layout(&srgb, &typeless).expect("a typeless sRGB UAV has the same texel layout");
+        assert_eq!(subresource_count(&tex), 6);
+        assert!(gpu_owned_layout(&uav, &typeless).is_err());
 
         let rt = with_flags(console_desc(3, 128, 128, 1, 1, 28, 0x105), 1);
         let tex = gpu_owned_layout(&rt, &pc(&rt)).expect("render target with non-texel CMASK metadata");
