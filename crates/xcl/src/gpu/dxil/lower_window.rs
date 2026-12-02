@@ -166,8 +166,9 @@ impl Lw {
         let w1 = self.sub(one, base);
         let valid = self.cmpc(Pred::ULt, w1, self.mems.len() as u32);
         let slot = self.addc(w1, heap_base);
-        let zero_slot = self.c(heap_base);
-        let safe = self.sel(valid, slot, zero_slot);
+        // (outside the windows: the null view, as the flat reads take it, never window 0)
+        let null = self.c(crate::gpu::recomp::MEM_NULL_LOAD);
+        let safe = self.sel(valid, slot, null);
         self.s.m.set_block(block);
         self.s.m.set_insert_before_term(prev);
         self.high_one_slot = Some((valid, safe));

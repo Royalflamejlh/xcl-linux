@@ -2022,6 +2022,51 @@ mod tests {
             .count()
     }
 
+    /// The `FlatRead` carry rewrite: with the address's high dword a zero-extended carry, the
+    /// read's bounds test becomes `carry ? valid1 : true` and its slot `carry ? slot1 : window 0`,
+    /// and the read's own select of the null view (`MEM_NULL_LOAD`, #3486) stays on top of them.
+    #[test]
+    fn the_flat_read_carry_rewrite_keeps_the_null_select() {
+        use crate::gpu::recomp::{MEM_HEAP_BASE, MEM_NULL_LOAD};
+        let mut m = Module::new();
+        m.define_entry("main");
+        let b = m.entry_block();
+        m.set_block(b);
+        let (i32t, void) = (m.i32(), m.void());
+        let lane_ty = m.func_ty(i32t, &[]);
+        let lane_fn = m.declare("dx.op.waveGetLaneIndex", lane_ty, FnAttrs::ReadNone);
+        let sink_ty = m.func_ty(void, &[i32t, i32t]);
+        let sink_fn = m.declare("dx.op.storeOutput.i32", sink_ty, FnAttrs::NoUnwind);
+        let (lane, base, null) = (m.call(lane_fn, &[]), m.i32c(MEM_HEAP_BASE), m.i32c(MEM_NULL_LOAD));
+        // the slot of high dword one, made before the reads as `high_one_slot` makes it in the
+        // entry block
+        let windows = m.i32c(4);
+        let w1 = m.bin(BinOp::Add, lane, base);
+        let valid1 = m.cmp(Pred::ULt, lane, windows);
+        let slot1 = m.select(valid1, w1, null);
+        // an address whose high dword is the carry of its low add
+        let k = m.i32c(0xffff_fff0);
+        let lo = m.bin(BinOp::Add, lane, k);
+        let carry = m.cmp(Pred::ULt, lo, lane);
+        let hi = m.cast(CastOp::ZExt, carry, i32t);
+        // the read as `with_mem_i32s` makes it: the window (the high dword's distance from the UMA
+        // base, not a constant here), bounds test, slot, and the null select over them
+        let uma = m.call(lane_fn, &[]);
+        let w = m.bin(BinOp::Sub, hi, uma);
+        let test = m.cmp(Pred::ULt, w, windows);
+        let slot = m.bin(BinOp::Add, w, base);
+        let read_at = m.select(test, slot, null);
+        m.call(sink_fn, &[read_at, lo]);
+        m.ret();
+        let (Value::Inst(t), Value::Inst(s)) = (test, slot) else { panic!("instructions") };
+        m.flat_reads.push(super::super::FlatRead { hi, test: t, slot: s, valid1, slot1 });
+        m.optimize();
+        assert!(matches!(m.insts[t as usize].op, Op::Select(c, v, _) if c == carry && v == valid1), "the bounds test is carry ? valid1 : true");
+        assert!(matches!(m.insts[s as usize].op, Op::Select(c, v, w) if c == carry && v == slot1 && w == base), "the slot is carry ? slot1 : window 0");
+        let Value::Inst(r) = read_at else { panic!("an instruction") };
+        assert!(matches!(m.insts[r as usize].op, Op::Select(c, v, f) if c == test && v == slot && f == null), "the read still selects the null view when its test fails");
+    }
+
     #[test]
     fn cse_scope_restores_the_previous_bucket_head() {
         let mut m = Module::new();

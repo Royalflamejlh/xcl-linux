@@ -1679,6 +1679,9 @@ fn raw_loads_in_root_windows_are_branchless() {
     if let (Ok(heap), Ok(flat)) = (super::validate::disassemble(&heap_dxil), super::validate::disassemble(&flat_dxil)) {
         let branches = |s: &str| s.lines().filter(|line| line.trim_start().starts_with("br i1 ")).count();
         assert!(branches(&flat) < branches(&heap), "flat heap reads must remove guarded-read branches: guarded {}, flat {}", branches(&heap), branches(&flat));
+        // a flat read outside the windows or under a false guard takes the null view, not window 0
+        let null = format!(", i32 {}", crate::gpu::recomp::MEM_NULL_LOAD);
+        assert!(flat.lines().any(|l| l.contains("select i1") && l.contains(&null)), "flat heap reads must select the null-load view (descriptor {}):\n{flat}", crate::gpu::recomp::MEM_NULL_LOAD);
     }
 
     let writes = prog(&[
@@ -1709,6 +1712,22 @@ fn raw_loads_in_root_windows_are_branchless() {
         let body = dis.split("define void @main()").nth(1).and_then(|s| s.split("\n}\n").next()).expect("main body");
         assert!(body.contains("switch i32"), "pixel shader multi-window loads must keep switch:\n{dis}");
     }
+
+    // the scalar flat read (`scalar_flat_read`) alone: outside the windows it takes the null view too
+    let scalar = prog(&[("S_BUFFER_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 6), ("OFFSET", 0x10), ("SOFFSET", 125)], None)]);
+    let sflat = translate(&scalar, KernelOptions {
+        wave64: false,
+        split: false,
+        mem_windows: 4 | crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT,
+        sampler_base: 0,
+    }).expect("scalar flat heap read translates");
+    super::validate::validate(&sflat).expect("scalar flat heap read validates");
+    if crate::gpu::recomp::dxc::location().is_err() {
+        return crate::gpu::recomp::runner::skip_test("no DXC");
+    }
+    let sdis = super::validate::disassemble(&sflat).unwrap();
+    let null = format!(", i32 {}", crate::gpu::recomp::MEM_NULL_LOAD);
+    assert!(sdis.lines().any(|l| l.contains("select i1") && l.contains(&null)), "scalar flat heap reads must select the null-load view (descriptor {}):\n{sdis}", crate::gpu::recomp::MEM_NULL_LOAD);
 }
 
 #[test]
