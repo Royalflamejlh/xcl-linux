@@ -1409,6 +1409,9 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
     if let Some(n) = span.filter(|_| ok != 0) {
         crate::hle::d3d12x::sparse::invalidate_source_range(addr as usize, n);
     }
+    if ok != 0 && t & mem::MEM_RELEASE != 0 {
+        keep_last_error(|| crate::hle::d3d12x::shader_mem::freed(addr as usize));
+    }
     ok
 }
 
@@ -1440,15 +1443,6 @@ unsafe fn whole_len(a: usize) -> Option<usize> {
         }
         end = mbi.BaseAddress as usize + mbi.RegionSize;
     }
-}
-
-unsafe fn virtual_free(addr: *mut c_void, size: usize, t: u32) -> BOOL {
-    let _cost = super::api_cost::time(super::api_cost::Call::Memory);
-    let ok = virtual_free(addr, size, t);
-    if ok != 0 && t & mem::MEM_RELEASE != 0 {
-        keep_last_error(|| crate::hle::d3d12x::shader_mem::freed(addr as usize));
-    }
-    ok
 }
 
 unsafe fn virtual_free(addr: *mut c_void, size: usize, t: u32) -> BOOL {
