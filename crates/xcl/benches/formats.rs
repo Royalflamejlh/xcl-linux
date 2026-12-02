@@ -171,6 +171,48 @@ fn pe_benches(c: &mut Criterion) {
     group.finish();
 }
 
+/// The texture upload's CPU path: a 2D level detiled block row by block row in 64 KiB reads
+/// (`texture_upload::fill`, `Work::Blocks`), into rows 256-byte pitched.
+fn tiling_benches(c: &mut Criterion) {
+    use xcl::gpu::texture::CONSOLE_PIPES;
+    use xcl::gpu::tiling::{Chain, Layout, Rect};
+    let mut group = c.benchmark_group("detile_blocks");
+    // (name, mode, element log2, side, width, height)
+    for (name, mode, e, side, w, h) in [
+        ("r8_64kb_s", 9u32, 0u32, 1u32, 2048u32, 2048u32),
+        ("r16_64kb_s", 9, 1, 1, 2048, 1024),
+        ("rgba8_64kb_r_x", 27, 2, 1, 1024, 1024),
+        ("rgba8_4kb_s", 5, 2, 1, 1024, 1024),
+        ("bc1_64kb_s_x", 25, 3, 4, 2048, 2048),
+        ("bc7_64kb_d", 10, 4, 4, 2048, 1024),
+    ] {
+        let c = Chain::new(Layout::new(mode, e, CONSOLE_PIPES).unwrap(), w, h, side, 1);
+        let l = c.levels[0];
+        let mem: Vec<u8> = (0..c.slice_bytes).map(|i| (i * 131 % 251) as u8).collect();
+        let r = Rect { x0: 0, y0: 0, x1: l.width, y1: l.height };
+        let pitch = (l.width << e).next_multiple_of(256);
+        let mut out = vec![0u8; pitch * l.height];
+        let (rows, columns) = c.blocks_of(0, r);
+        let n = ((64 << 10) / c.layout.block_bytes).max(1);
+        group.throughput(Throughput::Bytes(((l.width * l.height) as u64) << e));
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                for by in rows.clone() {
+                    for bx in columns.clone().step_by(n) {
+                        let bx = bx..(bx + n).min(columns.end);
+                        let from = c.block_at(0, bx.start, by);
+                        let src = &mem[from..from + bx.len() * c.layout.block_bytes];
+                        // SAFETY: `out` holds the level's rows `pitch` apart
+                        unsafe { c.detile_blocks(black_box(src), 0, 0, by, bx, r, out.as_mut_ptr(), pitch) };
+                    }
+                }
+                black_box(&out);
+            })
+        });
+    }
+    group.finish();
+}
+
 fn main() {
     support::run(&[
         rdna2_benches,
@@ -178,5 +220,6 @@ fn main() {
         manifest_and_config_benches,
         pack_benches,
         pe_benches,
+        tiling_benches,
     ]);
 }

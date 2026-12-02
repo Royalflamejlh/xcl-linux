@@ -515,6 +515,11 @@ pub(super) fn mem_map_rows(rows: &mut Vec<super::mem_map::Row>) {
     }
 }
 
+/// The device the UMA windows were opened on (`uma_window_va` is its address), 0: none.
+pub(super) fn uma_device() -> usize {
+    UMA_DXGI_BYTES.lock().map_or(0, |g| g.0)
+}
+
 fn uma_heap_for(k: usize, offset: usize, len: usize) -> Option<(usize, usize)> {
     let g = UMA_HEAPS.lock().unwrap();
     let segs = g.get(k)?;

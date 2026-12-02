@@ -251,6 +251,13 @@ impl Layout {
         block * self.block_bytes + (xor as usize ^ self.base_xor)
     }
 
+    /// GF(2) in-block offset tables (`ox`, `oy`, `hx`, `hy`) and slice-fixed XOR (`oz ^ hz ^ base_xor`)
+    /// matching [`offset_z`](Self::offset_z), for GPU compute detiling.
+    pub fn gpu_detile_tables(&self, slice: usize) -> (&'static [u32], &'static [u32], &'static [u32], &'static [u32], u32) {
+        let z = self.oz[slice % self.block_d] ^ self.hz[(slice / self.block_d) % self.hz.len()];
+        (&self.ox[..self.block_w], &self.oy[..self.block_h], self.hx, self.hy, z ^ self.base_xor as u32)
+    }
+
     /// Effective horizontal contiguous run width in elements, respecting any `base_xor` low bits.
     #[inline]
     fn effective_run(&self) -> usize {

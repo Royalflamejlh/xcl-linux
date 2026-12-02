@@ -33,6 +33,7 @@ mod fence_x;
 pub mod file_reads;
 pub mod frame;
 pub(crate) mod gfx_records;
+mod gpu_detile;
 mod gpu_profile;
 mod gpu_times;
 pub mod guard;

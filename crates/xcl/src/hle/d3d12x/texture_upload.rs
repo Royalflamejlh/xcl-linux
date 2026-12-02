@@ -448,7 +448,22 @@ pub(super) unsafe fn read<R>(pages: Option<&PageMap>, at: usize, len: usize, f: 
 // the plan of an upload
 // ---------------------------------------------------------------------------------------
 
-/// Part of one subresource in an upload buffer.
+/// GPU compute detiling metadata for a piece whose linear rows are written into `job.detile_buf`
+/// by a compute dispatch (`gpu_detile`), reading either packed raw blocks from `job.buf` or
+/// straight from a committed UMA window (`direct.is_some()`).
+struct GpuPiece {
+    /// byte offset of packed raw tiled blocks in `job.buf` (UPLOAD heap)
+    raw_at: u64,
+    bx0: usize,
+    by0: usize,
+    cols: usize,
+    /// the GPU reads the blocks in the title's memory (`dispatch.src_va`): nothing to copy, and
+    /// `span` bytes from `first` of it whose pages are no longer known
+    direct: Option<(usize, usize)>,
+    dispatch: super::gpu_detile::Dispatch,
+}
+
+/// Part of one subresource in an upload buffer (or `job.detile_buf` when `gpu.is_some()`).
 struct Piece {
     item: usize,
     sub: u32,
@@ -458,10 +473,11 @@ struct Piece {
     rect: Rect,
     /// where it goes in the subresource, in texels
     to: (u32, u32),
-    /// where it lies in the upload buffer
+    /// where it lies in the upload buffer (or in `job.detile_buf` when `gpu.is_some()`)
     at: u64,
     footprint: D3D12_SUBRESOURCE_FOOTPRINT,
     compressed: Option<CompressedMip>,
+    gpu: Option<GpuPiece>,
 }
 
 struct CompressedMip {
@@ -516,6 +532,7 @@ unsafe fn plan_compressed(
                 compressed: Some(CompressedMip {
                     bytes, row_bytes: row_bytes as usize, source_hashes: std::mem::take(&mut hashes),
                 }),
+                gpu: None,
             });
             *at += u64::from(fp.Footprint.RowPitch) * u64::from(rows);
         }
@@ -572,6 +589,7 @@ unsafe fn plan_item(dev: &ID3D12Device, k: usize, it: &Item, at: &mut u64, out: 
             at: *at,
             footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: w as u32 * s.side, Height: h as u32 * s.side, Depth: depth as u32, RowPitch: pitch as u32 },
             compressed: None,
+            gpu: None,
         });
         *at += (pitch * h * depth) as u64;
     };
@@ -619,8 +637,10 @@ unsafe fn plan_item(dev: &ID3D12Device, k: usize, it: &Item, at: &mut u64, out: 
 
 /// What a worker does at a time.
 enum Work {
-    /// blocks of one row of them
+    /// blocks of one row of them (CPU detile)
     Blocks { piece: usize, by: usize, bx: std::ops::Range<usize> },
+    /// raw tiled blocks copied sequentially into the upload buffer for GPU compute detiling
+    RawBlocks { piece: usize, by: usize, bx: std::ops::Range<usize> },
     /// the levels in a slice's mip tail: one block
     Tail { pieces: std::ops::Range<usize> },
     /// rows of a linear level (of the piece)
@@ -642,12 +662,21 @@ fn work_of(items: &[Item], pieces: &[Piece]) -> Vec<Work> {
         let Some(s) = items[p.item].tex.texels() else { break };
         let (c, l) = (&s.chain, &s.chain.levels[p.level]);
         let same = |n: usize, f: &dyn Fn(&Piece) -> bool| pieces[n..].iter().take_while(|q| q.item == p.item && q.slice == p.slice && f(q)).count();
-        if s.depth > 0 {
+        if p.gpu.as_ref().is_some_and(|g| g.direct.is_some()) {
+            k += 1;
+        } else if p.gpu.is_some() {
+            let (rows, columns) = c.blocks_of(p.level, p.rect);
+            let n = (READ / c.layout.block_bytes).max(1);
+            for by in rows {
+                out.extend(columns.clone().step_by(n).map(|bx| Work::RawBlocks { piece: k, by, bx: bx..(bx + n).min(columns.end) }));
+            }
+            k += 1;
+        } else if s.depth > 0 {
             let n = same(k, &|_| true);
             out.push(Work::Volume { pieces: k..k + n });
             k += n;
         } else if l.tail.is_some() {
-            let n = same(k, &|q| c.levels[q.level].tail.is_some());
+            let n = same(k, &|q| c.levels[q.level].tail.is_some() && q.gpu.is_none());
             out.push(Work::Tail { pieces: k..k + n });
             k += n;
         } else if is_linear(c, p.level) {
@@ -690,6 +719,19 @@ impl Hashes<'_> {
             if let Some(slot) = self.pages.get((p - first) / PAGE).filter(|_| a < z) {
                 let whole = a >= from && z <= from + b.len();
                 slot.store(if whole { content_hash(&b[a - from..z - from]) } else { 0 }, Ordering::Relaxed);
+            }
+            p += PAGE;
+        }
+    }
+
+    /// The bytes `from..from + len` go up without the CPU reading them: their pages are not known
+    /// (0), so their next write goes up.
+    fn forget(&self, from: usize, len: usize) {
+        let first = self.src / PAGE * PAGE;
+        let mut p = from / PAGE * PAGE;
+        while p < from + len {
+            if let Some(slot) = self.pages.get(p.wrapping_sub(first) / PAGE).filter(|_| p + PAGE > self.src && p < self.end) {
+                slot.store(0, Ordering::Relaxed);
             }
             p += PAGE;
         }
@@ -759,6 +801,18 @@ unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], ptr: *mut u8, bytes: u64
                         c.detile_blocks(b, p.level, p.slice, *by, bx.clone(), p.rect, to.0.add(p.at as usize), p.footprint.RowPitch as usize);
                     });
                 }
+                Work::RawBlocks { piece, by, bx } => {
+                    let p = &pieces[*piece];
+                    let g = p.gpu.as_ref().unwrap();
+                    let (it, c) = (&items[p.item], &items[p.item].tex.texels().unwrap().chain);
+                    let blk = c.layout.block_bytes;
+                    let from = it.src + p.slice * c.slice_bytes + c.block_at(p.level, bx.start, *by);
+                    let dst_off = g.raw_at as usize + ((*by - g.by0) * g.cols + (bx.start - g.bx0)) * blk;
+                    read(it.pages.as_deref(), from, bx.len() * blk, |b| {
+                        note(p.item, from, b);
+                        std::ptr::copy_nonoverlapping(b.as_ptr(), to.0.add(dst_off), b.len());
+                    });
+                }
                 Work::Tail { pieces: range } => {
                     let first = &pieces[range.start];
                     let (it, c) = (&items[first.item], &items[first.item].tex.texels().unwrap().chain);
@@ -802,10 +856,19 @@ unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], ptr: *mut u8, bytes: u64
             }
         }
     };
-    if bytes >= SHARE_FROM {
-        super::worker_pool::run(work.len(), &one);
-    } else {
-        (0..work.len()).for_each(one);
+    if !work.is_empty() {
+        if bytes >= SHARE_FROM {
+            super::worker_pool::run(work.len(), &one);
+        } else {
+            (0..work.len()).for_each(one);
+        }
+    }
+    // (after the workers: a page that pieces read on the CPU share is forgotten too)
+    for p in pieces {
+        if let (Some((first, span)), Some((pages, _))) = (p.gpu.as_ref().and_then(|g| g.direct), &hashes[p.item]) {
+            let it = &items[p.item];
+            Hashes { src: it.src, end: it.src + it.tex.size() as usize, pages }.forget(first, span);
+        }
     }
 }
 
@@ -825,11 +888,25 @@ fn transition(r: &ID3D12Resource, sub: u32, from: D3D12_RESOURCE_STATES, to: D3D
     }
 }
 
-/// Record the copies of `pieces` from `buf`, and the transitions of the subresources they touch
-/// (of no others: a title's work may be reading those).
-unsafe fn record(list: &ID3D12GraphicsCommandList, items: &[Item], pieces: &[Piece], buf: &ID3D12Resource) {
+/// Record the copies of `pieces` from `buf` (and `detile_buf` for GPU-detiled pieces), any
+/// compute detile dispatches beforehand, and the transitions of the subresources they touch (of
+/// no others: a title's work may be reading those).
+unsafe fn record(
+    list: &ID3D12GraphicsCommandList,
+    items: &[Item],
+    pieces: &[Piece],
+    buf: &ID3D12Resource,
+    detile: Option<(&super::gpu_detile::GpuDetile, &ID3D12Resource)>,
+) {
     const COPY: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
+    let dispatches: Vec<super::gpu_detile::Dispatch> = pieces.iter().filter_map(|p| p.gpu.as_ref().map(|g| g.dispatch)).collect();
     let (mut there, mut back) = (Vec::new(), Vec::new());
+    if let Some((detiler, detile_buf)) = detile.filter(|_| !dispatches.is_empty()) {
+        list.ResourceBarrier(&[transition(detile_buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        detiler.record(list, buf.GetGPUVirtualAddress(), detile_buf.GetGPUVirtualAddress(), &dispatches);
+        there.push(transition(detile_buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        back.push(transition(detile_buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON));
+    }
     for of_item in pieces.chunk_by(|a, b| a.item == b.item) {
         let it = &items[of_item[0].item];
         let mut subs: Vec<u32> = of_item.iter().map(|p| p.sub).collect();
@@ -856,8 +933,9 @@ unsafe fn record(list: &ID3D12GraphicsCommandList, items: &[Item], pieces: &[Pie
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: p.sub },
         };
+        let src_res = if p.gpu.is_some() { detile.expect("detile scratch buffer").1 } else { buf };
         let placed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: p.at, Footprint: p.footprint };
-        let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(buf), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed } };
+        let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(src_res), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed } };
         list.CopyTextureRegion(&dst, p.to.0, p.to.1, 0, &src, None);
     }
     if !back.is_empty() {
@@ -877,6 +955,9 @@ pub(super) struct Job {
     buf: ID3D12Resource,
     ptr: *mut u8,
     pub bytes: u64,
+    /// optional DEFAULT-heap UAV scratch buffer for GPU compute detiling (`gpu_detile`)
+    detile_buf: Option<ID3D12Resource>,
+    detile_bytes: u64,
 }
 
 // D3D12 objects are free-threaded; the mapped pointer is only used by the holder of the job
@@ -908,6 +989,41 @@ fn capacity(bytes: u64) -> Option<u64> {
 }
 
 const FREE_BYTES: u64 = 512 << 20;
+const DETILE_FREE_BYTES: u64 = 64 << 20;
+
+/// Ensure `job` has a DEFAULT-heap UAV scratch buffer of at least `detile_bytes`.
+unsafe fn ensure_detile_buf(dev: &ID3D12Device, job: &mut Job, detile_bytes: u64) -> Result<(), String> {
+    if detile_bytes == 0 || (job.detile_buf.is_some() && job.detile_bytes >= detile_bytes) {
+        return Ok(());
+    }
+    let e = |x: windows::core::Error| format!("texture detile scratch: {x}");
+    let cap = capacity(detile_bytes).ok_or("texture detile scratch size overflow")?;
+    let mut buf: Option<ID3D12Resource> = None;
+    dev.CreateCommittedResource(
+        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        D3D12_HEAP_FLAG_NONE,
+        &D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: cap,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        },
+        D3D12_RESOURCE_STATE_COMMON,
+        None,
+        &mut buf,
+    )
+    .map_err(e)?;
+    let buf = buf.ok_or("texture detile scratch buffer")?;
+    let _ = buf.SetName(windows::core::w!("xcl texture detile scratch"));
+    job.detile_buf = Some(buf);
+    job.detile_bytes = cap;
+    Ok(())
+}
 
 /// A job whose buffer takes `bytes` bytes.
 unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
@@ -947,7 +1063,7 @@ unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
     let buf = buf.ok_or("texture upload buffer")?;
     let mut p: *mut c_void = std::ptr::null_mut();
     buf.Map(0, None, Some(&mut p)).map_err(e)?;
-    Ok(Job { dev: key, alloc, list, buf, ptr: p as *mut u8, bytes: cap })
+    Ok(Job { dev: key, alloc, list, buf, ptr: p as *mut u8, bytes: cap, detile_buf: None, detile_bytes: 0 })
 }
 
 /// The GPU is done with `job`.
@@ -959,11 +1075,98 @@ pub(super) fn give_back(job: Job) {
         let Some(i) = g.iter().enumerate().max_by_key(|(_, j)| j.bytes).map(|(i, _)| i) else { break };
         g.swap_remove(i);
     }
+    while g.iter().map(|j| j.detile_bytes).sum::<u64>() > DETILE_FREE_BYTES {
+        let Some(j) = g.iter_mut().filter(|j| j.detile_bytes > 0).max_by_key(|j| j.detile_bytes) else { break };
+        j.detile_buf = None;
+        j.detile_bytes = 0;
+    }
 }
 
-/// Upload `items` on `queue` (a DIRECT one): the ones that could not be (with why), and the job to
-/// give back once `queue` is past here (None: nothing was submitted).
-pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[Item]) -> Result<(Vec<(usize, String)>, Option<Job>, u64), String> {
+struct GpuPlan {
+    tables: Vec<u32>,
+    upload_bytes: u64,
+    detile_bytes: u64,
+    /// per-piece `(at, gpu)` overriding `Piece::at` and `Piece::gpu`
+    layout: Vec<(u64, Option<GpuPiece>)>,
+}
+
+/// Plan GPU compute detiling for eligible pieces in `pieces` without mutating `pieces`.
+/// Returns `None` if no piece is eligible.
+fn plan_gpu_detile(items: &[Item], pieces: &[Piece], min_bytes: u64, direct: &dyn Fn(usize, usize) -> Option<u64>) -> Option<GpuPlan> {
+    let mut tables = super::gpu_detile::TablePack::default();
+    let mut flags = Vec::with_capacity(pieces.len());
+    let mut any = false;
+    for p in pieces {
+        let s = items[p.item].tex.texels()?;
+        let linear_bytes = p.footprint.RowPitch as u64 * (p.rect.y1 - p.rect.y0) as u64 * p.footprint.Depth as u64;
+        if s.depth == 0 && p.compressed.is_none() {
+            let (it, c) = (&items[p.item], &s.chain);
+            let (rows, cols) = c.blocks_of(p.level, p.rect);
+            let raw_bytes = rows.len() as u64 * cols.len() as u64 * c.layout.block_bytes as u64;
+            // (in the title's memory: the blocks of `rows` from the first one, `pitch` to a row)
+            let pitch = c.levels[p.level].pitch.div_ceil(c.layout.block_w).max(1);
+            let first = it.src + p.slice * c.slice_bytes + c.block_at(p.level, cols.start, rows.start);
+            let span = (rows.len().saturating_sub(1) * pitch + cols.len()) * c.layout.block_bytes;
+            let va = if it.pages.is_none() && super::gpu_detile::eligible(c, p.level, p.rect, span as u64, linear_bytes, 0, true) { direct(first, span) } else { None };
+            if va.is_some() || super::gpu_detile::eligible(c, p.level, p.rect, raw_bytes, linear_bytes, min_bytes, false) {
+                let (ox, oy, hx, hy, _) = c.layout.gpu_detile_tables(p.slice);
+                tables.add(ox, oy, hx, hy);
+                flags.push(Some((rows.start, cols.start, cols.len(), raw_bytes, va.map(|va| (va, first, span, pitch)))));
+                any = true;
+                continue;
+            }
+        }
+        flags.push(None);
+    }
+    if !any {
+        return None;
+    }
+    let mut upload_at = tables.bytes().next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
+    let mut detile_at = 0u64;
+    let mut layout = Vec::with_capacity(pieces.len());
+    for (p, flag) in pieces.iter().zip(flags) {
+        let linear_bytes = p.footprint.RowPitch as u64 * (p.rect.y1 - p.rect.y0) as u64 * p.footprint.Depth as u64;
+        if let Some((by0, bx0, cols, _, Some((va, first, span, pitch)))) = flag {
+            let c = &items[p.item].tex.texels().unwrap().chain;
+            detile_at = detile_at.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
+            let dst_at = detile_at;
+            detile_at = detile_at.checked_add(linear_bytes)?;
+            let mut dispatch = super::gpu_detile::Dispatch::new(c, p.level, p.slice, p.rect, bx0, by0, pitch, 0, dst_at, p.footprint.RowPitch, linear_bytes, &mut tables);
+            dispatch.src_va = va;
+            layout.push((dst_at, Some(GpuPiece { raw_at: 0, bx0, by0, cols, direct: Some((first, span)), dispatch })));
+        } else if let Some((by0, bx0, cols, raw_bytes, None)) = flag {
+            let c = &items[p.item].tex.texels().unwrap().chain;
+            upload_at = upload_at.next_multiple_of(256);
+            let raw_at = upload_at;
+            upload_at = upload_at.checked_add(raw_bytes)?;
+            detile_at = detile_at.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
+            let dst_at = detile_at;
+            detile_at = detile_at.checked_add(linear_bytes)?;
+            let dispatch = super::gpu_detile::Dispatch::new(c, p.level, p.slice, p.rect, bx0, by0, cols, raw_at, dst_at, p.footprint.RowPitch, linear_bytes, &mut tables);
+            layout.push((dst_at, Some(GpuPiece { raw_at, bx0, by0, cols, direct: None, dispatch })));
+        } else {
+            upload_at = upload_at.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
+            let at = upload_at;
+            upload_at = upload_at.checked_add(linear_bytes)?;
+            layout.push((at, None));
+        }
+    }
+    Some(GpuPlan { tables: tables.words().to_vec(), upload_bytes: upload_at, detile_bytes: detile_at, layout })
+}
+
+struct Staged {
+    pieces: Vec<Piece>,
+    job: Job,
+    bytes: u64,
+    detiler: Option<Arc<super::gpu_detile::GpuDetile>>,
+}
+
+unsafe fn stage_with_gpu_detile(
+    dev: &ID3D12Device,
+    items: &[Item],
+    gpu_min_bytes: Option<u64>,
+    direct: &dyn Fn(usize, usize) -> Option<u64>,
+) -> Result<(Vec<(usize, String)>, Option<Staged>), String> {
     let (mut failed, mut pieces, mut bytes) = (Vec::new(), Vec::new(), 0u64);
     for (k, it) in items.iter().enumerate() {
         let (n, at) = (pieces.len(), bytes);
@@ -974,15 +1177,40 @@ pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, item
         }
     }
     if pieces.is_empty() {
-        return Ok((failed, None, 0));
+        return Ok((failed, None));
+    }
+    if let Some(min_bytes) = gpu_min_bytes {
+        if let Some(plan) = plan_gpu_detile(items, &pieces, min_bytes, direct) {
+            if let Some(detiler) = super::gpu_detile::of(dev) {
+                if let Ok(mut job) = take(dev, plan.upload_bytes) {
+                    if ensure_detile_buf(dev, &mut job, plan.detile_bytes).is_ok() {
+                        for (p, (at, gpu)) in pieces.iter_mut().zip(plan.layout) {
+                            p.at = at;
+                            p.gpu = gpu;
+                        }
+                        let tbytes = std::slice::from_raw_parts(plan.tables.as_ptr() as *const u8, plan.tables.len() * 4);
+                        std::ptr::copy_nonoverlapping(tbytes.as_ptr(), job.ptr, tbytes.len());
+                        fill(items, &pieces, job.ptr, plan.upload_bytes);
+                        return Ok((failed, Some(Staged { pieces, job, bytes: plan.upload_bytes, detiler: Some(detiler) })));
+                    }
+                    give_back(job);
+                }
+            }
+        }
     }
     let job = take(dev, bytes)?;
     fill(items, &pieces, job.ptr, bytes);
+    Ok((failed, Some(Staged { pieces, job, bytes, detiler: None })))
+}
+
+unsafe fn execute_staged(queue: &ID3D12CommandQueue, items: &[Item], failed: Vec<(usize, String)>, staged: Staged) -> Result<(Vec<(usize, String)>, Option<Job>, u64), String> {
+    let Staged { pieces, job, bytes, detiler } = staged;
     let e = |x: windows::core::Error| format!("texture upload: {x}");
+    let detile = detiler.as_deref().zip(job.detile_buf.as_ref());
     let recorded = (|| {
         job.alloc.Reset().map_err(e)?;
         job.list.Reset(&job.alloc, None).map_err(e)?;
-        record(&job.list, items, &pieces, &job.buf);
+        record(&job.list, items, &pieces, &job.buf, detile);
         job.list.Close().map_err(e)
     })();
     if let Err(e) = recorded {
@@ -991,6 +1219,17 @@ pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, item
     }
     super::sparse::pc_execute(queue, &job.list);
     Ok((failed, Some(job), bytes))
+}
+
+/// Upload `items` on `queue` (a DIRECT one): the ones that could not be (with why), and the job to
+/// give back once `queue` is past here (None: nothing was submitted).
+pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[Item]) -> Result<(Vec<(usize, String)>, Option<Job>, u64), String> {
+    let min_bytes = super::gpu_detile::enabled().then(super::gpu_detile::min_bytes);
+    let (failed, staged) = stage_with_gpu_detile(dev, items, min_bytes, &|p, len| super::gpu_detile::direct_va(dev, p, len))?;
+    let Some(staged) = staged else {
+        return Ok((failed, None, 0));
+    };
+    execute_staged(queue, items, failed, staged)
 }
 
 #[cfg(test)]
@@ -1177,7 +1416,7 @@ mod tests {
                 fill(std::slice::from_ref(&item), &pieces, job.ptr, bytes);
                 job.alloc.Reset().unwrap();
                 job.list.Reset(&job.alloc, None).unwrap();
-                record(&job.list, &[item], &pieces, &job.buf);
+                record(&job.list, &[item], &pieces, &job.buf, None);
                 job.list.Close().unwrap();
                 super::super::sparse::pc_execute(&queue, &job.list);
                 crate::gpu::texture::wait(&dev, &queue).unwrap();
@@ -1588,6 +1827,330 @@ mod tests {
             for p in [a, b, c] {
                 VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
             }
+        }
+    }
+
+    /// GPU compute detiling matches `xg` / CPU detiling bit-for-bit on WARP/GPU across R8 (E=1),
+    /// R16 (E=2), RG8 (E=2), RGBA8 (E=4), BC1 (E=8), and BC7 (E=16) in 64KB_S, 64KB_D, 64KB_S_X,
+    /// and 64KB_R_X (whole uploads, array slices, and partial dirty rectangles).
+    #[test]
+    fn gpu_detile_matches_xg_for_all_element_sizes_and_64k_modes() {
+        unsafe {
+            let Some(dev) = test_device() else { return };
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut value = 0u64;
+            let mut run_gpu = |items: &[Item]| {
+                let before = super::super::gpu_detile::DISPATCHES.load(Ordering::Relaxed);
+                let (failed, staged) = stage_with_gpu_detile(&dev, items, Some(0), &|_, _| None).unwrap();
+                assert!(failed.is_empty(), "{failed:?}");
+                let (failed, job, _) = execute_staged(&queue, items, failed, staged.unwrap()).unwrap();
+                assert!(failed.is_empty(), "{failed:?}");
+                value += 1;
+                queue.Signal(&fence, value).unwrap();
+                crate::gpu::fence::wait(&fence, value, &dev, None, 20_000).unwrap();
+                give_back(job.unwrap());
+                super::super::gpu_detile::DISPATCHES.load(Ordering::Relaxed) - before
+            };
+            // (name, width, height, array_slices, mips, dxgi_format)
+            let specs = [
+                ("R8", 512u64, 256u32, 2u16, 2u16, 61u32),
+                ("R16", 512, 256, 2, 2, 56),
+                ("RG8", 512, 256, 2, 2, 49),
+                ("RGBA8", 256, 256, 2, 2, 28),
+                ("BC1", 512, 512, 2, 2, 71),
+                ("BC7", 512, 256, 2, 2, 98),
+            ];
+            for (name, w, h, slices, mips, fmt) in specs {
+                for (mode_name, layout) in [("64KB_S", 0x109u32), ("64KB_D", 0x10A), ("64KB_S_X", 0x119), ("64KB_R_X", 0x11B)] {
+                    let m = make(&dev, (3, w, h, slices, mips, fmt, layout));
+                    let size = m.tex.size() as usize;
+                    let mem = random_bytes(size, (layout as u64) << 16 | fmt as u64);
+                    let want = super::super::title_textures::subresources(mem.as_ptr() as usize, &m.tex);
+                    let it = Item {
+                        res: m.res.clone(),
+                        src: mem.as_ptr() as usize,
+                        tex: Arc::clone(&m.tex),
+                        states: vec![D3D12_RESOURCE_STATE_COMMON],
+                        changed: None,
+                        known: None,
+                        pages: None,
+                    };
+                    let dispatches = run_gpu(&[it]);
+                    assert!(dispatches >= slices as u64, "{name} {mode_name}: expected GPU detile dispatches, got {dispatches}");
+                    let got = read_back(&dev, &queue, &m.res, want.len());
+                    assert_eq!(got, want.iter().map(|s| s.data.clone()).collect::<Vec<_>>(), "{name} {mode_name}: whole upload mismatch");
+
+                    // Partial update covering a single 64 KiB tile in slice 1 (non-zero x0/y0/bx0/by0 & slice XOR).
+                    let mem2 = random_bytes(size, ((layout as u64) << 16 | fmt as u64) ^ 0x55AA);
+                    let slice_bytes = m.tex.texels().unwrap().chain.slice_bytes;
+                    let partial_at = slice_bytes + m.tex.texels().unwrap().chain.levels[0].offset + 0x1_0000;
+                    let changed = vec![(partial_at, (partial_at + 0x1_0000).min(size))];
+                    let it2 = Item {
+                        res: m.res.clone(),
+                        src: mem2.as_ptr() as usize,
+                        tex: Arc::clone(&m.tex),
+                        states: vec![D3D12_RESOURCE_STATE_COMMON],
+                        changed: Some(changed.clone()),
+                        known: None,
+                        pages: None,
+                    };
+                    let (mut pieces, mut bytes) = (Vec::new(), 0u64);
+                    plan_item(&dev, 0, &it2, &mut bytes, &mut pieces).unwrap();
+                    let mut expected = want;
+                    let new_subs = super::super::title_textures::subresources(mem2.as_ptr() as usize, &m.tex);
+                    let bpe = m.tex.texels().unwrap().bpe as usize;
+                    for p in &pieces {
+                        let wsub = &mut expected[p.sub as usize];
+                        for y in p.rect.y0..p.rect.y1 {
+                            let (from, n) = (y * wsub.row_bytes + p.rect.x0 * bpe, (p.rect.x1 - p.rect.x0) * bpe);
+                            wsub.data[from..from + n].copy_from_slice(&new_subs[p.sub as usize].data[from..from + n]);
+                        }
+                    }
+                    let d2 = run_gpu(&[it2]);
+                    assert!(d2 >= 1, "{name} {mode_name}: partial tile should GPU-detile");
+                    let got2 = read_back(&dev, &queue, &m.res, expected.len());
+                    assert_eq!(got2, expected.iter().map(|s| s.data.clone()).collect::<Vec<_>>(), "{name} {mode_name}: partial mismatch");
+                }
+            }
+            dev.GetDeviceRemovedReason().unwrap();
+        }
+    }
+
+    /// Direct UMA detiling reads tiled blocks and mip-tail levels straight from host memory opened
+    /// as a heap without copying them to the upload buffer, forgets `known` page hashes for direct
+    /// pieces while recording them for copied GPU pieces, composes with linear/3D CPU pieces, and
+    /// refuses direct reads on a device that did not open the UMA windows.
+    #[test]
+    fn gpu_detile_direct_uma_covers_mip_tails_and_forgets_known_pages() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        unsafe {
+            let Some(dev) = test_device() else { return };
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let direct_bc7 = make(&dev, (3, 512, 512, 2, 10, 98, 0x11B)); // full mip chain incl. tail
+            let direct_r8 = make(&dev, (3, 512, 256, 1, 10, 61, 0x109)); // E=1 full mip chain incl. tail
+            let copied_rgba = make(&dev, (3, 256, 256, 1, 1, 28, 0x109)); // copied GPU detile
+            let linear = make(&dev, (3, 128, 64, 1, 1, 61, 1)); // CPU linear
+            let vol = make(&dev, (4, 16, 16, 4, 2, 28, 0x105)); // CPU 3D volume
+
+            let direct_bc7_len = direct_bc7.tex.size() as usize;
+            let direct_r8_len = direct_r8.tex.size() as usize;
+            let region_size = direct_bc7_len.next_multiple_of(0x1_0000) + direct_r8_len.next_multiple_of(0x1_0000);
+            let region = VirtualAlloc(std::ptr::null(), region_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(region, 0);
+            let heap: ID3D12Heap = match dev.cast::<ID3D12Device3>().and_then(|d| d.OpenExistingHeapFromAddress(region as *const c_void)) {
+                Ok(h) => h,
+                Err(e) => {
+                    VirtualFree(region as *mut c_void, 0, MEM_RELEASE);
+                    return crate::gpu::recomp::runner::skip_test(&format!("OpenExistingHeapFromAddress: {e}"));
+                }
+            };
+            let mut wbuf: Option<ID3D12Resource> = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: region_size as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+                ..Default::default()
+            };
+            dev.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut wbuf).unwrap();
+            let wva = wbuf.as_ref().unwrap().GetGPUVirtualAddress();
+            let bc7_src = region;
+            let r8_src = region + direct_bc7_len.next_multiple_of(0x1_0000);
+            std::ptr::copy_nonoverlapping(random_bytes(direct_bc7_len, 201).as_ptr(), bc7_src as *mut u8, direct_bc7_len);
+            std::ptr::copy_nonoverlapping(random_bytes(direct_r8_len, 202).as_ptr(), r8_src as *mut u8, direct_r8_len);
+
+            let copied_size = copied_rgba.tex.size() as usize;
+            let mem_copied = random_bytes(copied_size + PAGE, 203);
+            let copied_src = (mem_copied.as_ptr() as usize).next_multiple_of(PAGE);
+            let mem_lin = random_bytes(linear.tex.size() as usize, 204);
+            let mem_vol = random_bytes(vol.tex.size() as usize, 205);
+
+            let want_bc7 = super::super::title_textures::subresources(bc7_src, &direct_bc7.tex);
+            let want_r8 = super::super::title_textures::subresources(r8_src, &direct_r8.tex);
+            let want_copied = super::super::title_textures::subresources(copied_src, &copied_rgba.tex);
+            let want_lin = super::super::title_textures::subresources(mem_lin.as_ptr() as usize, &linear.tex);
+            let want_vol = super::super::title_textures::subresources(mem_vol.as_ptr() as usize, &vol.tex);
+
+            let known_direct: Known = Default::default();
+            all_sent(&known_direct, bc7_src, direct_bc7_len);
+            let dirty_direct: Vec<usize> = (0..direct_bc7_len / PAGE).map(|k| bc7_src + k * PAGE).collect();
+            // Seed known_direct hashes so forgetting them is observable.
+            let _ = changed(&[Written { src: bc7_src, size: direct_bc7_len, dirty: &dirty_direct, known: &known_direct, pages: None }], true);
+            assert_eq!(changed(&[Written { src: bc7_src, size: direct_bc7_len, dirty: &dirty_direct, known: &known_direct, pages: None }], true).0, vec![Change::None]);
+
+            let known_copied: Known = Default::default();
+            all_sent(&known_copied, copied_src, copied_size);
+            let dirty_copied: Vec<usize> = (0..copied_size / PAGE).map(|k| copied_src + k * PAGE).collect();
+
+            let items = vec![
+                Item { res: direct_bc7.res.clone(), src: bc7_src, tex: direct_bc7.tex.clone(), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: Some(known_direct.clone()), pages: None },
+                Item { res: direct_r8.res.clone(), src: r8_src, tex: direct_r8.tex.clone(), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None, pages: None },
+                Item { res: copied_rgba.res.clone(), src: copied_src, tex: copied_rgba.tex.clone(), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: Some(known_copied.clone()), pages: None },
+                Item { res: linear.res.clone(), src: mem_lin.as_ptr() as usize, tex: linear.tex.clone(), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None, pages: None },
+                Item { res: vol.res.clone(), src: mem_vol.as_ptr() as usize, tex: vol.tex.clone(), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None, pages: None },
+            ];
+            let direct = |p: usize, len: usize| (p >= region && p.checked_add(len).is_some_and(|e| e <= region + region_size)).then(|| wva + (p - region) as u64);
+            let (failed, staged) = stage_with_gpu_detile(&dev, &items, Some(64 << 10), &direct).unwrap();
+            assert!(failed.is_empty(), "{failed:?}");
+            let staged = staged.unwrap();
+            let direct_pieces = staged.pieces.iter().filter(|p| p.gpu.as_ref().is_some_and(|g| g.direct.is_some())).count();
+            assert_eq!(direct_pieces, want_bc7.len() + want_r8.len(), "every non-tail and mip-tail subresource of direct textures is detiled directly");
+            // Direct pieces forgot their page hashes (CPU never read them); copied GPU pieces hashed theirs.
+            assert_eq!(changed(&[Written { src: bc7_src, size: direct_bc7_len, dirty: &dirty_direct, known: &known_direct, pages: None }], true).0, vec![Change::Parts(vec![(0, direct_bc7_len)])]);
+            assert_eq!(changed(&[Written { src: copied_src, size: copied_size, dirty: &dirty_copied, known: &known_copied, pages: None }], true).0, vec![Change::None]);
+            // Device guard: `direct_va` refuses a device that did not open the UMA windows.
+            assert_eq!(super::super::gpu_detile::direct_va(&dev, bc7_src, direct_bc7_len), None);
+
+            let (failed, job, _) = execute_staged(&queue, &items, failed, staged).unwrap();
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(read_back(&dev, &queue, &direct_bc7.res, want_bc7.len()), want_bc7.into_iter().map(|s| s.data).collect::<Vec<_>>());
+            assert_eq!(read_back(&dev, &queue, &direct_r8.res, want_r8.len()), want_r8.into_iter().map(|s| s.data).collect::<Vec<_>>());
+            assert_eq!(read_back(&dev, &queue, &copied_rgba.res, want_copied.len()), want_copied.into_iter().map(|s| s.data).collect::<Vec<_>>());
+            assert_eq!(read_back(&dev, &queue, &linear.res, want_lin.len()), want_lin.into_iter().map(|s| s.data).collect::<Vec<_>>());
+            assert_eq!(read_back(&dev, &queue, &vol.res, want_vol.len()), want_vol.into_iter().map(|s| s.data).collect::<Vec<_>>());
+            give_back(job.unwrap());
+            drop((wbuf, heap));
+            VirtualFree(region as *mut c_void, 0, MEM_RELEASE);
+            dev.GetDeviceRemovedReason().unwrap();
+        }
+    }
+
+    /// The CPU cost of staging a batch of title textures (`stage_with_gpu_detile`: bytes read,
+    /// hashed and detiled or copied into the upload buffer), what an upload costs the title's
+    /// threads; the batch then goes up on the device and every subresource is checked against
+    /// `xg`'s detile. The textures are placed in the committed UMA window (falling back to a
+    /// standalone opened heap if another test already remade the window on another device).
+    /// Prints `METRIC staging_mb_per_gcycle` (texel MB per gigacycle of all threads' CPU time).
+    #[test]
+    fn upload_staging_throughput() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryProcessCycleTime(process: windows_sys::Win32::Foundation::HANDLE, cycles: *mut u64) -> i32;
+        }
+        unsafe {
+            let Some(dev) = test_device() else { return };
+            // (dimension, width, height, slices, levels, format, layout): BC7 / BC1 / RGBA8 / RG8 /
+            // R8 with whole mip chains in the 64 KiB modes, plus a 6-slice BC7 array
+            let kinds = [
+                (3u32, 2048u64, 2048u32, 1u16, 12u16, 98u32, 0x11Bu32),
+                (3, 2048, 2048, 1, 12, 71, 0x119),
+                (3, 1024, 1024, 1, 11, 28, 0x11B),
+                (3, 1024, 1024, 1, 11, 49, 0x109),
+                (3, 2048, 1024, 1, 12, 61, 0x109),
+                (3, 512, 512, 6, 10, 98, 0x10A),
+            ];
+            let made: Vec<Made> = kinds.iter().map(|&k| make(&dev, k)).collect();
+            let total_alloc: usize = made.iter().map(|m| (m.tex.size() as usize).next_multiple_of(0x1_0000)).sum();
+            let mut owned_region = 0usize;
+            let (wbase, wsize, heap, use_uma) = if let Some((u, k)) = crate::gpu::uma::get().and_then(|u| u.committed_window().map(|k| (u, k))) {
+                let (wb, ws) = u.window(k);
+                match dev.cast::<ID3D12Device3>().and_then(|d| d.OpenExistingHeapFromAddress::<ID3D12Heap>(wb as *const c_void)) {
+                    Ok(h) => (wb, ws, h, Some((u, k))),
+                    Err(_) => {
+                        let p = VirtualAlloc(std::ptr::null(), total_alloc, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+                        assert_ne!(p, 0);
+                        owned_region = p;
+                        match dev.cast::<ID3D12Device3>().and_then(|d| d.OpenExistingHeapFromAddress::<ID3D12Heap>(p as *const c_void)) {
+                            Ok(h) => (p, total_alloc, h, None),
+                            Err(e) => {
+                                VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
+                                return crate::gpu::recomp::runner::skip_test(&format!("OpenExistingHeapFromAddress: {e}"));
+                            }
+                        }
+                    }
+                }
+            } else {
+                return crate::gpu::recomp::runner::skip_test("no committed UMA window");
+            };
+            let mut wbuf: Option<ID3D12Resource> = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: wsize as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+                ..Default::default()
+            };
+            dev.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut wbuf).unwrap();
+            let wva = wbuf.as_ref().unwrap().GetGPUVirtualAddress();
+            let direct = |p: usize, len: usize| {
+                (super::super::gpu_detile::direct_enabled() && p >= wbase && p.checked_add(len).is_some_and(|e| e <= wbase + wsize)).then(|| wva + (p - wbase) as u64)
+            };
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let mut items = Vec::new();
+            let mut texel_bytes = 0u64;
+            let mut cursor = owned_region;
+            for (n, m) in made.iter().enumerate() {
+                let len = m.tex.size() as usize;
+                let at = if let Some((u, k)) = use_uma {
+                    u.alloc_in(k, len, 0x1_0000).expect("UMA memory") as usize
+                } else {
+                    let a = cursor;
+                    cursor += len.next_multiple_of(0x1_0000);
+                    a
+                };
+                std::ptr::copy_nonoverlapping(random_bytes(len, 0x5EED + n as u64).as_ptr(), at as *mut u8, len);
+                let known: Known = Default::default();
+                all_sent(&known, at, len);
+                texel_bytes += super::super::title_textures::subresources(at, &m.tex).iter().map(|s| s.data.len() as u64).sum::<u64>();
+                items.push(Item { res: m.res.clone(), src: at, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: Some(known), pages: None });
+            }
+            let cpu = || {
+                let mut cycles = 0u64;
+                QueryProcessCycleTime(GetCurrentProcess(), &mut cycles);
+                cycles as f64 * 1e-9
+            };
+            let dispatches = super::super::gpu_detile::DISPATCHES.load(Ordering::Relaxed);
+            let min = super::super::gpu_detile::enabled().then(super::super::gpu_detile::min_bytes);
+            let (mut walls, mut cpus) = (Vec::new(), Vec::new());
+            for round in 0..42 {
+                let (c0, t0) = (cpu(), std::time::Instant::now());
+                let (failed, staged) = stage_with_gpu_detile(&dev, &items, min, &direct).unwrap();
+                let (wall, used) = (t0.elapsed().as_secs_f64(), cpu() - c0);
+                assert!(failed.is_empty(), "{failed:?}");
+                let staged = staged.unwrap();
+                if round > 1 {
+                    walls.push(wall);
+                    cpus.push(used);
+                }
+                if round + 1 < 42 {
+                    give_back(staged.job);
+                    continue;
+                }
+                let (failed, job, _) = execute_staged(&queue, &items, Vec::new(), staged).unwrap();
+                assert!(failed.is_empty(), "{failed:?}");
+                for (m, it) in made.iter().zip(&items) {
+                    let want = super::super::title_textures::subresources(it.src, &m.tex);
+                    assert!(read_back(&dev, &queue, &m.res, want.len()) == want.into_iter().map(|s| s.data).collect::<Vec<_>>(), "{:?} differs", m.tex.texels().map(|s| (s.bpe, s.mode)));
+                }
+                give_back(job.unwrap());
+            }
+            walls.sort_by(f64::total_cmp);
+            cpus.sort_by(f64::total_cmp);
+            let mb = texel_bytes as f64 / 1e6;
+            println!(
+                "METRIC staging_mb_per_gcycle={:.0} staging_wall_mb_s={:.0} texel_mb={mb:.1} gcycles={:.4} wall_ms={:.2} gpu_dispatches={}",
+                mb / cpus[cpus.len() / 2],
+                mb / walls[walls.len() / 2],
+                cpus[cpus.len() / 2],
+                walls[walls.len() / 2] * 1e3,
+                super::super::gpu_detile::DISPATCHES.load(Ordering::Relaxed) - dispatches
+            );
+            drop((wbuf, heap));
+            if owned_region != 0 {
+                VirtualFree(owned_region as *mut c_void, 0, MEM_RELEASE);
+            }
+            dev.GetDeviceRemovedReason().unwrap();
         }
     }
 }
