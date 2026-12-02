@@ -3362,6 +3362,9 @@ fn handed_back(supplied: &[u8], returned: &[u8], wine: bool) -> bool {
 /// A vkd3d-proton pipeline blob without SPIR-V or driver cache data; `None`: not such a blob.
 fn vkd3d_metadata_only(blob: &[u8]) -> Option<bool> {
     const HEADER: usize = 48;
+    if !blob.starts_with(b"VKB\x05") {
+        return None;
+    }
     let word = |at: usize| blob.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
     let mut at = HEADER;
     let mut payload = false;
@@ -3412,7 +3415,8 @@ mod build_with_blob_tests {
     }
 
     fn vkd3d_blob(chunks: &[(u32, usize)]) -> Vec<u8> {
-        let mut blob = vec![0u8; 48];
+        let mut blob = b"VKB\x05".to_vec();
+        blob.resize(48, 0);
         for &(kind, size) in chunks {
             blob.extend_from_slice(&kind.to_le_bytes());
             blob.extend_from_slice(&(size as u32).to_le_bytes());
@@ -3432,6 +3436,9 @@ mod build_with_blob_tests {
         assert!(!super::handed_back(&full, &rebuilt, true), "a full blob of another size is another compile");
         assert!(!super::handed_back(&loaded, &loaded[..100], true));
         assert!(super::handed_back(&loaded, &loaded, true));
+        let mut older = loaded.clone();
+        older[3] = 4;
+        assert!(!super::handed_back(&full, &older, true), "not a blob of this vkd3d-proton");
     }
 
     #[test]

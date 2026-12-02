@@ -2256,21 +2256,6 @@ pub(crate) fn chain_command_signature(dev: &ID3D12Device, rs: &ID3D12RootSignatu
     Ok(sig)
 }
 
-pub(crate) fn dispatch_command_signature(dev: &ID3D12Device) -> Result<ID3D12CommandSignature, String> {
-    static MADE: Mutex<Option<(usize, ID3D12CommandSignature)>> = Mutex::new(None);
-    let mut made = MADE.lock().unwrap();
-    if let Some((_, sig)) = made.as_ref().filter(|m| m.0 == windows::core::Interface::as_raw(dev) as usize) {
-        return Ok(sig.clone());
-    }
-    let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
-    let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 };
-    let mut sig = None;
-    unsafe { dev.CreateCommandSignature(&desc, None, &mut sig) }.map_err(|e| format!("CreateCommandSignature: {e}"))?;
-    let sig: ID3D12CommandSignature = sig.ok_or("CreateCommandSignature")?;
-    *made = Some((windows::core::Interface::as_raw(dev) as usize, sig.clone()));
-    Ok(sig)
-}
-
 const INDIRECT_SLICER: &str = r#"
 #define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
 cbuffer C : register(b0) { uint rounds; uint most; };

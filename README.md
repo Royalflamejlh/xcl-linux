@@ -808,7 +808,8 @@ If you omit `--out`, `xcl rpf` extracts records to `rpf_out` in the current work
     logged with the interface and method name. Very verbose: use it for a short run.
 - Title data: `%LOCALAPPDATA%\XCL\<title>\` (`%XCL_DATA_ROOT%`): `xcl.toml`, `overlay\`, `saves\`,
   `pls\` (the title's `S:\`), `temp\` (`T:\`), `cache\`, `logs\xcl.log`, `logs\report.json` (the
-  previous run's: `xcl.prev.log`, `report.prev.json`).
+  previous run's: `xcl.prev.log`, `report.prev.json`). The launcher resolves a relative
+  `XCL_DATA_ROOT` before starting the host in the game directory.
 - **Title memory budget:** the title reads its memory budget from `TitleMemoryStatus` (and
   `XMemGetWorkingSetStatistics`). `title_memory_mb` in `xcl.toml` sets it in MiB; `0` (the default) is the
   console's budget – 13 824 MiB for a Series X (`device_type = "anaconda"`), 8 192 for a Series S

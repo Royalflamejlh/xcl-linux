@@ -376,7 +376,7 @@ fn queue_whole(chain: &Arc<Chain>) -> bool {
             // dispatch queue it again after `WHOLE_RETRY`
             Err(_) if guard.job.0.whole.ready().is_none() => drop(guard),
             Err(e) => {
-                crate::xlog_warn!("D3D12.X: the whole form of a split compute program was not built ({e}): its indirect dispatches stay left out");
+                crate::xlog_warn!("D3D12.X: the whole form of a split compute program was not built ({e}): its Dispatch-only indirect dispatches run its chain, others stay left out");
                 guard.finish();
             }
         }
@@ -592,18 +592,23 @@ fn indirect_rounds() -> u32 {
 pub(in crate::hle::d3d12x) enum Indirect {
     /// its chain ran (while the whole form is still building or was refused)
     Ran,
-    /// not a split program, whole form already ready, or chain cannot run here: run the whole form (`whole_ready`)
+    /// not a split program, its whole form is already built, or its chain cannot run here:
+    /// hand off to the whole form (`whole_ready`)
     Whole,
 }
 
+/// Prefer the single whole-form `ExecuteIndirect` over the multi-round split chain once the
+/// whole form has finished building (`Ok`). While still building (`None`) or after a driver
+/// refusal (`Err`), stay on the split chain.
 fn indirect_prefers_whole<T>(ready: Option<Result<T, HRESULT>>) -> bool {
     matches!(ready, Some(Ok(_)))
 }
 
 /// Run one Dispatch-only indirect command through an existing split chain while its whole form is
-/// still building (or if the driver refused the whole form). Once the whole form is ready, return
-/// `Indirect::Whole` immediately so the caller issues a single whole-form `ExecuteIndirect` without
-/// claiming split scratch or recording `XCL_SPLIT_INDIRECT_ROUNDS` rounds of every piece.
+/// still building or refused: the pieces a direct dispatch runs, each round's root constants and
+/// groups from the slicer's commands (`pso::chain_command_signature`), so it waits for no other
+/// build. Once the whole form is ready, return [`Indirect::Whole`] so the caller dispatches it
+/// directly without claiming split scratch or recording multi-round piece chains.
 /// `around_slicer(true)` and `(false)` bracket the one pass that reads `args`, only when it is
 /// recorded.
 pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
@@ -624,8 +629,14 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
         return Ok(Indirect::Whole);
     };
     let signature = pso::chain_command_signature(&chain.builder.device, &chain.builder.signature)?;
-    if chain.whole.ready().is_none() {
-        queue_whole(&chain);
+    // Queue the background whole-form build if not yet started, and hand off if it finished while
+    // preparing scratch or the command signature.
+    match chain.whole.ready() {
+        Some(Ok(_)) => return Ok(Indirect::Whole),
+        Some(Err(_)) => {}
+        None => {
+            queue_whole(&chain);
+        }
     }
     let rounds = indirect_rounds();
     let command_bytes = pso::chain_tail_offset(rounds) + 12;
@@ -845,8 +856,8 @@ mod tests {
     }
 
     /// An indirect dispatch of a split program runs the chain's own pieces under its root signature
-    /// at once, with no other build and no whole form there: it never waits for the whole form
-    /// (only queues it, for the slicer's overflow tail).
+    /// while the whole form is still building (queueing it without waiting), and hands back to the
+    /// whole form once it has finished building.
     #[test]
     fn an_indirect_dispatch_runs_its_chain_without_any_whole_form() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -900,10 +911,11 @@ mod tests {
             assert_eq!(
                 execute_indirect(&list, key, key, allocator, args.GetGPUVirtualAddress(), |_| {
                     panic!("whole-ready indirect dispatch must not bind the split chain")
-                }, |r| around.push(r)),
+                }, |_| {
+                    panic!("whole-ready indirect dispatch must not run the slicer")
+                }),
                 Ok(Indirect::Whole)
             );
-            assert_eq!(around, [true, false], "no slicer once the whole form is ready");
             type Close = unsafe extern "system" fn(*mut c_void) -> HRESULT;
             let close: Close = std::mem::transmute(super::super::orig_fn(list.as_raw(), 9));
             assert!(close(list.as_raw()) >= 0, "the recorded chain closes");
