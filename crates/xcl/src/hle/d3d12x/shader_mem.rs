@@ -5,7 +5,8 @@
 //! every window, the first `FIRST` logged with where they lie and a program that reached them.
 //! With each line, and at exit, `placement_<n>.tsv` in the logs folder: per allocation of the
 //! title's (`XCL_TRACE_MEM`'s routes), and per window for the pages none holds, the GPU accesses
-//! counted, the pages the CPU wrote, the bytes uploaded and a suggestion (`suggest`). Nothing is moved. Each page also keeps its last `STAT_SLOTS` writing programs,
+//! counted, the pages the CPU wrote, the bytes uploaded and, for an allocation, a suggestion
+//! (`suggest`). Nothing is moved. Each page also keeps its last `STAT_SLOTS` writing programs,
 //! for `writers`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -291,7 +292,16 @@ fn sums(total: &[u64], pages: std::ops::Range<usize>) -> [u64; 4] {
 }
 
 pub(super) fn row(base: usize, bytes: usize, route: &str, window: &str, kind: &str, s: [u64; 4]) -> String {
-    format!("{base:#x}\t{bytes}\t{route}\t{window}\t{kind}\t{}\t{}\t{}\t{}\t{}\n", s[0], s[1], s[2], s[3] >> 10, suggest(kind, s[0] + s[1], s[2], s[3]))
+    plain_row(base, bytes, route, window, kind, s, suggest(kind, s[0] + s[1], s[2], s[3]))
+}
+
+/// The row of window `k`'s pages no allocation holds: many owners, so no suggestion.
+fn unheld_row(base: usize, k: usize, kind: &str, s: [u64; 4]) -> String {
+    plain_row(base, WINDOW, "(no allocation recorded)", &k.to_string(), kind, s, "")
+}
+
+fn plain_row(base: usize, bytes: usize, route: &str, window: &str, kind: &str, s: [u64; 4], suggestion: &str) -> String {
+    format!("{base:#x}\t{bytes}\t{route}\t{window}\t{kind}\t{}\t{}\t{}\t{}\t{suggestion}\n", s[0], s[1], s[2], s[3] >> 10)
 }
 
 fn write_table(u: &Uma, total: &[u64], n: u32) {
@@ -318,7 +328,7 @@ fn write_table(u: &Uma, total: &[u64], n: u32) {
         }
         if s.iter().any(|&x| x != 0) {
             let kind = super::window_stats::kind(u, k).unwrap_or("none");
-            rows.push((s[0] + s[1], row(u.window(k).0, WINDOW, "(no allocation recorded)", &k.to_string(), kind, s)));
+            rows.push((s[0] + s[1], unheld_row(u.window(k).0, k, kind, s)));
         }
     }
     let p = STAT_PAGES as usize;
@@ -377,6 +387,11 @@ mod tests {
             writer_line(0x10_0000, 1, 5, None, None),
             "GPU program 00000005 (shader not named) stored in the 64 KiB page at 0x100000 (writer 2 of 4, newest first), not yet seen by an XCL_WINDOW_STATS line"
         );
+    }
+
+    #[test]
+    fn the_pages_no_allocation_holds_get_no_suggestion() {
+        assert_eq!(unheld_row(0x14_0000_0000, 4, "coherent", [900, 100, 2, 8192]), "0x1400000000\t4294967296\t(no allocation recorded)\t4\tcoherent\t900\t100\t2\t8\t\n");
     }
 
     #[test]
