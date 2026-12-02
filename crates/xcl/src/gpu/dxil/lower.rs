@@ -654,7 +654,7 @@ impl Lw {
     }
     pub fn bits(&mut self, a: Value) -> Value {
         let t = self.s.m.type_of(a);
-        if t == self.s.m.f64() {
+        if self.s.m.float_width(t) == Some(64) {
             panic!("bits of a double");
         }
         let i = self.s.m.i32();
@@ -682,7 +682,7 @@ impl Lw {
     /// HLSL `-x` (`fsub -0.0, x`)
     pub fn fneg(&mut self, a: Value) -> Value {
         let t = self.s.m.type_of(a);
-        let bits = if t == self.s.m.f64() { 1u64 << 63 } else if t == self.s.m.f16() { 0x8000 } else { 0x8000_0000 };
+        let bits = match self.s.m.float_width(t) { Some(64) => 1u64 << 63, Some(16) => 0x8000, _ => 0x8000_0000 };
         let z = self.s.m.const_float(t, bits);
         self.fsub(z, a)
     }

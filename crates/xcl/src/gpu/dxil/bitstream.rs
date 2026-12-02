@@ -22,6 +22,25 @@ pub enum AbbrevOp {
     ArrayFixed(u32),
     /// Trailing array of VBR-encoded operands (LLVM `Array` + `VBR(w)` pair).
     ArrayVbr(u32),
+    /// Trailing array of LLVM 6-bit Char6 operands (`a-z`, `A-Z`, `0-9`, `.`, `_`).
+    ArrayChar6,
+}
+
+/// LLVM `BitCodeAbbrevOp::EncodeChar6`.
+pub fn encode_char6(b: u8) -> Option<u64> {
+    match b {
+        b'a'..=b'z' => Some((b - b'a') as u64),
+        b'A'..=b'Z' => Some((b - b'A' + 26) as u64),
+        b'0'..=b'9' => Some((b - b'0' + 52) as u64),
+        b'.' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// True if every byte of `s` fits in LLVM's 6-bit Char6 alphabet.
+pub fn is_char6(s: &str) -> bool {
+    s.bytes().all(|b| encode_char6(b).is_some())
 }
 
 /// Abbreviation width used for every block opened via [`BitWriter::enter_block`] (IDs 0..7).
@@ -101,7 +120,10 @@ impl BitWriter {
             id
         };
         debug_assert!((id as u64) < (1u64 << self.width), "abbrev id {id} exceeds width {}", self.width);
-        let num_ops: u64 = ops.iter().map(|o| if matches!(o, AbbrevOp::ArrayFixed(_) | AbbrevOp::ArrayVbr(_)) { 2 } else { 1 }).sum();
+        let num_ops: u64 = ops
+            .iter()
+            .map(|o| if matches!(o, AbbrevOp::ArrayFixed(_) | AbbrevOp::ArrayVbr(_) | AbbrevOp::ArrayChar6) { 2 } else { 1 })
+            .sum();
         self.emit(2, self.width); // DEFINE_ABBREV
         self.vbr(num_ops, 5);
         for &op in ops {
@@ -134,14 +156,20 @@ impl BitWriter {
                     self.emit(2, 3); // VBR element
                     self.vbr(w as u64, 5);
                 }
+                AbbrevOp::ArrayChar6 => {
+                    self.emit(0, 1);
+                    self.emit(3, 3); // Array
+                    self.emit(0, 1);
+                    self.emit(4, 3); // Char6 element
+                }
             }
         }
         id
     }
 
     /// Emit an abbreviated record defined by [`Self::define_abbrev`]. `values` supplies only the
-    /// non-literal operands in order; if `ops` ends with `ArrayFixed`/`ArrayVbr`, remaining items
-    /// in `values` form the array payload.
+    /// non-literal operands in order; if `ops` ends with `ArrayFixed`/`ArrayVbr`/`ArrayChar6`,
+    /// remaining items in `values` form the array payload.
     pub fn emit_abbrev(&mut self, id: u32, ops: &[AbbrevOp], values: &[u64]) {
         self.emit(id as u64, self.width);
         let mut idx = 0usize;
@@ -169,6 +197,15 @@ impl BitWriter {
                     self.vbr(rest.len() as u64, 6);
                     for &v in rest {
                         self.vbr(v, w);
+                    }
+                    idx = values.len();
+                }
+                AbbrevOp::ArrayChar6 => {
+                    let rest = &values[idx..];
+                    self.vbr(rest.len() as u64, 6);
+                    for &v in rest {
+                        let c = encode_char6(v as u8).expect("non-char6 byte in ArrayChar6");
+                        self.emit(c, 6);
                     }
                     idx = values.len();
                 }
@@ -266,5 +303,18 @@ mod tests {
         let bc = w.finish();
         assert_eq!(&bc[..4], b"BC\xC0\xDE");
         assert_eq!(bc.len() % 4, 0);
+    }
+
+    #[test]
+    fn char6_encodes_full_alphabet_and_rejects_others() {
+        let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+        assert!(is_char6(alphabet));
+        for (i, b) in alphabet.bytes().enumerate() {
+            assert_eq!(encode_char6(b), Some(i as u64));
+        }
+        assert!(!is_char6("dxil-ms-dx"));
+        assert!(!is_char6("other.π"));
+        assert_eq!(encode_char6(b'-'), None);
+        assert_eq!(encode_char6(b' '), None);
     }
 }
