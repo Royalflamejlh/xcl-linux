@@ -647,6 +647,8 @@ fn translate_on_this_thread(
             [1, 1, 1]
         }
     };
+    let limit = if compute && (!split || split_tid.is_some()) { dispatch_piece_limit() } else { 0 };
+    lw.whole_entry_loads = limit == 0;
     // Entry setup may contain real control flow (compute dispatch limits use a guarded
     // prologue). The program must start after that prologue's join, not by appending another
     // branch to the already-terminated physical entry block.
@@ -894,7 +896,6 @@ fn translate_on_this_thread(
     lw.s.m.set_block(prologue);
     lw.s.m.br(first);
     let hw = if split || !o.wave64 { 32 } else { 64 };
-    let limit = if compute && (!split || split_tid.is_some()) { dispatch_piece_limit() } else { 0 };
     lw.finish_dispatch(numthreads, hw, limit, split_tid)
 }
 
@@ -980,6 +981,9 @@ impl Lw {
             stat_at: None,
             stats_uav: None,
             program: 0,
+            shared_scalar_widths: 0,
+            whole_entry_loads: matches!(entry, Entry::Pixel(_)),
+            scalar_outputs: [None; 3],
             res,
             fmt_table: None,
             rodata: Vec::new(),
@@ -1061,8 +1065,17 @@ impl Lw {
         // geometry mode always has the LDS (the ES ring and the GS output)
         let mut uses_lds = matches!(entry, Entry::Geometry(_));
         let mut slot = batch_words.max(1);
+        let mut seen_scalar_widths = 0;
         for d in insts {
             let n = d.inst.name;
+            let width = match n {
+                "S_BUFFER_LOAD_DWORD" => 1,
+                "S_BUFFER_LOAD_DWORDX2" => 2,
+                "S_BUFFER_LOAD_DWORDX4" => 4,
+                _ => 0,
+            };
+            lw.shared_scalar_widths |= seen_scalar_widths & width;
+            seen_scalar_widths |= width;
             if real_lds_access(d) {
                 uses_lds = true;
             }

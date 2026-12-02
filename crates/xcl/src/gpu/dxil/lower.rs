@@ -310,6 +310,10 @@ pub struct Lw {
     pub stats_uav: Option<RawUav>,
     /// `lower_window::program_id` of the console code (`MEM_STATS`: its stores are noted)
     pub program: u32,
+    pub shared_scalar_widths: u32,
+    /// Multiword heap helpers use private output slots within a single dispatch.
+    pub whole_entry_loads: bool,
+    pub scalar_outputs: [Option<Value>; 3],
     pub res: Option<RawUav>,
     /// the buffer format table (`FMT_INFO`), created on first use
     pub fmt_table: Option<Value>,
@@ -787,7 +791,13 @@ impl Lw {
         self.s.binary(Binary::IMax, a, b)
     }
     pub fn fmad(&mut self, a: Value, b: Value, c: Value) -> Value {
-        self.s.tertiary(Tertiary::FMad, a, b, c)
+        let ty = self.s.m.type_of(a);
+        // Compute entries may be cut into dispatch pieces using their instruction cost.
+        if self.s.stage != super::container::Stage::Compute && self.s.m.float_width(ty) == Some(32) {
+            self.s.m.word_fmad(a, b, c)
+        } else {
+            self.s.tertiary(Tertiary::FMad, a, b, c)
+        }
     }
     pub fn isnan(&mut self, a: Value) -> Value {
         self.s.fclass(FClass::IsNaN, a)

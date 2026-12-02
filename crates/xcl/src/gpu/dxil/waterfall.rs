@@ -163,7 +163,7 @@ pub fn collapse(cfg: &mut Cfg) -> BTreeMap<u64, u64> {
         return BTreeMap::new();
     }
     let mut ssamp_vgpr = BTreeMap::new();
-    let live_in = scalar_live_in(cfg);
+    let mut live_in = None;
     let mut collapsed_blocks = Vec::new();
 
     for b in 0..cfg.blocks.len() {
@@ -327,7 +327,7 @@ pub fn collapse(cfg: &mut Cfg) -> BTreeMap<u64, u64> {
 
         // 7. None of the waterfall's scalar temporaries (sb..sb+4, c0..c0+2, c1..c1+2,
         //    mask_reg..mask_reg+2, iter_reg..iter_reg+2, SCC) may be live into `fallthrough`.
-        let out_live = &live_in[fallthrough];
+        let out_live = &live_in.get_or_insert_with(|| scalar_live_in(cfg))[fallthrough];
         let clobbered = [
             sb, sb + 1, sb + 2, sb + 3,
             c0, c0 + 1, c1, c1 + 1,

@@ -218,12 +218,7 @@ impl Lw {
                 return self.fmul(a, b);
             }
         }
-        let z = self.fc(0.0);
-        let az = self.fcmp(Pred::FOEq, a, z);
-        let bz = self.fcmp(Pred::FOEq, b, z);
-        let c = self.lor(az, bz);
-        let p = self.fmul(a, b);
-        self.sel(c, z, p)
+        self.s.m.legacy_product(a, b)
     }
     /// `mad_nf`: separately rounded multiply and add (`precise`).
     pub fn mad_nf(&mut self, a: Value, b: Value, c: Value) -> Value {

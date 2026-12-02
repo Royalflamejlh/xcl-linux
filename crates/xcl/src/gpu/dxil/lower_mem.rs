@@ -128,6 +128,21 @@ pub struct FmtDesc {
     pub float_format: Value,
 }
 
+#[derive(Clone, Copy)]
+struct ComponentWidth {
+    sh: Value,
+    norm_max: Value,
+    w16: Value,
+    w32: Value,
+    half_shift: Value,
+}
+
+#[derive(Clone, Copy)]
+enum ComponentDecode {
+    Shared(Value),
+    Inline(ComponentWidth),
+}
+
 /// Hoisted single-component format decode parameters for `BUFFER_LOAD_FORMAT_X`
 /// (and 1-component `d16` format loads), computed once in `d3`'s defining block.
 #[derive(Clone, Copy)]
@@ -139,12 +154,8 @@ pub struct FmtComp1 {
     pub off_bytes: Value,
     pub off_bits: Value,
     pub big: Value,
-    pub sh: Value,
     pub mu: Value,
-    pub norm_max: Value,
-    pub w16: Value,
-    pub w32: Value,
-    pub half_shift: Value,
+    decode: ComponentDecode,
     pub cge: Value,
     pub dflt: Value,
 }
@@ -335,6 +346,21 @@ impl Lw {
             }
         }
         self.count_access(guard);
+        if let ([(addr, 15)], Some(coherent)) = (loads, self.heap_mem) {
+            if self.heap_flat && self.whole_entry_loads && !self.s.rov {
+                let window = self.rd(super::lower::VAR_WIN);
+                if self.s.m.const_u64(window).is_none() {
+                    let window = if let Some(active) = guard {
+                        // The helper maps an out-of-range window to slot zero and masks the result.
+                        let invalid = self.c(self.mems.len() as u32);
+                        self.sel(active, window, invalid)
+                    } else {
+                        window
+                    };
+                    return self.raw_heap_quad(window, *addr, coherent);
+                }
+            }
+        }
         if self.heap_mem.is_some() || self.gfx.is_some() {
             return self.with_mem_i32s(guard, total, &mut |lw, m| {
                 let mut out = Vec::with_capacity(total);
@@ -843,27 +869,12 @@ impl Lw {
             let w = lw.bin(BinOp::LShr, desc.info, sh_info);
             let w = lw.andc(w, 63);
             let big = lw.cmpc(Pred::UGe, w, 32);
-            let k32 = lw.c(32);
-            let sh = lw.sub(k32, w);
-            let sh = lw.andc(sh, 31);
-            let w31 = lw.andc(w, 31);
-            let mu = lw.bin(BinOp::Shl, one, w31);
-            let mu = lw.sub(mu, one);
-            let signed = lw.nz(desc.sign_bit);
-            let zero = lw.c(0);
-            let sh = lw.sel(signed, sh, zero);
-            let max = lw.bin(BinOp::LShr, mu, desc.sign_bit);
-            let norm_max = lw.uitof(max);
-            let w11 = lw.cmpc(Pred::Eq, w, 11);
-            let w16 = lw.cmpc(Pred::Eq, w, 16);
-            let w32 = lw.cmpc(Pred::Eq, w, 32);
-            let four = lw.c(4);
-            let five = lw.c(5);
-            let half_shift = lw.sel(w11, four, five);
+            let mu = lw.component_mask(w);
+            let decode = lw.component_decode(w, Some(mu), &desc);
             let cge = lw.cmp(Pred::ULe, desc.n, ci);
             let is3 = lw.cmpc(Pred::Eq, ci, 3);
             let dflt = lw.sel(is3, one_val, z);
-            FmtComp1 { desc, s0, s1, one_val, off_bytes, off_bits, big, sh, mu, norm_max, w16, w32, half_shift, cge, dflt }
+            FmtComp1 { desc, s0, s1, one_val, off_bytes, off_bits, big, mu, decode, cge, dflt }
         });
         self.fmt_comp1_cache.insert(key, c1);
         c1
@@ -901,20 +912,72 @@ impl Lw {
         let big = self.cmpc(Pred::UGe, w, 32);
         self.sel(big, v, vm)
     }
-    /// Decodes raw component bits `v` using pre-computed format parameters.
-    #[allow(clippy::too_many_arguments)]
-    fn fmt_decode_val(
-        &mut self,
-        v: Value,
-        desc: &FmtDesc,
-        sh: Value,
-        norm_max: Value,
-        w16: Value,
-        w32: Value,
-        half_shift: Value,
-        cge: Value,
-        dflt: Value,
-    ) -> Value {
+    fn component_mask(&mut self, w: Value) -> Value {
+        let w31 = self.andc(w, 31);
+        let one = self.c(1);
+        let limit = self.bin(BinOp::Shl, one, w31);
+        self.sub(limit, one)
+    }
+
+    fn component_width(&mut self, w: Value, mu: Value, sign_bit: Value) -> ComponentWidth {
+        let k32 = self.c(32);
+        let sh = self.sub(k32, w);
+        let sh = self.andc(sh, 31);
+        let signed = self.nz(sign_bit);
+        let zero = self.c(0);
+        let sh = self.sel(signed, sh, zero);
+        let max = self.bin(BinOp::LShr, mu, sign_bit);
+        let norm_max = self.uitof(max);
+        let w11 = self.cmpc(Pred::Eq, w, 11);
+        let w16 = self.cmpc(Pred::Eq, w, 16);
+        let w32 = self.cmpc(Pred::Eq, w, 32);
+        let four = self.c(4);
+        let five = self.c(5);
+        let half_shift = self.sel(w11, four, five);
+        ComponentWidth { sh, norm_max, w16, w32, half_shift }
+    }
+
+    fn component_decode(&mut self, width: Value, mask: Option<Value>, desc: &FmtDesc) -> ComponentDecode {
+        // Keep the inline cost visible while partitioning budgeted dispatches.
+        if self.whole_entry_loads && self.s.m.const_u64(desc.info).is_none() {
+            ComponentDecode::Shared(width)
+        } else {
+            let mask = mask.unwrap_or_else(|| self.component_mask(width));
+            ComponentDecode::Inline(self.component_width(width, mask, desc.sign_bit))
+        }
+    }
+
+    fn format_decoder(&mut self) -> u32 {
+        if let Some(f) = self.s.m.format_function("xcl.fmt.decode") { return f; }
+        let caller = self.cur();
+        let block = self.s.m.new_block();
+        self.s.m.set_block(block);
+        let word = self.s.m.i32();
+        let [v, w, ty] = std::array::from_fn(|_| self.s.m.phi(word));
+        let mask = self.component_mask(w);
+        let sign_bit = self.andc(ty, 1);
+        let width = self.component_width(w, mask, sign_bit);
+        let class = self.andc(ty, 6);
+        let isint = self.cmpc(Pred::Eq, class, 4);
+        let normalized = self.cmpc(Pred::ULt, ty, 2);
+        let float_format = self.cmpc(Pred::Eq, ty, 6);
+        let result = self.decode_component(v, width, normalized, isint, float_format);
+        self.s.m.finish_format_function(caller, "xcl.fmt.decode", result)
+    }
+
+    fn fmt_decode_val(&mut self, v: Value, desc: &FmtDesc, decode: ComponentDecode, cge: Value, dflt: Value) -> Value {
+        let res = match decode {
+            ComponentDecode::Shared(width) => {
+                let f = self.format_decoder();
+                self.s.m.call(f, &[v, width, desc.ty])
+            }
+            ComponentDecode::Inline(width) => self.decode_component(v, width, desc.normalized, desc.isint, desc.float_format),
+        };
+        self.sel(cge, dflt, res)
+    }
+
+    fn decode_component(&mut self, v: Value, width: ComponentWidth, normalized: Value, isint: Value, float_format: Value) -> Value {
+        let ComponentWidth { sh, norm_max, w16, w32, half_shift } = width;
         let x = self.bin(BinOp::Shl, v, sh);
         let x = self.bin(BinOp::AShr, x, sh);
         // The sign-extension shift is zero for unsigned types. Normalized and
@@ -942,11 +1005,10 @@ impl Lw {
         let qnan = self.c(0x7fc0_0000);
         let flt = self.sel(canonical, qnan, hb);
         let flt = self.sel(w32, v, flt);
-        let converted = self.sel(desc.normalized, norm, scaled);
+        let converted = self.sel(normalized, norm, scaled);
         let converted = self.bits(converted);
-        let res = self.sel(desc.isint, x, converted);
-        let res = self.sel(desc.float_format, flt, res);
-        self.sel(cge, dflt, res)
+        let res = self.sel(isint, x, converted);
+        self.sel(float_format, flt, res)
     }
     fn fmt_comp(&mut self, r: &[Value; 4], desc: &FmtDesc, c: u32) -> Value {
         let mut off = self.c(0);
@@ -958,24 +1020,7 @@ impl Lw {
         let w = self.lshrc(desc.info, (8 + 6 * c) & 31);
         let w = self.andc(w, 63);
         let v = self.bits_at(r, off, w);
-        let k32 = self.c(32);
-        let sh = self.sub(k32, w);
-        let sh = self.andc(sh, 31);
-        let w31 = self.andc(w, 31);
-        let one = self.c(1);
-        let mu = self.bin(BinOp::Shl, one, w31);
-        let mu = self.sub(mu, one);
-        let signed = self.nz(desc.sign_bit);
-        let zero = self.c(0);
-        let sh = self.sel(signed, sh, zero);
-        let max = self.bin(BinOp::LShr, mu, desc.sign_bit);
-        let norm_max = self.uitof(max);
-        let w11 = self.cmpc(Pred::Eq, w, 11);
-        let w16 = self.cmpc(Pred::Eq, w, 16);
-        let w32 = self.cmpc(Pred::Eq, w, 32);
-        let four = self.c(4);
-        let five = self.c(5);
-        let half_shift = self.sel(w11, four, five);
+        let decode = self.component_decode(w, None, desc);
         let cge = self.cmpc(Pred::ULe, desc.n, c);
         let dflt = if c == 3 {
             let a = self.c(1);
@@ -984,7 +1029,7 @@ impl Lw {
         } else {
             self.c(0)
         };
-        self.fmt_decode_val(v, desc, sh, norm_max, w16, w32, half_shift, cge, dflt)
+        self.fmt_decode_val(v, desc, decode, cge, dflt)
     }
     /// Decodes a single dynamically chosen component `ci` (0..3) from `r` (used for
     /// 2- and 3-component `FormatLoad`s so unused channels are not decoded).
@@ -1011,30 +1056,14 @@ impl Lw {
         let w = self.bin(BinOp::LShr, desc.info, sh_info);
         let w = self.andc(w, 63);
         let v = self.bits_at(r, off, w);
-        let k32 = self.c(32);
-        let sh = self.sub(k32, w);
-        let sh = self.andc(sh, 31);
-        let w31 = self.andc(w, 31);
-        let one = self.c(1);
-        let mu = self.bin(BinOp::Shl, one, w31);
-        let mu = self.sub(mu, one);
-        let signed = self.nz(desc.sign_bit);
-        let zero = self.c(0);
-        let sh = self.sel(signed, sh, zero);
-        let max = self.bin(BinOp::LShr, mu, desc.sign_bit);
-        let norm_max = self.uitof(max);
-        let w11 = self.cmpc(Pred::Eq, w, 11);
-        let w16 = self.cmpc(Pred::Eq, w, 16);
-        let w32 = self.cmpc(Pred::Eq, w, 32);
-        let four = self.c(4);
-        let five = self.c(5);
-        let half_shift = self.sel(w11, four, five);
+        let decode = self.component_decode(w, None, desc);
         let cge = self.cmp(Pred::ULe, desc.n, ci);
         let is3 = self.cmpc(Pred::Eq, ci, 3);
         let onef = self.c(0x3F80_0000);
+        let one = self.c(1);
         let one_val = self.sel(desc.isint, one, onef);
         let dflt = self.sel(is3, one_val, z);
-        self.fmt_decode_val(v, desc, sh, norm_max, w16, w32, half_shift, cge, dflt)
+        self.fmt_decode_val(v, desc, decode, cge, dflt)
     }
     fn dst_sel(&mut self, c: &[Value; 4], sel: Value, isint: Value) -> Value {
         let k4 = self.c(4);
@@ -1145,6 +1174,18 @@ impl Lw {
         }
         res
     }
+    fn format_encoder(&mut self) -> u32 {
+        use super::module::FORMAT_ENCODER;
+        if let Some(f) = self.s.m.format_function(FORMAT_ENCODER) { return f; }
+        let caller = self.cur();
+        let block = self.s.m.new_block();
+        self.s.m.set_block(block);
+        let word = self.s.m.i32();
+        let [v, info, w] = std::array::from_fn(|_| self.s.m.phi(word));
+        let result = self.fmt_encode(v, info, w);
+        self.s.m.finish_format_function(caller, FORMAT_ENCODER, result)
+    }
+
     fn fmt_pack(&mut self, v: [Value; 4], info: Value) -> [Value; 4] {
         let widths = std::array::from_fn(|c| {
             let field = self.lshrc(info, 8 + 6 * c as u32);
@@ -1180,7 +1221,8 @@ impl Lw {
         self.s.m.add_incoming(left, four, start);
 
         let width = self.andc(layout, 63);
-        let encoded = self.fmt_encode(queue[0], info, width);
+        let encoder = self.format_encoder();
+        let encoded = self.s.m.call(encoder, &[queue[0], info, width]);
         let next = [queue[1], queue[2], queue[3], encoded];
         let next_layout = self.lshrc(layout, 6);
         let next_left = self.addc(left, u32::MAX);
@@ -1268,9 +1310,8 @@ impl Lw {
     // ------------------------------------------------------------ SMEM
 
     /// Select the carried window before deriving the safe slot and byte limit.
-    fn scalar_flat_read(&mut self, hi: Value, carry: Value, aligned: Value, count: u32, limit: Value, coherent: bool) -> (Vec<Value>, Value) {
+    fn scalar_flat_read(&mut self, hi: Value, carry: Value, aligned: Value, count: u32, limit: Value, coherent: bool, uma: Value) -> (Vec<Value>, Value) {
         let z = self.c(0);
-        let uma = self.uma_base();
         let distance = self.sub(hi, uma);
         let null_hi = self.cmpc(Pred::Eq, hi, 0);
         let w0 = self.sel(null_hi, z, distance);
@@ -1289,6 +1330,115 @@ impl Lw {
         // No unsigned byte offset is less than zero. A zero limit masks all
         // dwords of an invalid window with the ordinary SMEM bounds check.
         (vals, self.sel(valid, limit, z))
+    }
+
+    fn scalar_buffer_words(&mut self, d0: Value, d1: Value, d2: Value, off: Value, count: u32, flat: Option<(bool, Value)>, pc: u64) -> Vec<Value> {
+        let st = self.lshrc(d1, 16);
+        let st = self.andc(st, 0x3FFF);
+        let sz = self.cmpc(Pred::Eq, st, 0);
+        let lim = self.mul(d2, st);
+        let lim = self.sel(sz, d2, lim);
+        let base = self.add(d0, off);
+        let base_aligned = self.andc(base, !3);
+        let (raw, lim) = if let Some((coherent, uma)) = flat {
+            let hi = self.andc(d1, 0xffff);
+            let carry = self.cmp(Pred::ULt, base, d0);
+            self.scalar_flat_read(hi, carry, base_aligned, count, lim, coherent, uma)
+        } else {
+            if self.mem_stats {
+                let first = self.cmp(Pred::ULt, off, lim);
+                self.count_in_range(first);
+            }
+            let raw = self.mem_ld_chunks(base_aligned, count);
+            // (a V# on the constant data in the code)
+            let raw = if self.code_loads.contains_key(&pc) {
+                let hi = self.andc(d1, 0xFFFF);
+                self.rodata_loads(pc, hi, base_aligned, raw)
+            } else {
+                raw
+            };
+            (raw, lim)
+        };
+        let z = self.c(0);
+        (0..count)
+            .map(|i| {
+                let o = self.addc(off, 4 * i);
+                let ok = self.cmp(Pred::ULt, o, lim);
+                self.sel(ok, raw[i as usize], z)
+            })
+            .collect::<Vec<_>>()
+    }
+
+    fn raw_heap_quad(&mut self, window: Value, addr: Value, coherent: bool) -> Vec<Value> {
+        let caller = self.cur();
+        let word = self.s.m.i32();
+        let f = if let Some(f) = self.s.m.heap_quad_function() { f } else {
+            let block = self.s.m.new_block();
+            self.s.m.set_block(block);
+            let w = self.s.m.phi(word);
+            let a = self.s.m.phi(word);
+            let ptr = self.s.m.ptr(word, 0);
+            let outs = [0; 3].map(|_| self.s.m.phi(ptr));
+            let valid = self.cmpc(Pred::ULt, w, self.mems.len() as u32);
+            let zero = self.c(0);
+            let safe = self.sel(valid, w, zero);
+            let slot = self.addc(safe, crate::gpu::recomp::MEM_HEAP_BASE);
+            let handle = self.s.heap_raw_buffer_uav(slot, coherent);
+            let mut vals = self.s.raw_load(handle, a, 15);
+            for v in &mut vals { *v = self.sel(valid, *v, zero); }
+            for (&p, &v) in outs.iter().zip(&vals[1..]) { self.s.m.store(p, v, 4); }
+            self.s.m.finish_heap_load(caller, super::module::RAW_HEAP_QUAD, 2, 4, vals[0])
+        };
+        self.call_heap_load(f, &[window, addr], 4)
+    }
+
+    fn shared_scalar_words(&mut self, desc: [Value; 3], off: Value, coherent: bool, uma: Value, count: u32) -> Vec<Value> {
+        let [d0, d1, d2] = desc;
+        let caller = self.cur();
+        let n = count as usize;
+        let word = self.s.m.i32();
+        let f = if let Some(f) = self.s.m.scalar_load_function(count) { f } else {
+            let body = self.s.m.new_block();
+            self.s.m.set_block(body);
+            let [lo, desc, records, offset, base] = std::array::from_fn(|_| self.s.m.phi(word));
+            let mut outputs = Vec::with_capacity(n - 1);
+            if n > 1 {
+                let ptr = self.s.m.ptr(word, 0);
+                outputs.extend((1..n).map(|_| self.s.m.phi(ptr)));
+            }
+            let result = self.scalar_buffer_words(lo, desc, records, offset, count, Some((coherent, base)), 0);
+            for (&ptr, &value) in outputs.iter().zip(&result[1..]) {
+                self.s.m.store(ptr, value, 4);
+            }
+            self.s.m.finish_scalar_load_function(caller, count, result[0])
+        };
+        self.call_heap_load(f, &[d0, d1, d2, off, uma], n)
+    }
+
+    fn call_heap_load(&mut self, f: u32, inputs: &[Value], n: usize) -> Vec<Value> {
+        let mut args = [inputs[0]; 8];
+        let outputs = inputs.len();
+        let end = outputs + n - 1;
+        args[..outputs].copy_from_slice(inputs);
+        // A lane reuses these entry-block locals across calls. Read each result
+        // into SSA before the following call can overwrite the slots.
+        if n > 1 {
+            let caller = self.cur();
+            let word = self.s.m.i32();
+            self.s.m.set_block(self.init.entry);
+            let before = self.s.m.set_insert_before_term(true);
+            for (arg, slot) in args[outputs..end].iter_mut().zip(&mut self.scalar_outputs) {
+                *arg = *slot.get_or_insert_with(|| self.s.m.alloca(word, 4));
+            }
+            self.s.m.set_insert_before_term(before);
+            self.s.m.set_block(caller);
+        }
+        let args = &args[..end];
+        let mut result = Vec::with_capacity(n);
+        let call = self.s.m.call(f, args);
+        result.push(call);
+        result.extend(args[outputs..].iter().map(|&ptr| self.s.m.scalar_call_output(ptr, call)));
+        result
     }
 
     pub fn smem(&mut self, d: &Decoded, name: &str) -> LResult<()> {
@@ -1323,40 +1473,15 @@ impl Lw {
             if flat.is_none() {
                 self.buffer_window(d0, d1, &[Ea::U(k), Ea::U(soff)], false);
             }
-            let st = self.lshrc(d1, 16);
-            let st = self.andc(st, 0x3FFF);
-            let sz = self.cmpc(Pred::Eq, st, 0);
-            let lim = self.mul(d2, st);
-            let lim = self.sel(sz, d2, lim);
-            let base = self.add(d0, off);
-            let base_aligned = self.andc(base, !3);
-            let (raw, lim) = if let Some(coherent) = flat {
-                let hi = self.andc(d1, 0xffff);
-                let carry = self.cmp(Pred::ULt, base, d0);
-                self.scalar_flat_read(hi, carry, base_aligned, count, lim, coherent)
-            } else {
-                if self.mem_stats {
-                    let first = self.cmp(Pred::ULt, off, lim);
-                    self.count_in_range(first);
+            let flat = flat.map(|coherent| (coherent, self.uma_base()));
+            match flat {
+                Some((coherent, uma)) if self.shared_scalar_widths & count != 0 && (count == 1 || self.whole_entry_loads) && !self.s.rov
+                    && self.rodata.iter().all(|r| r.1.is_empty())
+                    && (self.s.m.const_u64(d0).is_none() || self.s.m.const_u64(d1).is_none()) => {
+                    self.shared_scalar_words([d0, d1, d2], off, coherent, uma, count)
                 }
-                let raw = self.mem_ld_chunks(base_aligned, count);
-                // (a V# on the constant data in the code)
-                let raw = if self.code_loads.contains_key(&d.pc) {
-                    let hi = self.andc(d1, 0xFFFF);
-                    self.rodata_loads(d.pc, hi, base_aligned, raw)
-                } else {
-                    raw
-                };
-                (raw, lim)
-            };
-            let z = self.c(0);
-            (0..count)
-                .map(|i| {
-                    let o = self.addc(off, 4 * i);
-                    let ok = self.cmp(Pred::ULt, o, lim);
-                    self.sel(ok, raw[i as usize], z)
-                })
-                .collect::<Vec<_>>()
+                _ => self.scalar_buffer_words(d0, d1, d2, off, count, flat, d.pc),
+            }
         } else {
             // a repeat of a load nothing has changed since: its values (`reload`)
             let slot = self.reload.map(|r| super::reload::VAR_RELOAD + 16 * r.slot);
@@ -1581,17 +1706,7 @@ impl Lw {
                     let v_raw = self.sel(sz, w[0], x);
                     let vm = self.and(v_raw, c1.mu);
                     let v = self.sel(c1.big, v_raw, vm);
-                    let dec = self.fmt_decode_val(
-                        v,
-                        &c1.desc,
-                        c1.sh,
-                        c1.norm_max,
-                        c1.w16,
-                        c1.w32,
-                        c1.half_shift,
-                        c1.cge,
-                        c1.dflt,
-                    );
+                    let dec = self.fmt_decode_val(v, &c1.desc, c1.decode, c1.cge, c1.dflt);
                     let s_val = self.sel(c1.s1, c1.one_val, dec);
                     let s_val = self.selc(c1.s0, 0, s_val);
                     let z = self.c(0);
@@ -3058,6 +3173,100 @@ mod stage_guard_tests {
         }
     }
 
+    #[test]
+    fn wide_heap_loads_share_one_transaction_and_reuse_output_slots() {
+        for (op, width, helper) in [
+            ("S_BUFFER_LOAD_DWORDX2", 2, "xcl.sbuf.word2"),
+            ("S_BUFFER_LOAD_DWORDX4", 4, "xcl.sbuf.word4"),
+            ("S_LOAD_DWORDX4", 4, "xcl.raw.word4"),
+        ] {
+            let code = prog(&[
+                (op, "ENC_SMEM", &[("SDATA", 20), ("SBASE", 6), ("OFFSET", 8), ("SOFFSET", 125)]),
+                (op, "ENC_SMEM", &[("SDATA", 24), ("SBASE", 2), ("OFFSET", 4), ("SOFFSET", 125)]),
+                (op, "ENC_SMEM", &[("SDATA", 28), ("SBASE", 4), ("OFFSET", 16), ("SOFFSET", 125)]),
+                ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 24 + width - 1)]),
+                ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 28 + width - 1)]),
+                ("BUFFER_STORE_DWORDX2", "ENC_MUBUF", &[("VDATA", 0), ("SRSRC", 2), ("SOFFSET", 128)]),
+            ]);
+            let mut options = opts(true, true);
+            options.mem_windows = 16 | crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT;
+            let cs = CsInterface { threads: [128, 1, 1], user_sgprs: 12, tgid: [true, false, false], tg_size: false, tid_components: 1 };
+            let k = kernel::translate_compute(&code, options, &cs).unwrap();
+            validate::validate(&k.dxil).unwrap();
+            let dis = validate::disassemble(&k.dxil).unwrap();
+            assert_eq!(dis.matches(&format!("call i32 @{helper}(")).count(), 2);
+            let (_, body) = dis.split_once(&format!("define internal i32 @{helper}(")).unwrap();
+            let (body, _) = body.split_once("\n}").unwrap();
+            assert_eq!(body.matches("call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(").count(), 1);
+            assert_eq!(body.matches("store i32 ").count(), width as usize - 1);
+            assert_eq!(dis.matches("alloca i32").count(), width as usize - 1);
+        }
+    }
+
+
+    #[test]
+    fn guarded_quad_passes_an_invalid_window_for_inactive_lanes() {
+        let code = prog(&[
+            ("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 8)]),
+            ("BUFFER_LOAD_DWORDX4", "ENC_MUBUF", &[("VDATA", 4), ("VADDR", 2), ("SRSRC", 3), ("SOFFSET", 128), ("IDXEN", 1)]),
+        ]);
+        let mut options = opts(false, false);
+        options.mem_windows = 16 | crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT;
+        let k = kernel::translate_full(&code, options).unwrap();
+        validate::validate(&k.dxil).unwrap();
+        let dis = validate::disassemble(&k.dxil).unwrap();
+        let select = dis.lines().find(|l| l.contains("select i1 ") && l.ends_with(", i32 16")).unwrap();
+        let (window, _) = select.trim().split_once(" = ").unwrap();
+        assert!(dis.contains(&format!("call i32 @xcl.raw.word4(i32 {window},")));
+    }
+
+    #[test]
+    fn whole_kernel_wide_heap_loads_keep_both_results() {
+        let code = prog(&[
+            ("S_BUFFER_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 24), ("SBASE", 2), ("OFFSET", 4), ("SOFFSET", 125)]),
+            ("S_BUFFER_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 28), ("SBASE", 4), ("OFFSET", 16), ("SOFFSET", 125)]),
+        ]);
+        let mut options = opts(false, false);
+        options.mem_windows = 16 | crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT;
+        let k = kernel::translate_full(&code, options).unwrap();
+        validate::validate(&k.dxil).unwrap();
+        let dis = validate::disassemble(&k.dxil).unwrap();
+        assert_eq!(dis.matches("call i32 @xcl.sbuf.word4(").count(), 2);
+        assert!(k.dispatch_chain.is_none());
+    }
+
+    #[test]
+    fn repeated_scalar_heap_reads_share_their_checked_load() {
+        let code = prog(&[
+            ("S_BUFFER_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 24), ("SBASE", 12), ("OFFSET", 4), ("SOFFSET", 125)]),
+            ("S_BUFFER_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 25), ("SBASE", 16), ("OFFSET", 16), ("SOFFSET", 125)]),
+        ]);
+        let mut options = opts(false, false);
+        options.mem_windows = 16 | crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT;
+        let k = kernel::translate_full(&code, options).unwrap();
+        validate::validate(&k.dxil).unwrap();
+        let dis = validate::disassemble(&k.dxil).unwrap();
+        assert_eq!(dis.matches("call i32 @xcl.sbuf.word(").count(), 2);
+        let (_, body) = dis.split_once("define internal i32 @xcl.sbuf.word(").unwrap();
+        let (body, _) = body.split_once("\n}").unwrap();
+        assert_eq!(body.matches("call %dx.types.Handle @dx.op.createHandleFromHeap(").count(), 1);
+        assert_eq!(body.matches("call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(").count(), 1);
+    }
+    #[test]
+    fn dynamic_format_channels_share_their_decoder() {
+        for (op, enc, dynamic) in [
+            ("BUFFER_LOAD_FORMAT_XYZW", "ENC_MUBUF", true),
+            ("TBUFFER_LOAD_FORMAT_X", "ENC_MTBUF", false),
+        ] {
+            let mut fields = vec![("VDATA", 4), ("VADDR", 2), ("SRSRC", 3), ("SOFFSET", 128), ("IDXEN", 1)];
+            if !dynamic { fields.push(("FORMAT", 28)); }
+            let code = prog(&[(op, enc, &fields)]);
+            let k = kernel::translate_full(&code, opts(false, false)).unwrap();
+            validate::validate(&k.dxil).unwrap();
+            let dis = validate::disassemble(&k.dxil).unwrap();
+            assert_eq!(dis.matches("call i32 @xcl.fmt.decode(").count(), if dynamic { 4 } else { 0 });
+        }
+    }
     fn cs_iface() -> CsInterface {
         CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 }
     }

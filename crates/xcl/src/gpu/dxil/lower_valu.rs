@@ -1355,7 +1355,9 @@ impl Lw {
                 (ins.first().is_some_and(|o| is_vgpr(o)), ins.get(1).is_some_and(|o| is_vgpr(o)))
             };
             let (el, eh) = self.exec_mask();
-            let qbase = self.andc(self.lane, !3);
+            // All four members occupy the same EXEC word. Mask the positioned
+            // comparison bits together, before OR-reducing across live lanes.
+            let exec_word = if self.wave64 { self.sel(self.upper, eh, el) } else { el };
             let mut q = self.c(0);
             for p in 0..4u32 {
                 let kp = self.c(p);
@@ -1370,14 +1372,11 @@ impl Lw {
                     ub
                 };
                 let cp = self.vopc_cond(d, opn, ty, qa, qb, m)?;
-                let lp = self.or(qbase, kp);
-                let ap = self.lanebit_at(el, eh, lp);
-                let bp = self.land(ap, cp);
-                let up = self.u(bp);
+                let up = self.u(cp);
                 let sh = self.shlc(up, p);
                 q = self.or(q, sh);
             }
-            let (mut lo, mut hi) = self.ballot_ps_quad(q);
+            let (mut lo, mut hi) = self.ballot_ps_quad(q, Some(exec_word));
             let own_cond = self.vopc_cond(d, opn, ty, ua, ub, m)?;
             let own_active = self.act();
             let own_bit = self.land(own_active, own_cond);

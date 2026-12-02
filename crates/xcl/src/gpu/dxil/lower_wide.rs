@@ -745,39 +745,8 @@ impl Lw {
 
     /// `f32_to_f16_rm(f, 0)`: binary32 → binary16, round to nearest even (software).
     pub fn f32_to_f16_rne(&mut self, f: Value) -> Value {
-        let x = self.bits(f);
-        let ax = self.andc(x, 0x7fff_ffff);
-        let sign = self.lshrc(x, 16);
-        let sign = self.andc(sign, 0x8000);
-
-        // At 0.5, adjacent binary32 values are one binary16 subnormal
-        // apart (2^-24). A single round-to-nearest add supplies the
-        // subnormal significand, including ties at zero and min normal.
-        let magnitude = self.f(ax);
-        let bias = self.fc(0.5);
-        let biased = self.fadd(magnitude, bias);
-        let biased = self.bits(biased);
-        let subnormal = self.addc(biased, 0u32.wrapping_sub(0x3f00_0000));
-
-        // Drop 13 significand bits. Adding half an ulp minus one, plus the
-        // retained low bit, rounds a tie to even. Rebase the exponent in
-        // the same add; a rounded significand carry reaches the exponent.
-        let retained = self.lshrc(ax, 13);
-        let odd = self.andc(retained, 1);
-        let rounded = self.addc(ax, 0xc800_0fff);
-        let rounded = self.add(rounded, odd);
-        let normal = self.lshrc(rounded, 13);
-        let small = self.cmpc(Pred::ULt, ax, 0x3880_0000);
-        let finite = self.sel(small, subnormal, normal);
-
-        let nan = self.cmpc(Pred::UGt, ax, 0x7f80_0000);
-        let payload = self.andc(retained, 0x01ff);
-        let quiet_nan = self.orc(payload, 0x7e00);
-        let infinity = self.c(0x7c00);
-        let overflow = self.sel(nan, quiet_nan, infinity);
-        let large = self.cmpc(Pred::UGe, ax, 0x4780_0000);
-        let magnitude = self.sel(large, overflow, finite);
-        self.or(sign, magnitude)
+        let bits = self.bits(f);
+        self.s.m.half_rne(bits)
     }
 
     /// `f32_to_f16_rm`: binary32 → binary16 under MODE[3:2] `rm` (0 RNE, 1 +inf, 2 -inf, 3 RTZ).
@@ -970,7 +939,7 @@ impl Lw {
                     let sh = self.shlc(up, p);
                     q = self.or(q, sh);
                 }
-                let (lo, hi) = self.ballot_ps_quad(q);
+                let (lo, hi) = self.ballot_ps_quad(q, None);
                 if self.wave64 {
                     self.write64(&dst, lo, hi);
                 } else {
