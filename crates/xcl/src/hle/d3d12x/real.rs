@@ -6232,10 +6232,7 @@ fn big_compile_headroom(dxil_len: usize) -> u64 {
 
 /// That much commit is free (true when that is not known).
 pub(super) fn big_compile_commit_free(need: u64) -> bool {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    unsafe { GlobalMemoryStatusEx(&mut m) == 0 || m.ullAvailPageFile >= need }
+    crate::gpu::recomp::dxc::commit_free().is_none_or(|free| free >= need)
 }
 
 /// The driver compiles of a split program's pieces (`largest`: the biggest one's DXIL) that go

@@ -776,7 +776,7 @@ pub fn memory_reserve() -> u64 {
     RESERVE_GB.load(Ordering::Relaxed) << 30
 }
 
-/// Available page-file commit bytes from Windows, or `None` if the query fails.
+/// The memory compiles can still take in bytes (`memory_left`), or `None` if the query fails.
 pub fn commit_free() -> Option<u64> {
     avail_page_file()
 }
@@ -830,12 +830,18 @@ impl Drop for MemorySlot {
     }
 }
 
-/// Available page-file commit bytes from Windows, or `None` if the query fails.
+/// `memory_left` of this system, or `None` if the query fails.
 fn avail_page_file() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile)
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| memory_left(&m, crate::util::under_wine()))
+}
+
+/// The commit left; under Wine, whose commit is RAM plus swap, the RAM available (Linux's
+/// `MemAvailable`).
+fn memory_left(m: &windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX, wine: bool) -> u64 {
+    if wine { m.ullAvailPhys } else { m.ullAvailPageFile }
 }
 
 /// Before a compile: with 6 GB of commit left or more, plus 1 GB for every compile already
@@ -2356,6 +2362,15 @@ mod memory_gate_tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Barrier;
     use std::time::Duration;
+
+    #[test]
+    fn under_wine_the_memory_left_is_the_ram_available_not_ram_plus_swap() {
+        let mut m: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.ullAvailPhys = 33 << 30;
+        m.ullAvailPageFile = 74 << 30;
+        assert_eq!(memory_left(&m, true), 33 << 30);
+        assert_eq!(memory_left(&m, false), 74 << 30);
+    }
 
     #[test]
     fn tight_commit_headroom_bounds_concurrent_admissions() {

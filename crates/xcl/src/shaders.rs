@@ -3540,20 +3540,13 @@ impl ComputeCoverage<'_> {
 
 /// `XCL_PREPARE_WORKERS`: the processes that build a pack's compute pipelines before a title
 /// starts (1: in this process, as before). Unset: the logical processors less four, and no
-/// more than 3 GB of the commit the system has left for each.
+/// more than 3 GB of the commit the system has left for each (`dxc::commit_free`).
 fn prepare_workers() -> usize {
     if let Some(n) = std::env::var("XCL_PREPARE_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()) {
         return n.clamp(1, 32);
     }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let (used, limit) = crate::host::system_commit();
-    workers_for_commit(cores, used, limit)
-}
-
-/// The workers for `cores` logical processors and the system's commit charge `used` and its
-/// `limit`, both in bytes as `host::system_commit` gives them.
-fn workers_for_commit(cores: usize, used: u64, limit: u64) -> usize {
-    workers_for(cores, limit.saturating_sub(used) >> 20)
+    workers_for(cores, recomp::dxc::commit_free().unwrap_or(0) >> 20)
 }
 
 /// The workers for `cores` logical processors (threads, not cores) and `free_mb` of commit left.
@@ -4872,17 +4865,6 @@ mod tests {
         assert_eq!(workers_for(2, 100_000), 1);
         assert_eq!(workers_for(64, 1_000_000), 32);
         assert_eq!(workers_for(32, 0), 1);
-    }
-
-    /// The commit figures come in bytes: 6 GiB left on 16 logical processors is room for two
-    /// workers, not twelve; a commit that is not known (0, 0) gives one.
-    #[test]
-    fn preparation_workers_take_the_commit_left_in_bytes() {
-        const GIB: u64 = 1 << 30;
-        assert_eq!(workers_for_commit(16, 10 * GIB, 16 * GIB), 2);
-        assert_eq!(workers_for_commit(16, 0, 64 * GIB), 12);
-        assert_eq!(workers_for_commit(16, 0, 0), 1);
-        assert_eq!(workers_for_commit(16, 20 * GIB, 16 * GIB), 1);
     }
 
     /// A builder's progress line gives its record count; its other lines give none.
