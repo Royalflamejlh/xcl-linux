@@ -3151,6 +3151,9 @@ fn forget_pso(pso: usize) {
     super::device_x::forget_base(pso);
     // the compute pass goes with the last user of its entry (`Drop for TwoPassPso`)
     let gone = TWO_PASS.lock().unwrap().as_mut().and_then(|m| m.remove(&pso));
+    if let Some(tp) = &gone {
+        native_mesh_trace(|| format!("two-pass entry at {pso:#x} forgotten on release (native: {}, other users: {})", tp.native.get().is_some(), std::sync::Arc::strong_count(tp) - 1));
+    }
     drop(gone);
 }
 
@@ -10117,7 +10120,11 @@ impl Drop for TwoPassPso {
         // lists in flight may bind it: `late_release` lets it go once the queues are past them
         super::late_release::hold_pipeline(self.compute);
         if let Some(native) = self.native.take() {
-            super::late_release::hold_pipeline(native.pso.into_raw() as usize);
+            let raw = native.pso.into_raw() as usize;
+            native_mesh_trace(|| format!("native pipeline {raw:#x} let go (two-pass entry dropped)"));
+            if !native_mesh_keep() {
+                super::late_release::hold_pipeline(raw);
+            }
         }
     }
 }
@@ -10859,7 +10866,10 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     let mesh_pso = mesh_pso.into_raw();
     *ppv = mesh_pso;
     note_pso_rs(mesh_pso, mesh_rs);
-    TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(mesh_pso as usize, std::sync::Arc::new(TwoPassPso { native: Default::default(), compute: compute as usize, compute_rs: chain_rs.unwrap_or(rs as usize), mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, kind }));
+    let replaced = TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(mesh_pso as usize, std::sync::Arc::new(TwoPassPso { native: Default::default(), compute: compute as usize, compute_rs: chain_rs.unwrap_or(rs as usize), mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, kind }));
+    if let Some(old) = replaced {
+        native_mesh_trace(|| format!("two-pass entry at {:#x} replaced (the old one had a native pipeline: {})", mesh_pso as usize, old.native.get().is_some()));
+    }
     let n = TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
     if n < 5 || n % 1000 == 0 || pso_trace() {
         let pieces = tp.cs_chain.as_ref().filter(|_| chain_rs.is_some()).map_or(String::new(), |c| format!(" in {} pieces", c.pieces.len()));
@@ -11217,6 +11227,7 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
                     }
                 }
                 if let Ok(native) = result {
+                    native_mesh_trace(|| format!("native pipeline {:#x} for {:#x}", native.pso.as_raw() as usize, *ppv as usize));
                     let _ = pipeline.native.set(native);
                 }
             }
@@ -11227,6 +11238,20 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
         }
     }
     Some(hr)
+}
+
+/// `XCL_NATIVE_MESH_KEEP=1`: a native mesh pipeline is never let go (finding a use after release)
+fn native_mesh_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_NATIVE_MESH_KEEP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `XCL_NATIVE_MESH_TRACE=1`: log when two-pass entries and their native pipelines go
+fn native_mesh_trace(line: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("XCL_NATIVE_MESH_TRACE").is_ok_and(|v| v.trim() == "1")) {
+        crate::xlog_info!("D3D12.X: native mesh trace: {}", line());
+    }
 }
 
 /// `XCL_NATIVE_MESH_SET`: which mesh programs may go native, for finding one: `k/m` takes those
