@@ -1866,6 +1866,12 @@ fn two_pass_batch() -> bool {
     two_pass_mode() >= 1
 }
 
+/// `XCL_NATIVE_MESH_INDIRECT=0`: indirect mesh draws take the two passes even with a native pipeline
+fn native_mesh_indirect() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_NATIVE_MESH_INDIRECT").map_or(true, |v| v.trim() != "0"))
+}
+
 /// `XCL_TWO_PASS_BATCH=2`: runs of two-pass draws are deferred (`flush_two_pass`).
 pub(super) fn two_pass_defer() -> bool {
     two_pass_mode() == 2
@@ -3826,7 +3832,7 @@ unsafe fn execute_indirect_snapshot(
         };
         // Keep the existing GPU bounds pass until a native launch can check its arguments.
         // The final call still uses the title's count, so it executes only the live records.
-        if let Some(native) = tp.native.get() {
+        if let Some(native) = tp.native.get().filter(|_| native_mesh_indirect()) {
             if max > 0 {
                 let src = commands_at.filter(|&(_, n)| max as u64 * u64::from(msig.byte_stride) <= n as u64);
                 let count_source = if count_buf == 0 { Some(None) } else { count_at.map(Some) };
