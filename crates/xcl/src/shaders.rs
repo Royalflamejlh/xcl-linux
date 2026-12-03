@@ -1964,6 +1964,39 @@ impl Claim {
     }
 }
 
+/// Memory left (`dxc::commit_free`) under which a cold driver compile of the pass waits to start.
+const COMPILE_FLOOR: u64 = 6 << 30;
+
+/// The longest a worker waits at `COMPILE_FLOOR` with no compile of its own process running.
+const FLOOR_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a compile waits at the floor: while this process has others `running` (they end and
+/// free their memory), and in a `worker` (other processes compile too) for `FLOOR_WAIT` at most.
+fn floor_waits(left: Option<u64>, running: usize, worker: bool, waited: std::time::Duration) -> bool {
+    left.is_some_and(|left| left < COMPILE_FLOOR) && (running > 0 || worker && waited < FLOOR_WAIT)
+}
+
+/// Before a cold driver compile of the pass under Wine: `floor_waits`, said in the log.
+fn wait_for_compile_floor(running: &Mutex<usize>) {
+    if !crate::util::under_wine() {
+        return;
+    }
+    let worker = std::env::var_os("XCL_PRECOMPILE_SLICE").is_some();
+    let running = || *running.lock().unwrap_or_else(|e| e.into_inner());
+    let start = std::time::Instant::now();
+    let left = recomp::dxc::commit_free();
+    if !floor_waits(left, running(), worker, start.elapsed()) {
+        return;
+    }
+    crate::xlog_warn!("Shader preparation: {} MB of memory left, under {} MB: compiles wait ({} running in this process)",
+        left.unwrap_or(0) >> 20, COMPILE_FLOOR >> 20, running());
+    while floor_waits(recomp::dxc::commit_free(), running(), worker, start.elapsed()) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    crate::xlog_info!("Shader preparation: compiles go on after {:.0} s, {} MB of memory left",
+        start.elapsed().as_secs_f64(), recomp::dxc::commit_free().unwrap_or(0) >> 20);
+}
+
 struct RunningPermit<'a> {
     state: &'a (Mutex<usize>, std::sync::Condvar),
 }
@@ -1992,6 +2025,18 @@ mod running_permit_tests {
     use super::RunningPermit;
     use std::sync::{mpsc, Condvar, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn under_the_floor_a_compile_waits_for_its_process_and_a_worker_a_minute_at_most() {
+        use super::{floor_waits, COMPILE_FLOOR, FLOOR_WAIT};
+        let low = Some(COMPILE_FLOOR - 1);
+        assert!(!floor_waits(Some(COMPILE_FLOOR), 3, true, Duration::ZERO));
+        assert!(!floor_waits(None, 3, true, Duration::ZERO));
+        assert!(floor_waits(low, 1, false, FLOOR_WAIT * 10));
+        assert!(!floor_waits(low, 0, false, Duration::ZERO));
+        assert!(floor_waits(low, 0, true, FLOOR_WAIT / 2));
+        assert!(!floor_waits(low, 0, true, FLOOR_WAIT));
+    }
 
     #[test]
     fn unwind_releases_the_slot_and_wakes_a_waiter() {
@@ -2812,6 +2857,9 @@ impl Pipelines {
                 drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
                 return Err(format!("Compute DXIL exceeds the native pipeline size limit ({} bytes)", dxil.len()));
             }
+        }
+        if cached.is_none() {
+            wait_for_compile_floor(&self.running.0);
         }
         let _permit = RunningPermit::enter(&self.running, self.most);
         // (another process may have written the blob while this one waited for its turn)
