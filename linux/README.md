@@ -45,6 +45,7 @@ stack's doc line on `runner::adapter` met in `gpu/recomp/runner.rs` and both are
 without conflicts.
 `main` `0c725d5d` (2026-12-03: #3472, #3743 and thread dumps that keep a frame's DLL loaded while unwound) is merged on top
 without conflicts.
+`main` `a815de93` (2026-12-03) merges #3707 at the head the stack already carried: the tree is unchanged.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
@@ -67,7 +68,7 @@ without conflicts.
 | #3507 (ours) | `8244a3ba` | the driver blob cache answers a missing name from a listing kept in memory: under Wine each missing `gfx-*.pso` listed the folder's 79,155 files (84 s of `getdents64` in 20 s of the title, 0.04 s with it) |
 | #3556 (ours, draft) | `9548353d` | under Wine a pipeline loaded from its driver blob keeps that blob: with `VKD3D_CONFIG=pipeline_library_app_cache` the offline pass wrote a 112-byte blob over each full one it loaded (145 of 145 on a slice), and the pass after that compiled them all again |
 | #3092 | `d40a1540` | a 2 MiB grain for allocator page size two (cherry-picked from its `nvidia-dev` branch, with `nvidia-dev`'s `Uma::block_len` for its test) |
-| #3707 | `7b19e27d` | writes every split-wave helper into its callers: dxil-spirv called `std::terminate()` on the helpers' group-shared pointer arguments (exit 0x3 in under 4 s) |
+| #3707 (merged 2026-12-03, `a815de93`) | `7b19e27d` | writes every split-wave helper into its callers: dxil-spirv called `std::terminate()` on the helpers' group-shared pointer arguments (exit 0x3 in under 4 s) |
 | #1520 | `6159773d` | test only: four list_x barrier tests stop leaking imported heap resource references (a RADV suite poison) |
 
 Merge conflicts were resolved by keeping both sides, except where `main` already does what the pull request did; see each merge commit.
