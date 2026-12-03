@@ -684,11 +684,11 @@ unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], ptr: *mut u8, bytes: u64
                     read(it.pages.as_deref(), it.src, s.size() as usize, |b| {
                         note(first.item, it.src, b);
                         for p in &pieces[range.clone()] {
-                            let (l, row) = (&s.chain.levels[p.level], p.rect.x1 * s.bpe as usize);
-                            let data = s.chain.detile_volume(b, p.level);
-                            for (n, r) in data.chunks_exact(row).enumerate().take(l.height * l.depth) {
-                                std::ptr::copy_nonoverlapping(r.as_ptr(), to.0.add(p.at as usize + n * p.footprint.RowPitch as usize), row);
-                            }
+                            let l = &s.chain.levels[p.level];
+                            let pitch = p.footprint.RowPitch as usize;
+                            // plan_item reserved this whole footprint for this piece.
+                            let dst = std::slice::from_raw_parts_mut(to.0.add(p.at as usize), pitch * l.height * l.depth);
+                            s.chain.detile_volume_into(b, p.level, dst, pitch);
                         }
                     });
                 }

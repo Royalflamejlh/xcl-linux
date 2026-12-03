@@ -4617,17 +4617,14 @@ impl State {
         // submitted (`submit_upload`); a submitted one's vector is used again
         let mut batch: Option<PreparedDirtyBatch> = None;
         let mut recycled_batch: Option<PreparedDirtyBatch> = None;
-        // what the open upload's copies take (window address, CPU address, bytes): their chunks'
-        // hashes, published once it is submitted (`submit_upload`)
-        let mut staged: Vec<(usize, usize, usize)> = Vec::new();
         let mut last_wi: Option<usize> = None;
-        // the copies into the ring (source address, ring offset, bytes), done before their slot is
-        // submitted, by the worker threads when there are many
-        let mut jobs: Vec<(usize, usize, usize)> = Vec::new();
+        // One job per contiguous guest span and reserved ring range. Its window address
+        // identifies the chunks in the hash journal even when the CPU mapping is an alias.
+        let mut jobs = Vec::new();
         // the many small ones first, together (the windows the open slot's dispatches write are
         // UAVs in it until their first copy)
         let mut uavs: Vec<usize> = Vec::new();
-        let single = match self.scatter_small(runs, p, &mut batch, &mut recycled_batch, &mut jobs, &mut staged, &mut uavs) {
+        let single = match self.scatter_small(runs, p, &mut batch, &mut recycled_batch, &mut jobs, &mut uavs) {
             Ok(single) => single,
             Err(step) => return step,
         };
@@ -4654,7 +4651,7 @@ impl State {
                 let to_win_end = (b + crate::gpu::uma::WINDOW) - cur;
                 let (src, len) = self.cpu_span(cur, (n - done).min(to_win_end));
                 let copy = prepare_dirty_copy(cur, len, b, crate::gpu::uma::WINDOW, self.ring_write, STAGING);
-                if let Err(step) = self.ring_room(copy.ring_start + copy.bytes as u64, p, &mut batch, &mut recycled_batch, &mut jobs, &mut staged) {
+                if let Err(step) = self.ring_room(copy.ring_start + copy.bytes as u64, p, &mut batch, &mut recycled_batch, &mut jobs) {
                     return step;
                 }
                 let slot_idx = match batch.as_ref() {
@@ -4677,8 +4674,7 @@ impl State {
                     uavs.swap_remove(k);
                     self.slots[slot_idx].list.ResourceBarrier(&[uav_to_copy(&self.windows[wi].1)]);
                 }
-                jobs.push((src, copy.staging_offset, copy.bytes));
-                staged.push((cur, src, copy.bytes));
+                jobs.push(UploadCopy { window: cur, source: src, offset: copy.staging_offset, bytes: copy.bytes });
                 let staging_res = &self.staging.as_ref().unwrap().0;
                 self.slots[slot_idx].list.CopyBufferRegion(
                     &self.windows[wi].1,
@@ -4692,7 +4688,7 @@ impl State {
             }
         }
         if let Some(batch) = batch {
-            if let Err(outcome) = self.submit_upload(batch, &mut jobs, &mut staged, p, false) {
+            if let Err(outcome) = self.submit_upload(batch, &mut jobs, p, false) {
                 return UploadStep::Done(outcome);
             }
         }
@@ -4709,8 +4705,7 @@ impl State {
         p: *mut u8,
         batch: &mut Option<PreparedDirtyBatch>,
         recycled: &mut Option<PreparedDirtyBatch>,
-        jobs: &mut Vec<(usize, usize, usize)>,
-        staged: &mut Vec<(usize, usize, usize)>,
+        jobs: &mut Vec<UploadCopy>,
     ) -> Result<(), UploadStep> {
         if end.saturating_sub(self.ring_free) <= STAGING as u64 {
             return Ok(());
@@ -4720,7 +4715,7 @@ impl State {
             return Ok(());
         }
         if let Some(ready) = batch.take() {
-            match self.submit_upload(ready, jobs, staged, p, true) {
+            match self.submit_upload(ready, jobs, p, true) {
                 Ok(done) => *recycled = Some(done),
                 Err(outcome) => return Err(UploadStep::Done(outcome)),
             }
@@ -4738,29 +4733,17 @@ impl State {
         )))
     }
 
-    /// Submit the open upload `batch`: the hashes of the chunks its copies take (`staged`: window
-    /// address, CPU address, bytes), read from the title's memory before the copies into the ring
-    /// (`run_copies`; a CPU write in between leaves the chunk changed, and it goes up again), then
-    /// the submit. They become `sent` only once it has its fence (`submit_dirty_batch`). A copy's
-    /// partial chunks at either end get none: they stay changed and go up with the next look.
+    /// Snapshot dirty bytes into the reserved ring and journal their full chunks. The slot's
+    /// fence owns the snapshot and permits publication of the journal (`submit_dirty_batch`).
     unsafe fn submit_upload(
         &mut self,
         mut batch: PreparedDirtyBatch,
-        jobs: &mut Vec<(usize, usize, usize)>,
-        staged: &mut Vec<(usize, usize, usize)>,
+        jobs: &mut Vec<UploadCopy>,
         p: *mut u8,
         reclaim: bool,
     ) -> Result<PreparedDirtyBatch, PreparationOutcome> {
-        for (at, src, n) in staged.drain(..) {
-            let mut c = at.next_multiple_of(CHUNK);
-            let hi = (at + n) & !(CHUNK - 1);
-            while c < hi {
-                let bytes = std::slice::from_raw_parts((src + (c - at)) as *const u8, CHUNK);
-                batch.updates.push(HashUpdate { at: c, hash: chunk_hash(bytes) });
-                c += CHUNK;
-            }
-        }
-        run_copies(jobs, p);
+        run_copies(jobs, p, &mut batch.updates);
+        jobs.clear();
         self.submit_dirty_batch(batch, reclaim)
     }
 
@@ -4793,8 +4776,7 @@ impl State {
         p: *mut u8,
         batch: &mut Option<PreparedDirtyBatch>,
         recycled: &mut Option<PreparedDirtyBatch>,
-        jobs: &mut Vec<(usize, usize, usize)>,
-        staged: &mut Vec<(usize, usize, usize)>,
+        jobs: &mut Vec<UploadCopy>,
         uavs: &mut Vec<usize>,
     ) -> Result<Option<Vec<(usize, usize)>>, UploadStep> {
         if runs.len() < SCATTER_FROM || !super::scatter::on() {
@@ -4819,7 +4801,7 @@ impl State {
             if bytes > to_end {
                 at += to_end as u64;
             }
-            self.ring_room(at + bytes as u64, p, batch, recycled, jobs, staged)?;
+            self.ring_room(at + bytes as u64, p, batch, recycled, jobs)?;
             let slot_idx = match batch.as_ref() {
                 Some(open) => open.slot,
                 None => {
@@ -4850,8 +4832,7 @@ impl State {
                     place = place.add(1);
                 }
                 let src = self.cpu_span(a, n).0;
-                jobs.push((src, data, n));
-                staged.push((a, src, n));
+                jobs.push(UploadCopy { window: a, source: src, offset: data, bytes: n });
                 data += n;
             }
             let (base, buf) = &self.windows[piece.window];
@@ -7496,44 +7477,84 @@ unsafe fn scan_pages(pages: &[PageSlot], out: &mut Vec<(usize, usize)>) -> Optio
     Some(shares)
 }
 
-/// Copies from the title's memory into the staging ring: shared with the worker threads when
-/// there are many bytes.
-unsafe fn run_copies(jobs: &mut Vec<(usize, usize, usize)>, staging: *mut u8) {
-    const SHARE_FROM: usize = 512 << 10;
-    let total: usize = jobs.iter().map(|j| j.2).sum();
-    if total < SHARE_FROM || jobs.len() < 2 {
-        for &(src, off, n) in jobs.iter() {
-            std::ptr::copy_nonoverlapping(src as *const u8, staging.add(off), n);
+struct UploadCopy {
+    window: usize,
+    source: usize,
+    offset: usize,
+    bytes: usize,
+}
+
+impl UploadCopy {
+    fn prefix(&self) -> usize {
+        (self.window.wrapping_neg() & (CHUNK - 1)).min(self.bytes)
+    }
+
+    fn chunks(&self) -> usize {
+        (self.bytes - self.prefix()) / CHUNK
+    }
+}
+
+/// Partial chunks are copied without changing their sent hashes. Each full chunk's words
+/// supply both the ring and the journal, without reading back write-combined upload memory.
+unsafe fn stage_copies(jobs: &[UploadCopy], staging: *mut u8, mut journal: &mut [std::mem::MaybeUninit<HashUpdate>]) {
+    for job in jobs {
+        let prefix = job.prefix();
+        let (slots, rest) = journal.split_at_mut(job.chunks());
+        journal = rest;
+        let src = job.source as *const u8;
+        let dst = staging.add(job.offset);
+        std::ptr::copy_nonoverlapping(src, dst, prefix);
+        let mut at = prefix;
+        for slot in slots {
+            let words = src.add(at).cast::<[u64; 8]>().read_unaligned();
+            dst.add(at).cast::<[u64; 8]>().write_unaligned(words);
+            slot.write(HashUpdate { at: job.window + at, hash: hash_words(words.map(u64::from_le)) });
+            at += CHUNK;
         }
+        std::ptr::copy_nonoverlapping(src.add(at), dst.add(at), job.bytes - at);
+    }
+    assert!(journal.is_empty());
+}
+
+/// Copy each source range once during staging; the earlier dirty-page scan still reads the
+/// guest memory. The caller guarantees source lifetime and disjoint reserved ring ranges.
+unsafe fn run_copies(jobs: &[UploadCopy], staging: *mut u8, updates: &mut Vec<HashUpdate>) {
+    const SHARE_FROM: usize = 512 << 10;
+    let (total, chunks) = jobs.iter().fold((0, 0), |(bytes, chunks), job| (bytes + job.bytes, chunks + job.chunks()));
+    let old_len = updates.len();
+    updates.reserve(chunks);
+    let journal = &mut updates.spare_capacity_mut()[..chunks];
+    if total < SHARE_FROM || jobs.len() < 2 {
+        stage_copies(jobs, staging, journal);
     } else {
-        // pieces of about the same bytes, in the order of the jobs
         let target = (total / 16).max(64 << 10);
-        let mut pieces: Vec<(usize, usize)> = Vec::new();
-        let (mut from, mut bytes) = (0usize, 0usize);
-        for (k, j) in jobs.iter().enumerate() {
-            bytes += j.2;
-            if bytes >= target {
-                pieces.push((from, k + 1));
+        let mut pieces = Vec::new();
+        let (mut from, mut bytes, mut hashes) = (0, 0, 0);
+        let mut remaining = journal;
+        for (k, job) in jobs.iter().enumerate() {
+            bytes += job.bytes;
+            hashes += job.chunks();
+            if bytes >= target || k + 1 == jobs.len() {
+                let (mine, rest) = remaining.split_at_mut(hashes);
+                pieces.push((&jobs[from..=k], Mutex::new(mine)));
+                remaining = rest;
                 from = k + 1;
                 bytes = 0;
+                hashes = 0;
             }
-        }
-        if from < jobs.len() {
-            pieces.push((from, jobs.len()));
         }
         struct Staging(*mut u8);
-        // SAFETY: the copies go to disjoint pieces of the ring, all from the caller's job list
+        // SAFETY: jobs have disjoint ring ranges, and the worker pool joins before return.
         unsafe impl Sync for Staging {}
         let st = Staging(staging);
-        let list: &[(usize, usize, usize)] = jobs;
         super::worker_pool::run(pieces.len(), &|k| {
             let st = &st;
-            for &(src, off, n) in &list[pieces[k].0..pieces[k].1] {
-                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, st.0.add(off), n) };
-            }
+            let (jobs, slots) = &pieces[k];
+            stage_copies(jobs, st.0, &mut slots.lock().unwrap());
         });
     }
-    jobs.clear();
+    // Every slot was written by stage_copies. On unwind the old journal length stays valid.
+    updates.set_len(old_len + chunks);
 }
 
 /// Before the title's ExecuteCommandLists on `queue`: the pages the CPU wrote (`dirty`, 4 KiB
@@ -10459,15 +10480,123 @@ mod tests {
         mapped.insert(base, TileEntry::with_holes((0, 0), 0));
         let mut page = vec![0u8; PAGE];
         page[0] = 1;
-        let staged = page[..CHUNK].to_vec();
+        let mut staged = [0; CHUNK];
         let mut planned = Vec::new();
-        append_hash_updates(base, &staged, &mut planned);
+        unsafe { run_copies(&[UploadCopy { window: base, source: page.as_ptr() as usize, offset: 0, bytes: CHUNK }], staged.as_mut_ptr(), &mut planned) };
         page[0] = 2;
+        assert_eq!(staged[0], 1);
         publish_hash_updates(&mut mapped, &planned);
 
         let mut runs = Vec::new();
         scan_page(&page, base, &mapped[&base].sent[0], &mut runs);
         assert_eq!(runs, [(base, CHUNK)]);
+    }
+
+    #[test]
+    #[ignore = "manual release CPU staging comparison"]
+    fn bench_upload_ab_sparse_mapped() {
+        for size in [4096usize, 65536, 262144] {
+            let src: Vec<u8> = (0..size).map(|i| (i ^ (i >> 8)) as u8).collect();
+            let jobs = [UploadCopy { window: 0, source: src.as_ptr() as usize, offset: 0, bytes: size }];
+            crate::gpu::recomp::runner::with_upload_pair(size, |mut rings| {
+                let mut journals = [Vec::with_capacity(size / CHUNK), Vec::with_capacity(size / CHUNK)];
+                let mut times = [Vec::new(), Vec::new()];
+                for sample in 0..32 {
+                    for method in [sample % 2, 1 - sample % 2] {
+                        let ring = &mut rings[method];
+                        let journal = &mut journals[method];
+                        let start = std::time::Instant::now();
+                        for _ in 0..128 {
+                            journal.clear();
+                            if method == 0 {
+                                for (index, chunk) in src.chunks_exact(CHUNK).enumerate() {
+                                    journal.push(HashUpdate { at: index * CHUNK, hash: chunk_hash(chunk) });
+                                }
+                                ring.copy_from_slice(&src);
+                            } else {
+                                unsafe { run_copies(&jobs, ring.as_mut_ptr(), journal) };
+                            }
+                            std::hint::black_box((&*ring, &*journal));
+                        }
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                        if sample > 0 { times[method].push(start.elapsed() / 128); }
+                    }
+                }
+                assert_eq!(rings[0], rings[1]);
+                assert_eq!(journals[0], journals[1]);
+                for samples in &mut times { samples.sort_unstable(); }
+                eprintln!("sparse {size} bytes: separate {:?}, fused {:?}", times[0][15], times[1][15]);
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release CPU staging comparison"]
+    fn bench_upload_ab_sparse() {
+        for size in [4096usize, 65536, 262144] {
+            let src: Vec<u8> = (0..size).map(|i| (i ^ (i >> 8)) as u8).collect();
+            let jobs = [UploadCopy { window: 0, source: src.as_ptr() as usize, offset: 0, bytes: size }];
+            let mut rings = [vec![0; size], vec![0; size]];
+            let mut journals = [Vec::with_capacity(size / CHUNK), Vec::with_capacity(size / CHUNK)];
+            let mut times = [Vec::new(), Vec::new()];
+            for sample in 0..32 {
+                for method in [sample % 2, 1 - sample % 2] {
+                    let ring = &mut rings[method];
+                    let journal = &mut journals[method];
+                    let start = std::time::Instant::now();
+                    for _ in 0..128 {
+                        journal.clear();
+                        if method == 0 {
+                            for (index, chunk) in src.chunks_exact(CHUNK).enumerate() {
+                                journal.push(HashUpdate { at: index * CHUNK, hash: chunk_hash(chunk) });
+                            }
+                            ring.copy_from_slice(&src);
+                        } else {
+                            unsafe { run_copies(&jobs, ring.as_mut_ptr(), journal) };
+                        }
+                        std::hint::black_box((&*ring, &*journal));
+                    }
+                    if sample > 0 { times[method].push(start.elapsed() / 128); }
+                }
+            }
+            assert_eq!(rings[0], rings[1]);
+            assert_eq!(journals[0], journals[1]);
+            for samples in &mut times { samples.sort_unstable(); }
+            eprintln!("sparse {size} bytes: separate {:?}, fused {:?}", times[0][15], times[1][15]);
+        }
+    }
+
+    #[test]
+    fn staging_copies_and_hashes_cover_only_the_requested_ranges() {
+        // The second case shares work with the pool. CPU and window addresses need not
+        // have the same alignment; the partial chunks depend on the window address.
+        for lengths in [[5, 153, 131], [65_537, 256 * 1024, 256 * 1024 + 11]] {
+            let bytes = lengths.iter().sum::<usize>();
+            let src: Vec<u8> = (0..bytes + 9).map(|i| (i ^ (i >> 8)) as u8).collect();
+            let mut ring = vec![0xa7; bytes + 37];
+            let mut expected = ring.clone();
+            let existing = HashUpdate { at: 0x1000, hash: ZERO_HASH };
+            let mut journal = vec![existing];
+            let mut hashes = vec![existing];
+            let mut jobs = Vec::new();
+            let mut pos = 0;
+            for (i, n) in lengths.into_iter().enumerate() {
+                let offset = pos + 3 * i + 1;
+                let window = 0x10_0000 * (i + 1) + [3, 19, 0][i];
+                let source = &src[pos + 3..pos + 3 + n];
+                jobs.push(UploadCopy { window, source: source.as_ptr() as usize, offset, bytes: n });
+                expected[offset..offset + n].copy_from_slice(source);
+                for at in (window.next_multiple_of(CHUNK)..window + n).step_by(CHUNK) {
+                    if at + CHUNK <= window + n {
+                        hashes.push(HashUpdate { at, hash: chunk_hash(&source[at - window..at - window + CHUNK]) });
+                    }
+                }
+                pos += n;
+            }
+            unsafe { run_copies(&jobs, ring.as_mut_ptr(), &mut journal) };
+            assert_eq!(ring, expected);
+            assert_eq!(journal, hashes);
+        }
     }
 
     #[test]

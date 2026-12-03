@@ -647,19 +647,47 @@ impl Chain {
     /// bytes past the end of `mem` read as 0
     pub fn detile_volume(&self, mem: &[u8], i: usize) -> Vec<u8> {
         let l = self.levels[i];
+        let row = l.width << self.layout.elem_log2;
+        let mut out = vec![0u8; row * l.height * l.depth];
+        self.detile_volume_into(mem, i, &mut out, row);
+        out
+    }
+
+    /// Writes the mip's depth slices into rows of `pitch` bytes. Row padding is left alone.
+    pub(crate) fn detile_volume_into(&self, mem: &[u8], i: usize, out: &mut [u8], pitch: usize) {
+        let l = self.levels[i];
         let e = 1usize << self.layout.elem_log2;
-        let mut out = vec![0u8; l.width * l.height * l.depth * e];
+        let row = l.width * e;
+        if row == 0 || l.height == 0 || l.depth == 0 {
+            return;
+        }
+        assert!(pitch >= row && out.len() >= row);
+        assert!(l.height * l.depth - 1 <= (out.len() - row) / pitch);
+        let run = self.layout.effective_run();
         for z in 0..l.depth {
             for y in 0..l.height {
-                for x in 0..l.width {
+                let start = (z * l.height + y) * pitch;
+                let dst = &mut out[start..start + row];
+                let mut x = 0;
+                while x < l.width {
+                    // Tail mips can start partway through a contiguous run.
+                    let n = (run - (x + l.origin.0) % run).min(l.width - x);
                     let o = self.element_at_z(&l, x, y, z);
-                    if let Some(s) = mem.get(o..o + e) {
-                        out[((z * l.height + y) * l.width + x) * e..][..e].copy_from_slice(s);
+                    let target = &mut dst[x * e..(x + n) * e];
+                    if let Some(src) = mem.get(o..o + target.len()) {
+                        target.copy_from_slice(src);
+                    } else {
+                        // A missing or partial source element reads as zero, even in a reused upload buffer.
+                        let valid = mem.len().saturating_sub(o) / e * e;
+                        if valid != 0 {
+                            target[..valid].copy_from_slice(&mem[o..o + valid]);
+                        }
+                        target[valid..].fill(0);
                     }
+                    x += n;
                 }
             }
         }
-        out
     }
 
     /// depth slices of linear rows of level `i` → their places in a 3D texture (`dst`)
@@ -1312,6 +1340,147 @@ mod tests {
             for (i, lin) in want.iter().enumerate() {
                 assert_eq!(&c.detile_volume(&mem, i), lin, "mode {mode} e{e}: level {i} overwritten");
             }
+        }
+    }
+
+    #[test]
+    fn pitched_volume_matches_element_addresses_and_preserves_padding() {
+        let cfg = PipeConfig { pipes_log2: 0, pkrs_log2: 0 };
+        for (mode, elem_log2, side) in [(0, 1, 1), (5, 2, 1), (9, 0, 1), (9, 4, 4), (24, 2, 1)] {
+            let mut layout = Layout::new_3d(mode, elem_log2, cfg).unwrap();
+            let elem = 1 << elem_log2;
+            if mode == 24 {
+                layout.base_xor = elem | (layout.block_bytes >> 2);
+            }
+            let chain = Chain::new_3d(layout, 39, 25, 7, side, 5);
+            let mem: Vec<u8> = (0..chain.slice_bytes * chain.layers()).map(|n| (n.wrapping_mul(61) ^ (n >> 8)) as u8).collect();
+            for (i, level) in chain.levels.iter().enumerate() {
+                let row = level.width * elem;
+                let pitch = row + 17;
+                let truncated = chain.element_at_z(level, level.width / 2, level.height / 2, level.depth / 2) + elem - 1;
+                for src in [&mem[..], &mem[..truncated], &mem[..0]] {
+                    let mut got = vec![0xa5; pitch * level.height * level.depth + 6];
+                    let mut want = got.clone();
+                    let end = got.len() - 3;
+                    chain.detile_volume_into(src, i, &mut got[3..end], pitch);
+                    for z in 0..level.depth {
+                        for y in 0..level.height {
+                            for x in 0..level.width {
+                                let o = chain.element_at_z(level, x, y, z);
+                                let at = 3 + (z * level.height + y) * pitch + x * elem;
+                                let dst = &mut want[at..at + elem];
+                                if let Some(pixel) = src.get(o..o + elem) {
+                                    dst.copy_from_slice(pixel);
+                                } else {
+                                    dst.fill(0);
+                                }
+                            }
+                        }
+                    }
+                    assert!(got == want, "mode {mode}, mip {i}, source length {}", src.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release-mode CPU timing on a mapped D3D12 upload heap"]
+    fn bench_volume_detile_pitched_upload_mapped() {
+        let cfg = PipeConfig { pipes_log2: 0, pkrs_log2: 0 };
+        let chain = Chain::new_3d(Layout::new_3d(5, 2, cfg).unwrap(), 129, 97, 19, 1, 1);
+        let level = chain.levels[0];
+        let row = level.width * 4;
+        let pitch = row.next_multiple_of(256);
+        let size = pitch * level.height * level.depth;
+        let mem: Vec<u8> = (0..chain.slice_bytes * chain.layers()).map(|n| (n.wrapping_mul(61) ^ (n >> 8)) as u8).collect();
+        // Match the previous per-element implementation, including allocation and zero-fill.
+        let old_linear = || {
+            let mut linear = vec![0u8; row * level.height * level.depth];
+            for z in 0..level.depth {
+                for y in 0..level.height {
+                    for x in 0..level.width {
+                        let src = chain.element_at_z(&level, x, y, z);
+                        if let Some(bytes) = mem.get(src..src + 4) {
+                            let offset = (z * level.height + y) * row + x * 4;
+                            linear[offset..offset + 4].copy_from_slice(bytes);
+                        }
+                    }
+                }
+            }
+            linear
+        };
+        let run = |method, dst: &mut [u8]| {
+            if method == 2 {
+                chain.detile_volume_into(&mem, 0, dst, pitch);
+            } else {
+                let linear = if method == 0 { old_linear() } else { chain.detile_volume(&mem, 0) };
+                for (out, src) in dst.chunks_exact_mut(pitch).zip(linear.chunks_exact(row)) {
+                    out[..row].copy_from_slice(src);
+                }
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        };
+        crate::gpu::recomp::runner::with_upload_pair(size, |[a, b]| {
+            let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+            let mut expected = vec![0xa5; size];
+            run(0, &mut expected);
+            for trial in 0..36 {
+                for k in 0..3 {
+                    let method = if trial % 2 == 0 { (trial + k) % 3 } else { (trial + 3 - k) % 3 };
+                    let dst = if trial % 2 == 0 { &mut *a } else { &mut *b };
+                    if trial < 6 { dst.fill(0xa5); }
+                    let start = std::time::Instant::now();
+                    run(method, dst);
+                    let elapsed = start.elapsed();
+                    if trial < 6 {
+                        assert!(dst == expected, "mapped output or padding differs for method {method}");
+                    } else {
+                        samples[method].push(elapsed);
+                    }
+                }
+            }
+            for (name, times) in ["old elementwise + copy", "contiguous runs + copy", "direct pitched writes"].into_iter().zip(&mut samples) {
+                times.sort_unstable();
+                let median = (times[14] + times[15]) / 2;
+                eprintln!("volume {name}, 129x97x19 RGBA8, 30 trials: {median:?}");
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "manual release-mode CPU timing"]
+    fn bench_volume_detile_pitched_upload() {
+        let cfg = PipeConfig { pipes_log2: 0, pkrs_log2: 0 };
+        let chain = Chain::new_3d(Layout::new_3d(5, 2, cfg).unwrap(), 129, 97, 19, 1, 1);
+        let level = chain.levels[0];
+        let row = level.width * 4;
+        let pitch = row.next_multiple_of(256);
+        let mem: Vec<u8> = (0..chain.slice_bytes * chain.layers()).map(|n| (n.wrapping_mul(61) ^ (n >> 8)) as u8).collect();
+        let mut buffers = [vec![0xa5; pitch * level.height * level.depth], vec![0xa5; pitch * level.height * level.depth]];
+        let mut samples = [Vec::new(), Vec::new()];
+        for i in 0..32 {
+            for method in [i % 2, 1 - i % 2] {
+                let dst = &mut buffers[method];
+                let start = std::time::Instant::now();
+                if method == 0 {
+                    let linear = chain.detile_volume(&mem, 0);
+                    for (out, src) in dst.chunks_exact_mut(pitch).zip(linear.chunks_exact(row)) {
+                        out[..row].copy_from_slice(src);
+                    }
+                } else {
+                    chain.detile_volume_into(&mem, 0, dst, pitch);
+                }
+                std::hint::black_box(&*dst);
+                let elapsed = start.elapsed();
+                if i > 0 {
+                    samples[method].push(elapsed);
+                }
+            }
+        }
+        assert!(buffers[0] == buffers[1]);
+        for (name, times) in ["temporary + row copy", "pitched destination"].into_iter().zip(&mut samples) {
+            times.sort_unstable();
+            eprintln!("{name}, 129x97x19 RGBA8, median of {}: {:?}", times.len(), times[times.len() / 2]);
         }
     }
 

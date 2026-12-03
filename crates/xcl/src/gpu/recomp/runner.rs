@@ -562,6 +562,27 @@ pub fn device() -> Result<ID3D12Device, String> {
     gpu.as_ref().map(|x| x.dev.clone()).map_err(|x| x.clone())
 }
 
+/// Synthetic CPU-write benchmarks on two disjoint regions of one native upload resource.
+#[cfg(test)]
+pub(crate) fn with_upload_pair(len: usize, bench: impl FnOnce([&mut [u8]; 2])) {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    let dev = device().unwrap();
+    let bytes = len.checked_mul(2).unwrap();
+    let res = buffer(&dev, bytes as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        res.Map(0, Some(&D3D12_RANGE::default()), Some(&mut ptr)).unwrap();
+        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        assert_ne!(VirtualQuery(ptr, &mut info, std::mem::size_of_val(&info)), 0);
+        let props = dev.GetCustomHeapProperties(0, D3D12_HEAP_TYPE_UPLOAD);
+        eprintln!("{} mapped UPLOAD: CPUPageProperty={:?}, VirtualQuery Protect={:#x}", adapter().unwrap(), props.CPUPageProperty, info.Protect);
+        ptr.cast::<u8>().write_bytes(0xa5, bytes);
+        let (a,b) = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), bytes).split_at_mut(len);
+        bench([a,b]);
+        res.Unmap(0, None);
+    }
+}
+
 /// Name of the GPU the kernels run on (None: no usable GPU).
 pub fn adapter() -> Result<String, String> {
     let mut g = GPU.lock().unwrap();
