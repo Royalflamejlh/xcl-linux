@@ -1058,6 +1058,49 @@ pub(super) fn plan_of(cfg: &Cfg, skip: bool, batch: bool, lazy: bool, tid: Tid) 
     plan_of_with_rfl(cfg, skip, batch, lazy, tid, &BTreeSet::new())
 }
 
+fn plan_from_after(cfg: &Cfg, base: &[Uses], after: &[u128], batch: bool, uniform_reads: BTreeSet<u64>) -> Plan {
+    let mut p = Plan { uniform_reads, ..Default::default() };
+    for &b in &cfg.rpo {
+        let mut group = Vec::with_capacity(3);
+        let (mut read, mut written) = (0, 0);
+        let finish = |p: &mut Plan, group: &mut Vec<u64>| {
+            if group.len() > 1 {
+                p.words = p.words.max(group.len() as u32);
+                let last = group.last();
+                for pc in group.iter() { p.batch_end.insert(*pc, Some(pc) == last); }
+            }
+            group.clear();
+        };
+        for &i in &cfg.blocks[b].insts {
+            let d = &cfg.insts[i];
+            let u = base[i];
+            let dst = cmp_dst(d, u);
+            if let Some(mask) = dst { p.demand.insert(d.pc, after[i] & mask); }
+            let whole = dst.filter(|&mask| batch && mask != EXEC && after[i] & mask != 0);
+            if whole.is_none() || group.len() == 3 || written & (u.read | u.written) != 0 || read & u.written != 0 {
+                finish(&mut p, &mut group);
+                (read, written) = (0, 0);
+            }
+            if let Some(mask) = whole {
+                group.push(d.pc);
+                read |= u.read;
+                written |= mask;
+            }
+        }
+        finish(&mut p, &mut group);
+    }
+    p
+}
+
+/// Whole-live demand and compare batching for barrier-synced native wave64 (`Partner::Barrier`).
+/// Skips `local_votes` (which omits exchanges assuming half-local `EXECZ` branches) and
+/// `uniform_reads` (whose `read_first_lane_uniform` puts `dx.op.barrier` under a per-half guard).
+pub(super) fn plan_for_barrier(cfg: &Cfg, batch: bool, rfl_per_lane: &BTreeSet<u64>) -> Plan {
+    let base: Vec<_> = cfg.insts.iter().map(|d| uses_with_rfl(d, rfl_per_lane)).collect();
+    let (_, after) = demand(cfg, &base);
+    plan_from_after(cfg, &base, &after, batch, BTreeSet::new())
+}
+
 /// `skip`: also find the EXEC branches the halves take each on their own (compute programs).
 /// `batch`: exchange up to three compare ballots together (larger exchange slots).
 /// `lazy`: the lazy form (compute programs), with neither demands nor batches.
@@ -1068,37 +1111,7 @@ pub(super) fn plan_of_with_rfl(cfg: &Cfg, skip: bool, batch: bool, lazy: bool, t
     let uniform_reads = super::idioms::uniform_reads_with_rfl(cfg, rfl_per_lane);
     if !skip && !lazy {
         let after = super::idioms::local_votes(cfg, &mut base);
-        let mut p = Plan { uniform_reads, ..Default::default() };
-        for &b in &cfg.rpo {
-            let mut group = Vec::with_capacity(3);
-            let (mut read, mut written) = (0, 0);
-            let finish = |p: &mut Plan, group: &mut Vec<u64>| {
-                if group.len() > 1 {
-                    p.words = p.words.max(group.len() as u32);
-                    let last = group.last();
-                    for pc in group.iter() { p.batch_end.insert(*pc, Some(pc) == last); }
-                }
-                group.clear();
-            };
-            for &i in &cfg.blocks[b].insts {
-                let d = &cfg.insts[i];
-                let u = base[i];
-                let dst = cmp_dst(d, u);
-                if let Some(mask) = dst { p.demand.insert(d.pc, after[i] & mask); }
-                let whole = dst.filter(|&mask| batch && mask != EXEC && after[i] & mask != 0);
-                if whole.is_none() || group.len() == 3 || written & (u.read | u.written) != 0 || read & u.written != 0 {
-                    finish(&mut p, &mut group);
-                    (read, written) = (0, 0);
-                }
-                if let Some(mask) = whole {
-                    group.push(d.pc);
-                    read |= u.read;
-                    written |= mask;
-                }
-            }
-            finish(&mut p, &mut group);
-        }
-        return p;
+        return plan_from_after(cfg, &base, &after, batch, uniform_reads);
     }
     for i in super::idioms::restore_joins(cfg, &base) {
         base[i].inputs &= !EXEC;

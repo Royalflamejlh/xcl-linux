@@ -121,6 +121,11 @@ fn is_barrier_inst(
     if !produces_mask {
         return false;
     }
+    // `Lw::vopc_write` lowers scalar-only compares (`uniform_compare`) directly as
+    // `sel(cond, exec, 0)` without a ballot or cross-half exchange.
+    if super::idioms::enabled() && super::mask_exchange::uniform_compare(d) {
+        return false;
+    }
     if let Some(&last) = mask_batch_end.get(&d.pc) {
         return last;
     }
@@ -409,7 +414,6 @@ fn taint_step(
     cur: u128,
     whole_live: &BTreeMap<u64, u128>,
     mask_batch_end: &BTreeMap<u64, bool>,
-    uniform_reads: &BTreeSet<u64>,
 ) -> u128 {
     let n = d.inst.name;
     // 1. SMEM loads: non-GLC/DLC loads can observe concurrent CPU/async-compute writes between
@@ -421,14 +425,12 @@ fn taint_step(
             || ["GLC", "DLC"].iter().any(|f| rdna2::field_value(d.enc, &d.words, f) == Some(1));
         return if coh { cur & !written } else { cur | written };
     }
-    // 2. Cross-lane uniform reads: exchange across halves, uniform iff selector is uniform.
-    //    When `uniform_reads` skips the exchange, each half reads its own VGPR (built from
-    //    scalar operands), so stay tainted if any scalar register is currently tainted.
+    // 2. Cross-lane uniform reads: always exchange across halves on `Partner::Barrier`
+    //    (`uniform_reads` is disabled), so result is uniform iff selector (`EXEC` / lane) is uniform.
     if n == "V_READFIRSTLANE_B32" {
         let (_, written) = crate::gpu::recomp::x64_masks::uses(d);
         let written = written & !TAINT_SCC;
-        let tainted = (cur & TAINT_EXEC) != 0 || (uniform_reads.contains(&d.pc) && cur != 0);
-        return if tainted { cur | written } else { cur & !written };
+        return if (cur & TAINT_EXEC) != 0 { cur | written } else { cur & !written };
     }
     if n == "V_READLANE_B32" {
         let (read, written) = crate::gpu::recomp::x64_masks::uses(d);
@@ -453,13 +455,19 @@ fn taint_step(
                 | "V_DIV_SCALE_F64"
         );
     if produces_mask {
-        let (_, written) = crate::gpu::recomp::x64_masks::uses(d);
+        let (read, written) = crate::gpu::recomp::x64_masks::uses(d);
         let written = written & !TAINT_SCC;
         if written == 0 {
             return cur;
         }
         if n == "V_DIV_SCALE_F32" {
             return cur & !written;
+        }
+        // Scalar-only compares (`uniform_compare`) write `sel(cond, exec, 0)` without exchanging,
+        // so the written mask inherits taint from the scalar operands and `EXEC`.
+        if super::idioms::enabled() && super::mask_exchange::uniform_compare(d) {
+            let tainted = (cur & ((read & !TAINT_SCC) | TAINT_EXEC)) != 0;
+            return if tainted { cur | written } else { cur & !written };
         }
         let exchanged = mask_batch_end.contains_key(&d.pc)
             || is_barrier_inst(d, true, true, whole_live, mask_batch_end);
@@ -569,7 +577,6 @@ fn compute_half_taint(
     block_writes: &[u128],
     whole_live: &BTreeMap<u64, u128>,
     mask_batch_end: &BTreeMap<u64, bool>,
-    uniform_reads: &BTreeSet<u64>,
 ) -> (Vec<u128>, Vec<bool>) {
     let n = cfg.blocks.len();
     let mut taint_in = vec![0u128; n];
@@ -582,7 +589,7 @@ fn compute_half_taint(
         for &b in &cfg.rpo {
             let mut cur = taint_in[b];
             for &i in &cfg.blocks[b].insts {
-                cur = taint_step(&cfg.insts[i], cur, whole_live, mask_batch_end, uniform_reads);
+                cur = taint_step(&cfg.insts[i], cur, whole_live, mask_batch_end);
             }
             if cur != taint_out[b] {
                 taint_out[b] = cur;
@@ -655,7 +662,6 @@ fn analyze_barriers(
     ignore_s_barrier: bool,
     whole_live: &BTreeMap<u64, u128>,
     mask_batch_end: &BTreeMap<u64, bool>,
-    uniform_reads: &BTreeSet<u64>,
 ) -> BarrierPlan {
     let n = cfg.blocks.len();
     let exit_node = n;
@@ -739,7 +745,6 @@ fn analyze_barriers(
                 &block_writes,
                 whole_live,
                 mask_batch_end,
-                uniform_reads,
             );
             let mut changed = false;
             for &b in &cfg.rpo {
@@ -1027,7 +1032,7 @@ fn translate_on_this_thread(
     let waterfall_rfl_per_lane = super::waterfall::collapse(&mut cfg);
     let split = o.wave64 && o.split;
     let masks = if split && std::env::var_os("XCL_X64_ALL_MASKS").is_none() {
-        super::mask_exchange::plan_of_with_rfl(&cfg, false, true, false, Default::default(), &waterfall_rfl_per_lane)
+        super::mask_exchange::plan_for_barrier(&cfg, true, &waterfall_rfl_per_lane)
     } else {
         Default::default()
     };
@@ -1035,8 +1040,6 @@ fn translate_on_this_thread(
     let mut lw = Lw::new_native_mesh(&cfg.insts, &leaders, o, ms, masks.words);
     lw.whole_live.extend(masks.demand);
     lw.mask_batch_end = masks.batch_end;
-    lw.uniform_reads = masks.uniform_reads;
-    lw.local_branch = masks.local_branch;
     lw.waterfall_rfl_per_lane = waterfall_rfl_per_lane;
     if cfg.insts.iter().any(|d| d.inst.name == "S_GETPC_B64") {
         lw.rodata = rodata;
@@ -1050,7 +1053,7 @@ fn translate_on_this_thread(
     // synchronized by guest `S_BARRIER` (all cross-half exchanges emit their own barrier
     // and wave 0 completes before wave 1), so `S_BARRIER` is a semantic no-op.
     let ignore_s_barrier = true;
-    let mut plan = analyze_barriers(&cfg, split, ignore_s_barrier, &lw.whole_live, &lw.mask_batch_end, &lw.uniform_reads);
+    let mut plan = analyze_barriers(&cfg, split, ignore_s_barrier, &lw.whole_live, &lw.mask_batch_end);
     // Only allocate `xcl_xs` (`4 * xslot`) and enable `Partner::Barrier` when the shader
     // actually performs cross-half exchanges. Barrier-free shaders need neither.
     let needs_barrier = split && (plan.stats.intrinsic_barrier_blocks > 0 || plan.stats.agreed_branches > 0 || plan.stats.agreed_loop_caps > 0);
@@ -2379,5 +2382,81 @@ mod tests {
         assert!(errs.is_empty(), "DXIL validation failed on {} shaders", errs.len());
         assert_eq!(n_pass + rej.values().sum::<usize>(), jobs.len(), "unaccounted shaders");
         assert!(n_pass > 0);
+    }
+
+    #[test]
+    fn direct_dxil_native_mesh_barrier_plan_and_uniform_compare_taint() {
+        let ms = MsInterface { threads: 128, max_vertices: 128, max_primitives: 128, outputs: vec![] };
+
+        // 1. Inverted-mask forward `S_CBRANCH_EXECZ` over lane work must NOT omit the compare's
+        //    cross-half ballot exchange (`local_votes` requires half-local `EXECZ`, which
+        //    `Partner::Barrier` does not enable).
+        let local_vote_inv = [
+            enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some(128 | (128 << 12))),
+            enc("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+            enc("V_CMP_LG_F32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 5)], None),
+            enc("S_XOR_B64", "ENC_SOP2", &[("SDST", 4), ("SSRC0", 106), ("SSRC1", 193)], None),
+            enc("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 4)], None),
+            enc("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 1)], None),
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 261)], None),
+            enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 4)], None),
+            enc("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 15), ("VSRC0", 1), ("VSRC1", 1), ("VSRC2", 1), ("VSRC3", 1)], None),
+            enc("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 1), ("DONE", 1)], None),
+            enc("S_ENDPGM", "ENC_SOPP", &[], None),
+        ]
+        .concat();
+        let (k_lv, st_lv) = translate_with_stats(&local_vote_inv, default_opts(), &ms, &[], None).unwrap();
+        assert_eq!(st_lv.intrinsic_barriers, 1, "S_CBRANCH_EXECZ compare must exchange across halves: {st_lv:?}");
+        if dxc::location().is_ok() && super::super::validate::validator_version().is_ok_and(|v| v >= (1, 9)) {
+            super::super::validate::validate(&k_lv.dxil).unwrap();
+            let dis = super::super::validate::disassemble(&k_lv.dxil).unwrap();
+            assert!(dis.contains("@xcl_xs"), "exchanged compare must use xcl_xs:\n{dis}");
+        }
+
+        // 2. `V_READFIRSTLANE_B32` of a uniform VGPR under half-tainted EXEC must NOT use
+        //    `idioms::read_first_lane_uniform` (which hides a barrier inside a per-half `lone` branch).
+        let uniform_read_tainted = [
+            enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some(128 | (128 << 12))),
+            enc("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+            enc("S_LOAD_DWORDX2", "ENC_SMEM", &[("SDATA", 4), ("SBASE", 0), ("OFFSET", 0)], None),
+            enc("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 4)], None),
+            enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 6)], None),
+            enc("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 257)], None),
+            enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 10)], None),
+            enc("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 15), ("VSRC0", 5), ("VSRC1", 5), ("VSRC2", 5), ("VSRC3", 5)], None),
+            enc("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 5), ("DONE", 1)], None),
+            enc("S_ENDPGM", "ENC_SOPP", &[], None),
+        ]
+        .concat();
+        let (k_ur, st_ur) = translate_with_stats(&uniform_read_tainted, default_opts(), &ms, &[], None).unwrap();
+        assert_eq!(st_ur.intrinsic_barriers, 1);
+        if dxc::location().is_ok() && super::super::validate::validator_version().is_ok_and(|v| v >= (1, 9)) {
+            super::super::validate::validate(&k_ur.dxil).unwrap();
+            let dis = super::super::validate::disassemble(&k_ur.dxil).unwrap();
+            // Only the entry lane-assignment waveAllOp(135) is allowed; read_first_lane_uniform
+            // would emit an extra waveAllOp(135) + conditional barrier around the exchange.
+            assert_eq!(dis.matches("WaveAllBitCount").count(), 1, "must not emit read_first_lane_uniform:\n{dis}");
+        }
+
+        // 3. Scalar-only `V_CMP_*` (`uniform_compare`) emits no exchange, so taint on its scalar
+        //    operand must propagate into `VCC` and trigger `agree_cond` when guarding a barrier.
+        let uniform_cmp_tainted = [
+            enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some(128 | (128 << 12))),
+            enc("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+            enc("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 4), ("SBASE", 0), ("OFFSET", 0)], None),
+            enc("V_CMP_LG_F32", "ENC_VOP3", &[("VDST", 106), ("SRC0", 4), ("SRC1", 128)], None),
+            enc("S_CBRANCH_VCCNZ", "ENC_SOPP", &[("SIMM16", 2)], None),
+            enc("V_READLANE_B32", "ENC_VOP3", &[("VDST", 0), ("SRC1", 191), ("SRC0", 261)], None),
+            enc("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 15), ("VSRC0", 5), ("VSRC1", 5), ("VSRC2", 5), ("VSRC3", 5)], None),
+            enc("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 5), ("DONE", 1)], None),
+            enc("S_ENDPGM", "ENC_SOPP", &[], None),
+        ]
+        .concat();
+        let (k_uc, st_uc) = translate_with_stats(&uniform_cmp_tainted, default_opts(), &ms, &[], None).unwrap();
+        assert_eq!(st_uc.intrinsic_barriers, 1, "only V_READLANE_B32 is a barrier, not uniform_compare: {st_uc:?}");
+        assert_eq!(st_uc.agreed_branches, 1, "tainted uniform_compare feeding barrier-guarding VCCNZ must agree: {st_uc:?}");
+        if dxc::location().is_ok() && super::super::validate::validator_version().is_ok_and(|v| v >= (1, 9)) {
+            super::super::validate::validate(&k_uc.dxil).unwrap();
+        }
     }
 }

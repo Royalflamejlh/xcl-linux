@@ -3348,19 +3348,29 @@ fn scale_views(consts: u64, fb: Option<u64>, src: u64, dst: u64, count: Option<u
 /// They are read through the memory window over them, as translated shaders read memory, not
 /// through the title's buffer: its state on the PC is the title's and not known here. So is the
 /// count (`count`: its UMA address, when the title gave a count buffer).
+/// Resource state of `dst` before slice `k`'s `emit_scaled_args_rewrite` under `batch`,
+/// updating `prev_in_args` to track which scratch block is currently in `INDIRECT_ARGUMENT`.
+fn slice_scratch_before(batch: bool, prev_in_args: &mut Option<usize>, dst_raw: usize) -> D3D12_RESOURCE_STATES {
+    if !batch {
+        return D3D12_RESOURCE_STATE_COMMON;
+    }
+    let before = scratch_state(*prev_in_args == Some(dst_raw));
+    *prev_in_args = Some(dst_raw);
+    before
+}
+
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn emit_scaled_args_rewrite(
+unsafe fn emit_scaled_args_rewrite_from(
     this: *mut c_void,
     list: &ID3D12GraphicsCommandList,
     rewrite: Rewrite,
     dst: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
     batch: bool,
     native_mesh: bool,
 ) {
     // the title's writes of the arguments before this (`fresh_indirect_arguments`)
     if batch {
-        let before = scratch_state(with(this, |s| s.scratch_in_args));
         emit_uav_and_transition(list, None, dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     } else {
         emit_uav_barrier(list, None);
@@ -3381,6 +3391,19 @@ unsafe fn emit_scaled_args_rewrite(
     if batch {
         with(this, |s| s.scratch_in_args = true);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn emit_scaled_args_rewrite(
+    this: *mut c_void,
+    list: &ID3D12GraphicsCommandList,
+    rewrite: Rewrite,
+    dst: &ID3D12Resource,
+    batch: bool,
+    native_mesh: bool,
+) {
+    let before = scratch_state(batch && with(this, |s| s.scratch_in_args));
+    emit_scaled_args_rewrite_from(this, list, rewrite, dst, before, batch, native_mesh);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3849,38 +3872,54 @@ unsafe fn execute_indirect_snapshot(
                     } else {
                         (0u32, 1u32 << 22, 1u32, 0u32)
                     };
-                    let prepared: Option<Vec<(StageBind, Rewrite, ID3D12Resource, u64)>> = (0..slices)
+                    let stages: Option<Vec<(u32, StageBind)>> = (0..slices)
                         .map(|k| {
                             let group_base = k.saturating_mul(65_535);
-                            let stage = native_mesh_stage(this, pso, &tp, group_base)?;
-                            let slot = if k == 0 { fb_slot } else { 0 };
-                            let (rewrite, dst, dst_off) = prepare_scaled_args(
-                                this, src, count_source, max, msig.byte_stride, msig.mesh_offset,
-                                split, cap, fb_va, slot, group_base, total_cap,
-                            ).ok()?;
-                            Some((stage, rewrite, dst, dst_off))
+                            Some((group_base, native_mesh_stage(this, pso, &tp, group_base)?))
                         })
                         .collect();
-                    if let Some(prepared) = prepared {
+                    if let Some(stages) = stages {
+                        // Flush deferred two-pass draws before allocating argument scratch so
+                        // `s.scratch` / `s.scratch_in_args` reflect the exact post-flush state.
                         flush_two_pass(this, RunEnd::Draw);
                         let batch = two_pass_batch();
-                        if fb_slot != 0 {
-                            with(this, |s| s.fb_uses.push((fb_dev, fb_slot, if total_cap != 0 { total_cap } else { cap })));
-                            track_two_pass_list(this as usize);
-                        }
-                        let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::IndirectNativeMesh, [max, 0, 0]);
-                        for (stage, rewrite, scaled, at) in prepared {
-                            emit_scaled_args_rewrite(this, list, rewrite, &scaled, batch, true);
-                            emit_native_mesh_stage(this, list, &stage, raw_pso);
-                            fresh_indirect_arguments(this, || pc(this, sig, max, scaled.as_raw() as usize, at, count_buf, count_off));
-                            if !batch {
-                                emit_transition(list, &scaled, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+                        let mut prev_in_args = with(this, |s| {
+                            s.scratch_in_args
+                                .then(|| s.scratch.as_ref().map(|(b, _)| b.as_raw() as usize))
+                                .flatten()
+                        });
+                        let prepared: Option<Vec<(StageBind, Rewrite, ID3D12Resource, u64, D3D12_RESOURCE_STATES)>> = stages
+                            .into_iter()
+                            .enumerate()
+                            .map(|(k, (group_base, stage))| {
+                                let slot = if k == 0 { fb_slot } else { 0 };
+                                let (rewrite, dst, dst_off) = prepare_scaled_args(
+                                    this, src, count_source, max, msig.byte_stride, msig.mesh_offset,
+                                    split, cap, fb_va, slot, group_base, total_cap,
+                                ).ok()?;
+                                let before = slice_scratch_before(batch, &mut prev_in_args, dst.as_raw() as usize);
+                                Some((stage, rewrite, dst, dst_off, before))
+                            })
+                            .collect();
+                        if let Some(prepared) = prepared {
+                            if fb_slot != 0 {
+                                with(this, |s| s.fb_uses.push((fb_dev, fb_slot, if total_cap != 0 { total_cap } else { cap })));
+                                track_two_pass_list(this as usize);
                             }
+                            let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::IndirectNativeMesh, [max, 0, 0]);
+                            for (stage, rewrite, scaled, at, before) in prepared {
+                                emit_scaled_args_rewrite_from(this, list, rewrite, &scaled, before, batch, true);
+                                emit_native_mesh_stage(this, list, &stage, raw_pso);
+                                fresh_indirect_arguments(this, || pc(this, sig, max, scaled.as_raw() as usize, at, count_buf, count_off));
+                                if !batch {
+                                    emit_transition(list, &scaled, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+                                }
+                            }
+                            super::gpu_profile::end(this, t);
+                            mesh_work(this, super::targets::RAN);
+                            count(DRAWS);
+                            return;
                         }
-                        super::gpu_profile::end(this, t);
-                        mesh_work(this, super::targets::RAN);
-                        count(DRAWS);
-                        return;
                     }
                 }
             }
@@ -8500,6 +8539,23 @@ void main(uint t : SV_GroupIndex) {
     /// `scale_args` with a count buffer holding `count`
     fn scale_args_counted(commands: &[[u32; 4]], split: u32, cap: u32, count: Option<u32>) -> Option<(Vec<[u32; 4]>, Vec<[u32; 4]>)> {
         scale_args_sliced(commands, split, cap, count, 0, 0)
+    }
+
+    #[test]
+    fn native_mesh_slice_before_states_handle_rollover() {
+        let mut prev = Some(0x1000);
+        // Non-batch always transitions from COMMON.
+        assert_eq!(slice_scratch_before(false, &mut prev, 0x1000), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(prev, Some(0x1000));
+        // Batch: slice 0 reuses block A (INDIRECT_ARGUMENT), slice 1 rolls over to fresh block B
+        // (COMMON), slice 2 reuses block B (INDIRECT_ARGUMENT).
+        assert_eq!(slice_scratch_before(true, &mut prev, 0x1000), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        assert_eq!(slice_scratch_before(true, &mut prev, 0x2000), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(slice_scratch_before(true, &mut prev, 0x2000), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        // Fresh list (prev = None): first slice on block A starts in COMMON, second in INDIRECT_ARGUMENT.
+        let mut fresh = None;
+        assert_eq!(slice_scratch_before(true, &mut fresh, 0x3000), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(slice_scratch_before(true, &mut fresh, 0x3000), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     }
 
     #[test]
