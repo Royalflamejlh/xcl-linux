@@ -1003,13 +1003,13 @@ fn unpack_cache_entry<'a>(c: &'a unpack_cache::Cache, r: &Request, file: Option<
     Some((c, store, key))
 }
 
-/// Maximum file input retained by a sequential queue worker between requests.
-const MAX_CACHED_FILE_INPUT: usize = 64 * 1024;
+/// Maximum source snapshot retained by a sequential queue worker between requests.
+const MAX_CACHED_INPUT: usize = 64 * 1024;
 
 /// Run a request; the destination gets the bytes or nothing.
 unsafe fn execute(
     r: &Request, file: Option<&FileInner>, dest_pages: Option<&[usize]>,
-    dest_on_stack: bool, src_pages: Option<&[usize]>, file_input: Option<&mut Vec<u8>>,
+    dest_on_stack: bool, src_pages: Option<&[usize]>, input_scratch: Option<&mut Vec<u8>>,
 ) -> Result<(), HRESULT> {
     let n = r.destination_size as usize;
     note_request(r);
@@ -1022,48 +1022,39 @@ unsafe fn execute(
     // a decoded file request whose bytes the unpack cache keeps is neither read nor decoded
     let cache = unpack_cache_for(r, file);
     let cached = cache.as_ref().and_then(|(c, s, k)| c.get(s, k));
-    let source_len = r.source_size as usize;
-    let src: Cow<'_, [u8]> = if cached.is_some() {
-        Cow::Borrowed(&[])
-    } else if r.memory_source() {
-        let mut b = vec![0u8; source_len];
-        if r.source_physical_pages() {
-            let pages = src_pages.ok_or(E_ACCESS_VIOLATION)?;
-            if !crate::hle::kernelx::read_physical_pages(pages, r.source_page_offset as usize, &mut b) {
-                return Err(E_ACCESS_VIOLATION);
-            }
-        } else {
-            let at = cpu_range(r.source as usize, b.len()).ok_or(E_ACCESS_VIOLATION)?;
-            if !crate::gpu::shader::readable(at, r.source_size as usize) {
-                return Err(E_ACCESS_VIOLATION);
-            }
-            if !b.is_empty() {
-                std::ptr::copy_nonoverlapping(at as *const u8, b.as_mut_ptr(), b.len());
-            }
+    let source_len = if cached.is_some() { 0 } else { r.source_size as usize };
+    let source_file = if r.memory_source() { None } else { Some(file.and_then(|f| f.handle()).ok_or(E_FILE_HANDLE)?) };
+    // The queue owns the initialized scratch until delivery. Overlapping guest ranges
+    // still observe a snapshot, and a failed read never publishes its partial input.
+    let mut owned;
+    let bytes = if let Some(cached) = input_scratch.filter(|_| source_len <= MAX_CACHED_INPUT) {
+        if cached.len() < source_len {
+            let len = source_len.next_power_of_two();
+            cached.reserve_exact(len - cached.len());
+            cached.resize(len, 0);
         }
-        Cow::Owned(b)
+        &mut cached[..source_len]
     } else {
-        let f = file.and_then(|f| f.handle()).ok_or(E_FILE_HANDLE)?;
-        match file_input {
-            Some(cached) if source_len <= MAX_CACHED_FILE_INPUT => {
-                if cached.len() < source_len {
-                    let len = source_len.next_power_of_two();
-                    cached.reserve_exact(len - cached.len());
-                    cached.resize(len, 0);
-                }
-                // Keep the initialized tail for future requests but expose only bytes
-                // read by this one. A partial read fails before decode or delivery.
-                let bytes = &mut cached[..source_len];
-                read_exact_at(&f, r.offset, bytes)?;
-                Cow::Borrowed(bytes)
-            }
-            _ => {
-                let mut bytes = vec![0u8; source_len];
-                read_exact_at(&f, r.offset, &mut bytes)?;
-                Cow::Owned(bytes)
-            }
-        }
+        owned = vec![0u8; source_len];
+        &mut owned[..]
     };
+    if let Some(f) = source_file {
+        read_exact_at(&f, r.offset, bytes)?;
+    } else if r.source_physical_pages() {
+        let pages = src_pages.ok_or(E_ACCESS_VIOLATION)?;
+        if !crate::hle::kernelx::read_physical_pages(pages, r.source_page_offset as usize, bytes) {
+            return Err(E_ACCESS_VIOLATION);
+        }
+    } else {
+        let at = cpu_range(r.source as usize, bytes.len()).ok_or(E_ACCESS_VIOLATION)?;
+        if !crate::gpu::shader::readable(at, bytes.len()) {
+            return Err(E_ACCESS_VIOLATION);
+        }
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), bytes.len());
+        }
+    }
+    let src: Cow<'_, [u8]> = Cow::Borrowed(bytes);
 
     let bc = r.bcpack();
     if r.swizzle() != 0 || (bc != 0 && !super::bcpack::can_decode(bc)) {
@@ -1326,10 +1317,10 @@ impl QueueInner {
         }
         // the first failure of the requests since the last status entry
         let mut since_status = S_OK;
-        let mut file_input = Vec::new();
+        let mut input_scratch = Vec::new();
         for batch in rx {
             for entry in batch {
-                self.run_entry(entry, &mut since_status, Some(&mut file_input));
+                self.run_entry(entry, &mut since_status, Some(&mut input_scratch));
             }
         }
     }
@@ -1342,7 +1333,7 @@ impl QueueInner {
     }
 
     #[inline]
-    fn run_entry(&self, e: Entry, since_status: &mut HRESULT, file_input: Option<&mut Vec<u8>>) {
+    fn run_entry(&self, e: Entry, since_status: &mut HRESULT, input_scratch: Option<&mut Vec<u8>>) {
         if self.closed.load(Ordering::Acquire) {
             if let Entry::Status(s, i) = e {
                 if let Some(slot) = s.slots.get(i as usize) {
@@ -1357,7 +1348,7 @@ impl QueueInner {
                     // Cancelled requests are skipped without affecting status or error record.
                     return;
                 }
-                if let Err(hr) = unsafe { execute(&req, file.as_deref(), dest_pages.as_deref(), dest_on_stack, src_pages.as_deref(), file_input) } {
+                if let Err(hr) = unsafe { execute(&req, file.as_deref(), dest_pages.as_deref(), dest_on_stack, src_pages.as_deref(), input_scratch) } {
                     self.update_error(hr, req, file.as_deref(), since_status);
                 }
             }
@@ -1856,6 +1847,59 @@ mod tests {
         b[0x28..0x30].copy_from_slice(&offset.to_le_bytes());
         b[0x30..0x34].copy_from_slice(&src_size.to_le_bytes());
         b
+    }
+
+    #[test]
+    #[ignore = "manual release CPU request comparison"]
+    fn bench_upload_ab_memory_request() {
+        for size in [4096usize, 16384, 65536] {
+            let src: Vec<u8> = (0..size).map(|i| (i ^ (i >> 8)) as u8).collect();
+            let mut dst = vec![0u8; size];
+            let r = Request::parse(&request(SOURCE_MEMORY_BIT, dst.as_mut_ptr() as u64, size as u32,
+                                            src.as_ptr() as u64, 0, size as u32));
+            let mut scratch = Vec::new();
+            let mut times = [Vec::new(), Vec::new()];
+            for sample in 0..32 {
+                for method in [sample % 2, 1 - sample % 2] {
+                    let start = std::time::Instant::now();
+                    for _ in 0..128 {
+                        let buffer = if method == 1 { Some(&mut scratch) } else { None };
+                        unsafe { execute(&r, None, None, false, None, buffer) }.unwrap();
+                        std::hint::black_box(&dst);
+                    }
+                    if sample > 0 { times[method].push(start.elapsed() / 128); }
+                    assert_eq!(dst, src);
+                }
+            }
+            for samples in &mut times { samples.sort_unstable(); }
+            eprintln!("memory request {size} bytes: fresh {:?}, reused {:?}", times[0][15], times[1][15]);
+        }
+    }
+
+    #[test]
+    fn sequential_memory_input_reuses_scratch_and_snapshots_overlapping_bytes() {
+        let mut scratch = Vec::new();
+        let mut bytes: Vec<u8> = (0..128u8).collect();
+        let base = bytes.as_mut_ptr() as u64;
+        for (src, dst, len) in [(0usize, 5usize, 96usize), (5, 0, 31), (8, 8, 16)] {
+            let mut expected = bytes.clone();
+            expected.copy_within(src..src + len, dst);
+            let request = Request::parse(&request(SOURCE_MEMORY_BIT, base + dst as u64, len as u32,
+                                                   base + src as u64, 0, len as u32));
+            let previous = (!scratch.is_empty()).then(|| (scratch.as_ptr(), scratch.len(), scratch.capacity()));
+            assert_eq!(unsafe { execute(&request, None, None, false, None, Some(&mut scratch)) }, Ok(()));
+            assert_eq!(bytes, expected);
+            assert_eq!(&scratch[..len], &expected[dst..dst + len]);
+            if let Some(previous) = previous {
+                assert_eq!((scratch.as_ptr(), scratch.len(), scratch.capacity()), previous);
+            }
+        }
+
+        // A failed read after a success must not publish stale scratch bytes.
+        let before = bytes.clone();
+        let bad = Request::parse(&request(SOURCE_MEMORY_BIT, base, 16, 1, 0, 16));
+        assert_eq!(unsafe { execute(&bad, None, None, false, None, Some(&mut scratch)) }, Err(E_ACCESS_VIOLATION));
+        assert_eq!(bytes, before);
     }
 
     /// A queue the newer factory makes with `AutoSubmitDisabled` runs its requests at `Submit`

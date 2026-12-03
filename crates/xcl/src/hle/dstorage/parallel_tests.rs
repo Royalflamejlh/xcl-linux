@@ -659,14 +659,14 @@ fn sequential_file_input_reuses_its_high_water_allocation() {
 
 #[test]
 fn an_oversized_sequential_file_input_does_not_grow_the_cache() {
-    let payload = vec![0x8a; MAX_CACHED_FILE_INPUT + 1];
+    let payload = vec![0x8a; MAX_CACHED_INPUT + 1];
     let file = TestFile::new([(payload.clone(), payload.len() + 1)]);
     let file_inner = unsafe { inner::<FileInner>(file.raw) };
     let mut output = vec![0u8; payload.len()];
     let mut request = Request::parse(&file.request(0, output.as_mut_ptr() as usize, 1));
     request.options = 0;
     request.destination_size = request.source_size;
-    let mut cached = vec![0u8; MAX_CACHED_FILE_INPUT];
+    let mut cached = vec![0u8; MAX_CACHED_INPUT];
     let capacity = cached.capacity();
 
     let result = unsafe { execute(&request, Some(file_inner), None, false, None, Some(&mut cached)) };
