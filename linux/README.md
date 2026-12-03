@@ -41,6 +41,8 @@ that may read the code's constant data (`code_loads`) keeps the window path and 
 conflicts with #3707's spin loop written into its callers, and #3707's author resolved it there.
 `main` `395405e4` (2026-12-02, with #3702, #3701, #2674, #2644 and #2143) is merged on top: its new upload-heap test helper and the
 stack's doc line on `runner::adapter` met in `gpu/recomp/runner.rs` and both are kept.
+`main` `16c2fd08` (2026-12-03: #2684, #2685, #2686, #3438, #3610: scripts, tests and docs only) is merged on top
+without conflicts.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
