@@ -68,7 +68,10 @@ class MirrorTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.discord = FakeDiscord()
-        for p in (mock.patch.dict(os.environ, ENV, clear=True),
+        # (Windows: a shell needs SYSTEMROOT / COMSPEC, and the console cannot print every
+        # character the posts hold - the log goes to a buffer)
+        env = dict(ENV, **{k: os.environ[k] for k in ("SYSTEMROOT", "COMSPEC") if k in os.environ})
+        for p in (mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", io.StringIO()),
                   mock.patch("urllib.request.urlopen", self.discord), mock.patch("time.sleep")):
             p.start()
             self.addCleanup(p.stop)
