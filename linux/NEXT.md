@@ -2,8 +2,8 @@
 
 This branch is for trying things, not for merging. It is `linux/stack` (see `README.md` beside this file) plus:
 
-- **144 open upstream pull requests merged** (139 merges; #3642 brings #3627-#3631 with it), each
-  at its head of 2026-12-02. A pull request is in when a merge-check on its current head (or on one that is the
+- **146 open upstream pull requests merged** (140 merges; #3642 brings #3627-#3631 with it, #3656 brings #3327),
+  each at its head of 2026-12-02, on `main` `078358a0` (through #3707's head). A pull request is in when a merge-check on its current head (or on one that is the
   same change rebased) says `verdict: safe to merge`, or a review approves it, and nothing later on that head says
   `not yet` or asks for changes. Also in: our own pull requests, and the ones the user chose for this branch
   (#3094, #3281, #3282, #3089, #3209, #3188, #3491, #3626, #3633, #3643, #3645, #3646, #3648, #3651, #3653,
@@ -34,8 +34,22 @@ without `--recurse-submodules`, or after a pull that moves the submodule, run `g
 
 ## Where it stands (RTX 4060 Ti 16 GB and RTX 4070 12 GB, Wine 11.21, NVIDIA 615.71, 2026-11-30)
 
-The runs below were made on the wider branch of 2026-11-30 to 2026-12-02, before the sweep; the branch as it is now
-has not been run. Of what they name, #3625, #3340, #3652 and #3654 are no longer in.
+- **This branch draws the world with the switch set below (2026-12-02, 1 run, RTX 4060 Ti):** buildings, cars and
+  mesh-drawn objects show. Started without these switches it shows only the sky and distant lights (the log says
+  `0 view window(s)`; see the 16-window point below):
+  ```
+  XCL_UMA_WINDOWS=16 XCL_HEAP_WINDOWS=1 XCL_COHERENT_HEAPS=sparse-wc XCL_COHERENT_MB=3027 XCL_PAIR_PAGES=1
+  XCL_ALIAS_COPY=1 XCL_TEXTURE_LEVEL_PAGES=1 XCL_DEVICE_TYPE=lockhart XCL_WAVE64_SPIN_LOG2=14
+  VKD3D_CONFIG=ignore_shared_fence,pipeline_library_app_cache,no_descriptor_heap,single_queue
+  ```
+- **`XCL_NATIVE_MESH=1` (#3656 with #3327) crashes here (2026-12-02, 3 of 3 runs, RTX 4060 Ti, NVIDIA 615.71.09).**
+  About 220 mesh programs go native and 2 stay two-pass; between 141 and 751 s the NVIDIA driver faults inside
+  `vkQueueSubmit2` (`Exception 0xc0000005 in Unix call`, a read at 0x58) and the process ends with status 0x3. No
+  vkd3d-proton error and no device loss come first. Without the switch (two passes, the default) the same build runs.
+  Which program does it is being found offline.
+
+The runs below were made on the wider branch of 2026-11-30 to 2026-12-02, before the sweep. Of what they name,
+#3625, #3340, #3652 and #3654 are no longer in.
 
 - **The world is lit with `XCL_ALIAS_COPY=1 XCL_PAIR_PAGES=1` (2026-12-01, 1 run each, RTX 4060 Ti).** Without them
   everything past the intro was black but for lit windows: the title packs light as R9G9B9E5 into R32_UINT textures
