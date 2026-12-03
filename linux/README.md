@@ -39,6 +39,8 @@ that may read the code's constant data (`code_loads`) keeps the window path and 
 `main` `d0832e61` (2026-11-30, with #1355, #1540, #2955, #1221, #3513, #1230, #1194, #235, #3485 and #3458) is merged on top of that, without conflicts.
 `main` `078358a0` (2026-12-02, with #3652 and #3655) comes in with #3707's head `7b19e27d`, which merged it: #3652's exit cap
 conflicts with #3707's spin loop written into its callers, and #3707's author resolved it there.
+`main` `395405e4` (2026-12-02, with #3702, #3701, #2674, #2644 and #2143) is merged on top: its new upload-heap test helper and the
+stack's doc line on `runner::adapter` met in `gpu/recomp/runner.rs` and both are kept.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
