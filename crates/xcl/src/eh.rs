@@ -158,7 +158,7 @@ unsafe extern "system" fn hk_nt_terminate_process(h: isize, status: i32) -> i32 
         let (tid, stack) = (windows_sys::Win32::System::Threading::GetCurrentThreadId(), stack_callers_n(&probe as *const usize as usize, 16));
         if status != 0 {
             crate::xlog_error!("process ends with status {status:#x} (thread {tid}); on the stack: {stack}");
-            dump_threads();
+            dump_threads_inner(false);
         } else {
             crate::xlog_info!("process ends (thread {tid}); on the stack: {stack}");
         }
@@ -899,7 +899,15 @@ unsafe fn copy_stack(rsp: u64, buf: &mut [u8]) -> Option<usize> {
 /// ended) since, so the unwinding reads the copy – addresses into the stack are moved to it –
 /// and ends where a frame would leave it.
 unsafe fn unwind(ctx: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, n: usize, stack: &[u8]) -> Vec<usize> {
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
     use windows_sys::Win32::System::Diagnostics::Debug::{RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS};
+    struct Pin(HMODULE);
+    impl Drop for Pin {
+        fn drop(&mut self) {
+            unsafe { FreeLibrary(self.0) };
+        }
+    }
     let (orig, copy, len) = (ctx.Rsp, stack.as_ptr() as u64, stack.len() as u64);
     let in_copy = |v: u64| v >= copy && v < copy + len;
     let to_copy = |ctx: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT| {
@@ -918,6 +926,20 @@ unsafe fn unwind(ctx: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTE
             break;
         }
         out.push(rip as usize);
+        // the DLL of the frame stays loaded while its unwind data and code are read: the thread
+        // went on once it was resumed, and the DLL could be unloaded meanwhile (a test releasing
+        // its D3D12 device unloaded D3D12Core and D3DSCache, and the dump read their unmapped
+        // unwind data). The loader refuses a DLL it is already unloading, whose unwind data is
+        // still found until it is unmapped: the stack ends there. The title's images and XCL's
+        // generated thunks (never freed) are not the loader's and are unwound unpinned.
+        let mut module: HMODULE = std::ptr::null_mut();
+        let _pin = if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, rip as *const u16, &mut module) != 0 {
+            Some(Pin(module))
+        } else if crate::modules::image_base_for_addr(rip as usize).is_some() || crate::stubs::in_code_arena(rip as usize) {
+            None
+        } else {
+            break;
+        };
         let mut base = 0u64;
         let f = RtlLookupFunctionEntry(rip, &mut base, std::ptr::null_mut());
         if f.is_null() {
@@ -942,15 +964,48 @@ unsafe fn unwind(ctx: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTE
     out
 }
 
+/// One thread dump at a time: two at once could each suspend the other's dumping thread, and
+/// neither went on (the lib tests hung).
+static DUMP_LOCK: Mutex<()> = Mutex::new(());
+/// The thread dumping now (0: none): the process ending on it dumps nothing more.
+static DUMP_OWNER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// `XCL_THREAD_DUMP_AT`: every other thread of the process stopped for a moment – where it is
 /// (RIP) and the calls on its stack that lead there, in the log.
 pub fn dump_threads() {
+    dump_threads_inner(true);
+}
+
+/// `wait`: false where the process ends. ExitProcess holds the loader lock there, and a dump
+/// already going on another thread waits for it (`GetModuleHandleExW` in `unwind`): that dump is
+/// left to end with the process.
+fn dump_threads_inner(wait: bool) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
+    struct Owner;
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            DUMP_OWNER.store(0, Ordering::Release);
+        }
+    }
     unsafe {
         let (pid, me) = (GetCurrentProcessId(), GetCurrentThreadId());
+        if DUMP_OWNER.load(Ordering::Acquire) == me {
+            return;
+        }
+        // (declared in this order, the owner is cleared before the lock is let go)
+        let _serial = match if wait { DUMP_LOCK.lock().map_err(std::sync::TryLockError::Poisoned) } else { DUMP_LOCK.try_lock() } {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                crate::xlog_info!("thread dump: another thread is taking one");
+                return;
+            }
+        };
+        DUMP_OWNER.store(me, Ordering::Release);
+        let _owner = Owner;
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap == INVALID_HANDLE_VALUE {
             return;
@@ -1315,6 +1370,86 @@ mod tests {
         busy.into_iter().for_each(|t| { t.join().unwrap(); });
     }
 
+    /// Thread dumps while another thread makes and releases D3D12 devices: a thread stopped in a
+    /// DLL went on and unloaded it before its frames were unwound, and the dump read the DLL's
+    /// unmapped unwind data (the lib tests ended with 0xc0000005 in the dumps above while a D3D12
+    /// test released its device, a thread in D3DSCache.dll).
+    #[test]
+    fn thread_dumps_while_devices_come_and_go() {
+        use std::sync::atomic::AtomicBool;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let mut dev: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_err() {
+            return crate::gpu::recomp::runner::skip_test("no D3D12 device");
+        }
+        drop(dev);
+        let churn = std::thread::spawn(|| {
+            while !STOP.load(Ordering::Relaxed) {
+                let mut dev: Option<ID3D12Device> = None;
+                if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_err() {
+                    return;
+                }
+            }
+        });
+        for _ in 0..200 {
+            dump_threads();
+        }
+        STOP.store(true, Ordering::Relaxed);
+        churn.join().unwrap();
+    }
+
+    /// Thread dumps on two threads at once both end (each could suspend the other's dumping
+    /// thread, and the lib tests hung).
+    #[test]
+    fn two_threads_dump_at_once() {
+        let dumpers: Vec<_> = (0..2).map(|_| std::thread::spawn(|| (0..50).for_each(|_| dump_threads()))).collect();
+        let t0 = std::time::Instant::now();
+        while !dumpers.iter().all(|t| t.is_finished()) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(120), "two thread dumps at once did not end");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        dumpers.into_iter().for_each(|t| t.join().unwrap());
+    }
+
+    /// A dump's unwinding goes on through a generated thunk (`stubs::alloc_code_with_unwind`,
+    /// in no module of the loader's) to the frame that called it.
+    #[test]
+    fn unwinding_goes_through_a_generated_thunk() {
+        use windows_sys::Win32::Foundation::HMODULE;
+        use windows_sys::Win32::System::Diagnostics::Debug::{RtlCaptureContext, CONTEXT};
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
+        static FRAMES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        extern "system" fn called_by_the_thunk() {
+            unsafe {
+                #[repr(align(16))]
+                struct Aligned(CONTEXT);
+                let mut c: Aligned = std::mem::zeroed();
+                RtlCaptureContext(&mut c.0);
+                let mut stack = vec![0u8; DUMP_STACK + 0x1_0000];
+                let len = copy_stack(c.0.Rsp, &mut stack[..DUMP_STACK]).expect("own stack");
+                *FRAMES.lock().unwrap() = unwind(&mut c.0, 14, &stack[..len]);
+            }
+        }
+        // sub rsp, 0x28; mov rax, imm64; call rax; add rsp, 0x28; ret
+        let mut code = vec![0x48, 0x83, 0xEC, 0x28];
+        let prolog = code.len() as u8;
+        code.extend_from_slice(&[0x48, 0xB8]);
+        code.extend_from_slice(&(called_by_the_thunk as usize as u64).to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        // UWOP_ALLOC_SMALL 0x28, as `stubs::make_stub_info`
+        let thunk = crate::stubs::alloc_code_with_unwind(&code, code.len(), prolog, &[[prolog, 0x42]]) as usize;
+        let call: extern "system" fn() = unsafe { std::mem::transmute(thunk) };
+        call();
+        let frames = FRAMES.lock().unwrap().clone();
+        let at = frames.iter().position(|&f| f > thunk && f < thunk + code.len()).unwrap_or_else(|| panic!("no frame in the thunk: {frames:x?}"));
+        let caller = *frames.get(at + 1).unwrap_or_else(|| panic!("the unwinding ended at the thunk: {frames:x?}"));
+        let mut module: HMODULE = std::ptr::null_mut();
+        let found = unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, caller as *const u16, &mut module) } != 0;
+        assert!(found && module == unsafe { GetModuleHandleW(std::ptr::null()) }, "the thunk's caller {caller:#x} is in this test: {frames:x?}");
+    }
+
     #[test]
     fn the_process_ends_while_another_thread_holds_the_heap() {
         static HELD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -1355,6 +1490,52 @@ mod tests {
         }
         let _ = child.kill();
         panic!("the process did not end while another thread held the heap");
+    }
+
+    /// The process ends (ExitProcess, holding the loader lock) while another thread is taking a
+    /// thread dump: the ending's own dump waited for that one, and that one for the loader lock.
+    #[test]
+    fn the_process_ends_while_another_thread_dumps() {
+        use std::sync::atomic::AtomicUsize;
+        static DUMPS: AtomicUsize = AtomicUsize::new(0);
+        const CHILD: &str = "XCL_TEST_ENDS_WHILE_DUMPING";
+        if std::env::var_os(CHILD).is_some() {
+            unsafe { install_crash_handler() };
+            assert_ne!(ORIG_NT_TERMINATE.load(Ordering::Acquire), 0, "NtTerminateProcess is not hooked");
+            for i in 0..4u64 {
+                std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    loop {
+                        n = n.wrapping_add(churn_stack((n % 40) as u32 + 1, n ^ i));
+                    }
+                });
+            }
+            std::thread::spawn(|| loop {
+                dump_threads();
+                DUMPS.fetch_add(1, Ordering::Release);
+            });
+            while DUMPS.load(Ordering::Acquire) < 2 {
+                std::thread::yield_now();
+            }
+            std::process::exit(3);
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "eh::tests::the_process_ends_while_another_thread_dumps", "--nocapture"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(30) {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(3));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        panic!("the process did not end while another thread took a thread dump");
     }
 
     #[test]

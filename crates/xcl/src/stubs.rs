@@ -35,6 +35,8 @@ pub type StubHook = fn(&StubInfo, usize);
 
 static ALL: Mutex<Vec<&'static StubInfo>> = Mutex::new(Vec::new());
 static ARENA: Mutex<(usize, usize)> = Mutex::new((0, 0)); // (next, end)
+/// Every chunk the arena took (start, end): never freed.
+static CHUNKS: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
 static BY_KEY: OnceLock<Mutex<HashMap<String, (usize, &'static StubInfo)>>> = OnceLock::new();
 
 const ARENA_CHUNK: usize = 64 * 1024;
@@ -90,10 +92,18 @@ pub fn alloc_code(size: usize) -> *mut u8 {
         } as usize;
         assert!(p != 0, "VirtualAlloc for stub arena failed");
         *a = (p, p + ARENA_CHUNK);
+        CHUNKS.write().unwrap_or_else(|e| e.into_inner()).push(*a);
     }
     let p = a.0;
     a.0 += size;
     p as *mut u8
+}
+
+/// Whether `addr` is in memory `alloc_code` handed out (generated thunks, kept for the
+/// process). False while the chunk list is being written: a thread dump taken as the process
+/// ends may run on the thread that holds it.
+pub fn in_code_arena(addr: usize) -> bool {
+    CHUNKS.try_read().is_ok_and(|c| c.iter().any(|&(s, e)| addr >= s && addr < e))
 }
 
 /// Allocate executable memory for `code`, append 4-byte-aligned x64 `UNWIND_INFO` and

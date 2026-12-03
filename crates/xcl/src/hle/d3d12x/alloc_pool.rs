@@ -989,6 +989,25 @@ pub(super) fn stand_in_for_test(alloc: usize, pc: usize) {
     STATE.lock().unwrap().get_or_insert_with(State::default).cur.insert(alloc, pc);
 }
 
+/// Whether STATE still keys anything by the fake id `raw` (a backing or a recording list).
+#[cfg(test)]
+pub(super) fn tracks_for_test(raw: usize) -> bool {
+    STATE.lock().unwrap().as_ref().is_some_and(|s| s.backings.contains_key(&raw) || s.of_list.contains_key(&raw))
+}
+
+/// Drop the fake backing `raw` and its users' recordings without releasing it: it has no COM
+/// object for a later sweep to release.
+#[cfg(test)]
+pub(super) fn drop_synthetic_for_test(raw: usize) {
+    let mut g = STATE.lock().unwrap();
+    let Some(s) = g.as_mut() else { return };
+    if let Some(gone) = s.backings.remove(&raw) {
+        for l in gone.users {
+            s.of_list.remove(&l);
+        }
+    }
+}
+
 /// The PC allocator the title's allocator `alloc` stands for now.
 pub fn current(alloc: usize) -> usize {
     if !enabled() {

@@ -26,6 +26,10 @@ struct ClockGuard;
 impl ClockGuard {
     fn acquire() -> (std::sync::MutexGuard<'static, ()>, Self) {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // unified memory is made at its first use, by the checks of an ancillary block (tens of
+        // ms on a CI runner): made here, so that it does not fall between a test's
+        // `drain_origin()` and a wait that must time out, where a frame ticked meanwhile
+        let _ = xcl::gpu::uma::get();
         unsafe {
             set_frame_interval_x(null_mut(), null_mut(), 0, 0, 0);
         }
