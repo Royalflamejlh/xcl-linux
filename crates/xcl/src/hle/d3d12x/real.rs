@@ -11206,7 +11206,7 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
             && !crate::gpu::recomp::dxc::defer()
             && !crate::shaders::pipeline_library::building()
         {
-            if let Some(pipeline) = two_pass_of_exact(*ppv as usize) {
+            if let Some(pipeline) = two_pass_of_exact(*ppv as usize).filter(|_| native_mesh_selected(crate::gpu::shader::fnv64(ms))) {
                 let result = try_native_mesh(this, ms, console_ps, ps.as_deref(), &ps_samplers, rt32, rs, &out.0[state_start..]);
                 let hash = crate::gpu::shader::fnv64(ms);
                 static SEEN: Mutex<Option<HashSet<(u64, bool)>>> = Mutex::new(None);
@@ -11227,6 +11227,20 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
         }
     }
     Some(hr)
+}
+
+/// `XCL_NATIVE_MESH_SET`: which mesh programs may go native, for finding one: `k/m` takes those
+/// whose hash is k modulo m, a list of hashes (16 hex digits, commas) takes those; unset, all
+fn native_mesh_selected(hash: u64) -> bool {
+    static SET: std::sync::OnceLock<Option<(u64, u64, Vec<u64>)>> = std::sync::OnceLock::new();
+    let Some((k, m, list)) = SET.get_or_init(|| {
+        let v = std::env::var("XCL_NATIVE_MESH_SET").ok()?;
+        match v.trim().split_once('/') {
+            Some((k, m)) => Some((k.parse().ok()?, m.parse::<u64>().ok()?.max(1), Vec::new())),
+            None => Some((0, 0, v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())),
+        }
+    }) else { return true };
+    if *m == 0 { list.contains(&hash) } else { hash % m == *k }
 }
 
 /// A graphics PSO with a console VS + GS: the GS pipeline in two passes, as a mesh pipeline
