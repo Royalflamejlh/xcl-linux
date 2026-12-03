@@ -78,9 +78,9 @@ pub(super) fn count(va: usize, what: Traffic, n: u64) {
 
 /// The copies of a submitted upload (window address, CPU address, bytes).
 #[inline]
-pub(super) fn uploaded(copies: &[(usize, usize, usize)]) {
+pub(super) fn uploaded(copies: impl Iterator<Item = (usize, usize)>) {
     if let Some(u) = on() {
-        for &(a, _, n) in copies {
+        for (a, n) in copies {
             add(u, a, Traffic::Up, n as u64);
             if super::shader_mem::enabled() {
                 super::shader_mem::uploaded(u, a, n);
