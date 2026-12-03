@@ -15,6 +15,9 @@ This branch is for trying things, not for merging. It is `linux/stack` (see `REA
   - `XCL_TEXTURE_RELEASE=1`: cold by-address textures give their video-memory pages back and get them again on use;
   - `XCL_PREPARE_TITLE_PSO_CACHE=1`: the launch pass also builds the pipelines of the title's own pipeline cache;
   - `XCL_IMAGE_PATCHES=<file>`: byte patches of the main executable from a file you supply (XCL ships none).
+- **Under Wine the launch pass counts the RAM available, not commit** (from `linux/stack`): Wine's commit is RAM plus
+  swap, so on a 62 GB machine with 55 GB of swap the worker count and the DXC and big-compile checks saw 74 GB free
+  with 33 GB available. They now read Wine's `ullAvailPhys` (Linux's `MemAvailable`), as the compile budget above already did.
 - **A profiler page**: `linux/prof` shows a run's CPU, memory, video memory, shader GPU time and launch pass on one
   local browser page (see "The profiler page" in `README.md` here).
   - `XCL_IMAGE_PATCHES=<file>`: byte patches of the main executable from a file you supply (XCL ships none).
