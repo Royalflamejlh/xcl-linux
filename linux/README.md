@@ -43,6 +43,8 @@ conflicts with #3707's spin loop written into its callers, and #3707's author re
 stack's doc line on `runner::adapter` met in `gpu/recomp/runner.rs` and both are kept.
 `main` `16c2fd08` (2026-12-03: #2684, #2685, #2686, #3438, #3610: scripts, tests and docs only) is merged on top
 without conflicts.
+`main` `0c725d5d` (2026-12-03: #3472, #3743 and thread dumps that keep a frame's DLL loaded while unwound) is merged on top
+without conflicts.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
