@@ -46,6 +46,12 @@ without conflicts.
 `main` `0c725d5d` (2026-12-03: #3472, #3743 and thread dumps that keep a frame's DLL loaded while unwound) is merged on top
 without conflicts.
 `main` `a815de93` (2026-12-03) merges #3707 at the head the stack already carried: the tree is unchanged.
+`main` `e99b0bdf` (2026-12-03: #3703, DirectStorage memory inputs reuse worker scratch) is merged on top. It conflicted
+with #2864 in `execute`: the stack takes #3703's reader, and a request #2864's cache already holds reads nothing.
+Two commits of ours, not pull requests, on the launch pass's memory: under Wine its budgets read the RAM available
+(Wine's `ullAvailPhys`, Linux's `MemAvailable`) instead of commit, which Wine counts as RAM plus swap, and a cold
+pipeline compile waits while under 6 GB is left (for its own process's compiles, or a minute in a worker). Without them a
+pass with 16 workers ran a 62 GB machine out of memory when one compile grew to 25 GB.
 
 | Pull request | Head | What it does on Linux |
 |---|---|---|
